@@ -498,7 +498,7 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id);
-      return { task: { ...t, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), lastExecution: c.lastExecution(run), executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind<>'origin' ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
+      return { task: { ...t, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), lastExecution: c.lastExecution(run), executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });

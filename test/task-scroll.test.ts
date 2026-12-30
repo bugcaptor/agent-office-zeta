@@ -19,7 +19,7 @@ async function fixture(t: TestContext) {
   dev.call = (method, params) => method === 'models.list' ? Promise.resolve([]) : call(method, params);
   saveConfig({ setup: true });
   const now = Date.now();
-  const addTask = (project_id: string, title: string, status = 'done') => store.insert('tasks', { project_id, device_id: dev.id, folder_id: 'f1', label: 'repo', title, backend: 'claude', status, created_at: now, updated_at: now });
+  const addTask = (project_id: string, title: string, status = 'done') => store.insert('tasks', { project_id, device_id: dev.id, folder_id: 'f1', label: 'repo', title, backend: 'claude', status, next_prompt: status === 'queued' ? title : null, created_at: now, updated_at: now });
   let line = 0;
   const log = (task_id: number, count: number) => store.tx(() => {
     for (let i = 0; i < count; i++) {
@@ -158,6 +158,18 @@ for (const [width, height, native] of [[1440, 900, true], [390, 844, false]] as 
     await open(f.ids[other][20]); await near(0, '둘째 프로젝트 상세'); await scrollTo(900);
     await go(`/p/${pid}/tasks`); await wait(`document.querySelector('.chat h1')?.textContent === '첫 프로젝트' && ${list}`, '첫 프로젝트'); await near(listNow, '첫 프로젝트 목록');
     await go(`/p/${other}/tasks`); await wait(`document.querySelector('.chat h1')?.textContent === '둘째 프로젝트' && ${list}`, '둘째 프로젝트'); await near(otherTop, '둘째 프로젝트 목록');
+    // CLI/API로 바뀐 대기 순서가 SSE로 목록에 반영돼도 읽던 이력의 자리는 유지한다.
+    await go(`/p/${pid}/tasks`); await wait(`document.querySelector('.chat h1')?.textContent === '첫 프로젝트' && ${list}`, '대기열 있는 프로젝트'); await near(listNow, '대기 순서 확인 전 위치');
+    const historyRow = await js(`rowAt()`);
+    const q1 = f.addTask(pid, '먼저 맡긴 작업', 'queued'), q2 = f.addTask(pid, '나중 작업', 'queued');
+    f.changed(q2);
+    const firstRow = `document.querySelector('.tasks li:first-child')`;
+    await wait(`${firstRow}?.dataset.row === '${q1}'`, '업데이트 전 대기 순서');
+    await same(historyRow, '대기 작업이 늘어난 목록');
+    const movedQueue = await fetch(`${f.origin}/api/control`, { method: 'POST', headers: { 'x-aoz': '1', 'content-type': 'application/json' }, body: JSON.stringify({ op: 'task move', params: { task: q2, first: true } }) });
+    assert.equal(movedQueue.status, 200);
+    await wait(`${firstRow}?.dataset.row === '${q2}' && ${firstRow}.textContent.includes('대기열 1번')`, 'SSE로 변경된 대기 순서');
+    await same(historyRow, '대기 순서가 바뀐 목록');
     assert.equal(await js(`document.querySelectorAll('.panel > .scroll').length`), 1, '보는 화면만 DOM에 있음');
     assert.deepEqual(errors, []);
   });

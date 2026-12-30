@@ -217,8 +217,8 @@ test('프로젝트 작업 목록은 최신 50개 밖의 진행·대기 작업도
       store.insert('runs', { id, project_id: 'p', task_id, kind: 'task', backend: 'claude', status, device_id: 'worker', started_at });
     }
     const view = control.projectTasks('p');
-    assert.deepEqual(view.map((t) => t.id), [...recent, queued, running]);
-    assert.deepEqual(view.slice(-2).map((t) => [t.status, t.startedAt]), [['queued', null], ['running', 10]]);
+    assert.deepEqual(view.map((t) => t.id), [queued, ...recent, running]);
+    assert.deepEqual([view[0], view.at(-1)!].map((t) => [t.status, t.startedAt, t.queuePosition]), [['queued', null, 1], ['running', 10, null]]);
     assert.ok(!view.some((t) => t.id === past));
     store.update('tasks', { id: running }, { status: 'done' });
     store.update('tasks', { id: queued }, { status: 'stopped' });

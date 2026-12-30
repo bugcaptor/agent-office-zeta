@@ -17,6 +17,7 @@ import { Memory } from './memory.ts';
 import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, turn, WINDOW_BYTES, WORKER_PREFACE, type FolderView } from './prompt.ts';
 import { Quota } from './quota.ts';
 import { TaskExecution } from './task-execution.ts';
+import { TaskQueue } from './task-queue.ts';
 import type { Message, Project, RunKind, RunRow, Session, Store, Task } from './store.ts';
 
 /** 사람이나 작업 결과 없이 조회만 이어지는 턴의 상한 */
@@ -54,6 +55,7 @@ export class Engine {
   readonly quota: Quota;
   readonly fallback: Fallback;
   readonly taskExecution: TaskExecution;
+  readonly taskQueue: TaskQueue;
   private store: Store;
   private devices: Devices;
   private live = new Map<string, Live>();
@@ -78,6 +80,7 @@ export class Engine {
     this.quota.onRead = () => this.pumpAll();
     this.fallback = new Fallback(store, devices, this.quota);
     this.taskExecution = new TaskExecution(store, devices, this.fallback);
+    this.taskQueue = new TaskQueue(store);
     this.fallback.onReady = (projectId) => this.pump(projectId);
     this.quota.onChange = this.fallback.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
     devices.onEvent = (_device, runId, seq, event) => this.onEvent(runId, seq, event);
@@ -542,7 +545,12 @@ export class Engine {
   }
 
   async stopTask(t: Task): Promise<void> {
-    this.store.update('tasks', { id: t.id }, { next_prompt: null, ...(t.status === 'queued' ? { status: 'stopped', updated_at: Date.now() } : {}) });
+    this.store.tx(() => {
+      const now = this.store.task(t.id);
+      if (!now) throw new HttpError(404, '없는 작업입니다');
+      this.store.update('tasks', { id: t.id }, { next_prompt: null, ...(now.status === 'queued' ? { status: 'stopped', updated_at: Date.now() } : {}) });
+      if (now.status === 'queued') this.taskQueue.clear(t.id);
+    });
     this.quota.clear(t.id);
     this.fallback.done(t.id);
     const run = this.store.one<RunRow>(`SELECT * FROM runs WHERE task_id=? AND status='running'`, t.id);
@@ -558,6 +566,13 @@ export class Engine {
     this.pump(t.project_id);
     this.emit({ type: 'task', projectId: t.project_id, id });
     return this.store.task(id)!;
+  }
+
+  moveTask(pid: string | undefined, id: unknown, args: Parameters<TaskQueue['move']>[2]) {
+    const moved = this.taskQueue.move(pid, id, args);
+    // Keep normal project wake order for shared write locks. A move changes only this project's next scan.
+    if (moved.changed) this.emit({ type: 'task', projectId: moved.projectId, id: moved.id });
+    return moved;
   }
 
   /** 사용량이 회복되기를 기다리는 작업을 예상과 관계없이 지금 시작한다. */
@@ -583,7 +598,7 @@ export class Engine {
   private pump(pid: string): void {
     if (this.paused) return;
     const busy = (t: Task, access: string | undefined) => access !== 'read' && !!this.store.one(`SELECT 1 FROM tasks WHERE status='running' AND device_id=? AND folder_id=?`, t.device_id, t.folder_id);
-    for (const { id: tid } of this.store.all<Pick<Task, 'id'>>(`SELECT id FROM tasks WHERE project_id=? AND status='queued' ORDER BY id`, pid)) {
+    for (const { id: tid } of this.taskQueue.list(pid)) {
       const queued = this.store.task(tid);
       if (queued?.status !== 'queued' || !queued.next_prompt || !this.devices.online(queued.device_id)) continue;
       const device = this.devices.get(queued.device_id), access = device?.folders.find((f) => f.id === queued.folder_id)?.access;
@@ -610,6 +625,7 @@ export class Engine {
         const edit = config && JSON.parse(config.body);
         const preserveSession = !!now.native_id && edit?.resumed === true && edit.to.backend === now.backend && edit.to.model === now.model;
         this.store.update('tasks', { id: t.id, status: 'queued' }, { status: 'running', next_prompt: null, updated_at: Date.now() });
+        this.taskQueue.clear(t.id);
         this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
           meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession } });
         return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, system: WORKER_PREFACE, prompt: now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}` };

@@ -73,11 +73,14 @@ export function systemPrompt(project: Project, folders: FolderView[], memory: Me
   return [project.solo ? CHAT_PROTOCOL : PROTOCOL, settingsBlock(project, folders), `<memory>\n${memory.snapshot()}\n</memory>`].join('\n\n');
 }
 
+// Part of settings so an already-open project learns the commands on its next turn too.
+const TASK_QUEUE_GUIDE = `To see this project's waiting order, use {"do":"aoz","run":"task queue"}. When the person asks to prioritize or reorder waiting tasks, use {"do":"aoz","run":"task move","args":{"task":24,"first":true}}. Use exactly one of first:true, last:true, before:<task number>, or after:<task number>. Only queued tasks on the same device and registered folder in this project can be reordered relative to each other. This does not interrupt a running task or bypass subscription or approval waits. Report the saved order, not a promise that a particular task has started.`;
+
 export function settingsBlock(project: Project, folders: FolderView[]): string {
   const rules = project.instructions.trim() ? `<instructions>\n${project.instructions.trim()}\n</instructions>\n` : '';
   if (project.solo) return `<chat>\nThe person sees you as ${JSON.stringify(project.name)}.\n${rules}</chat>`;
   const list = folders.map((f) => `- ${f.label}: ${f.path} on ${f.device} (${f.platform}), access ${f.access}${f.note ? `. ${f.note}` : ''}`).join('\n');
-  return `<project name=${JSON.stringify(project.name)}>\n${rules}<folders>\n${list || '(none linked; tasks cannot run until the person links a folder)'}\n</folders>\n</project>`;
+  return `<project name=${JSON.stringify(project.name)}>\n${rules}<folders>\n${list || '(none linked; tasks cannot run until the person links a folder)'}\n</folders>\n${TASK_QUEUE_GUIDE}\n</project>`;
 }
 
 const stamp = (ms: number): string => {

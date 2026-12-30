@@ -208,10 +208,13 @@ export class Control {
     const requested = this.requested(t, this.p.engine.fallback.requested(t.id)) ?? undefined;
     return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend: t.backend, model: t.model, effort: t.effort, requested, updated: new Date(t.updated_at).toISOString() };
   }
+  queueView(pid: string) {
+    return this.p.engine.taskQueue.list(pid).map(({ id, device_id, folder_id, label, title, queuePosition }) => ({ id, deviceId: device_id, folderId: folder_id, folder: label, title, queuePosition, waiting: this.waiting({ id, status: 'queued' })?.for }));
+  }
   projectTasks(pid: string) {
     type Row = Pick<Task, 'id' | 'project_id' | 'device_id' | 'folder_id' | 'label' | 'title' | 'backend' | 'model' | 'effort' | 'status' | 'character_id' | 'created_at' | 'updated_at'>;
     // 최근 50개보다 오래된 작업도 실행 중이거나 대기 중이면 작업 탭과 요약에서 빠지지 않는다.
-    return this.p.store.all<Row & { run_device_id: string | null; run_device_name: string | null; startedAt: number | null; origin: string | null }>(`
+    const list = this.p.store.all<Row & { run_device_id: string | null; run_device_name: string | null; startedAt: number | null; origin: string | null }>(`
       WITH shown AS (
         SELECT id FROM (SELECT id FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 50)
         UNION SELECT id FROM tasks WHERE project_id=? AND status IN ('running','queued')
@@ -225,6 +228,9 @@ export class Control {
       LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY started_at DESC, rowid DESC LIMIT 1)
       ORDER BY t.id DESC`, pid, pid)
       .map(({ run_device_id, run_device_name, origin, ...t }) => ({ ...t, hold: this.hold(t), alternatives: this.hold(t) ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) }));
+    const queued = new Map(list.filter((t) => t.status === 'queued').map((t) => [t.id, t]));
+    return [...this.p.engine.taskQueue.list(pid).map(({ id, queuePosition }) => ({ ...queued.get(id)!, queuePosition })),
+      ...list.filter((t) => t.status !== 'queued').map((t) => ({ ...t, queuePosition: null }))];
   }
   taskRun(tid: number): Pick<RunRow, 'id' | 'backend' | 'model' | 'started_at' | 'device_id' | 'status' | 'error' | 'meta'> | null {
     return this.p.store.one('SELECT id,backend,model,started_at,device_id,status,error,meta FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', tid);
@@ -402,6 +408,17 @@ export const OPS: Record<string, Op> = {
     run: (c, a) => c.taskResult(c.p.engine.startTask(c.project(a.project).id, a), a.wait, a.timeout) },
   'task send': { doc: '같은 작업 세션에 이어서 시킨다', args: { task: { doc: '작업 번호', type: 'number', required: true }, text: { doc: '할 말. -이면 표준 입력', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => { c.p.engine.sendTask(c.task(a.task), a.text); return c.taskResult(a.task, a.wait, a.timeout); } },
   'task stop': { doc: '작업을 멈춘다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: (c, a) => c.p.engine.stopTask(c.task(a.task)) },
+  'task queue': { doc: '대기 작업을 실행 검토 순서로 본다. 순번은 같은 프로젝트·기기·폴더 기준이다', args: { project: { doc: 'CLI에서는 프로젝트 이름이나 id. 프로젝트 대화에서는 인자를 생략한다' } }, run: (c, a, by) => {
+    if (by.kind === 'project' && a.project !== undefined) throw new HttpError(403, '프로젝트 대화에서는 자기 대기열만 볼 수 있습니다. project를 빼세요');
+    if (by.kind === 'cli' && !a.project) throw new HttpError(400, '--project가 필요합니다');
+    const pid = by.kind === 'project' ? by.project.id : c.project(a.project).id;
+    return c.queueView(pid);
+  } },
+  'task move': { person: true, doc: '같은 프로젝트·기기·폴더의 대기 순서만 바꾼다. 실행을 멈추거나 구독·승인 대기를 건너뛰지 않는다. 다음 네 인자 중 하나를 지정한다', args: {
+    task: { doc: '옮길 대기 작업 번호', type: 'number', required: true },
+    first: { doc: '맨 앞으로', type: 'boolean' }, last: { doc: '맨 뒤로', type: 'boolean' },
+    before: { doc: '이 대기 작업 번호 앞으로', type: 'number' }, after: { doc: '이 대기 작업 번호 뒤로', type: 'number' },
+  }, run: (c, a, by) => c.p.engine.moveTask(by.kind === 'project' ? by.project.id : undefined, a.task, a) },
 
   'task run': { person: true, doc: '사용량 회복을 기다리는 작업을 예상과 관계없이 한 번 지금 시작한다. 공급자의 한도를 다 썼으면 시작하지 않는다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: async (c, a) => { await c.p.engine.runTask(c.task(a.task)); return c.taskView(c.task(a.task)); } },
 
@@ -518,6 +535,8 @@ aoz character draw 하루 --wait
 aoz project update "게임" --character 하루
 aoz character import ./agent-office-characters.zip
 aoz session send "게임" "README를 읽고 할 일을 정리해 줘" --wait
+aoz task queue --project "게임"
+aoz task move 24 --first
 aoz message send "게임" "저장 형식이 바뀌었는지 알려 줘" --from "코덱스" --wait
 aoz session list
 `;

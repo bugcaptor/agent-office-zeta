@@ -34,7 +34,7 @@ function HoldNote({ task: t }) {
 function TaskList({ pid, view, state }) {
   const now = useNow(60_000);
   return html`<${Pane} id=${`${pid}/tasks`}>${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${view.tasks.map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id}><${Link} to=${`/p/${pid}/tasks/${t.id}`}><${Portrait} who=${who} /><div><b>${t.title}</b>
-    <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${taskStatus(t)} ${when(t.updated_at)}</small>${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, ${brainName(t)}${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small></div><//></li>`; })}</ul>`}<//>`;
+    <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${taskStatus(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 · 작업 #${t.id}</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, ${brainName(t)}${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small></div><//></li>`; })}</ul>`}<//>`;
 }
 
 function TaskView({ pid, id, state }) {
