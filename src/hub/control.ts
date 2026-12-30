@@ -1,6 +1,6 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { portraitPrompt } from '../../web/prompt.js';
+import { composePortraitPrompt } from '../../web/prompt.js';
 import { isAccess, type PermissionDenial } from '../cli/types.ts';
 import { backendId, type Device, type Folder } from '../device/device.ts';
 import type { HubLink } from '../device/link.ts';
@@ -285,11 +285,10 @@ export class Control {
     this.p.engine.bus.emit('event', { type: 'task', projectId: t.project_id, id: t.id });
   }
   async draw(who: Character, a: any): Promise<unknown> {
-    const { engine, devices } = this.p;
-    const can = (d: DeviceView, b: string): boolean => d.online && d.backends.some((x) => x.id === b && x.ready);
-    const all = (a.device ? [this.device(a.device)] : devices.list()).flatMap((d) => IMAGE_BACKENDS.filter((b) => (!a.backend || a.backend === b) && can(d, b)).map((b) => ({ d, b })));
-    if (!all.length) throw new HttpError(400, `그림을 만들 수 있는 도구가 없습니다. ${IMAGE_BACKENDS.join('나 ')}가 설치된 기기가 필요합니다`);
-    const run = engine.draw(who.id, all[0].b, all[0].d.id, a.prompt ?? portraitPrompt(who)), done = !a.wait || await this.wait(() => this.p.store.runRow(run)?.status !== 'running', a.timeout);
+    const { engine, device } = this.p, selected = backendId(a.backend);
+    const deviceId = a.device ? this.device(a.device).id : device.id;
+    const { character, profile, portrait_extra } = this.characters.detail(who.id);
+    const run = engine.draw(who.id, selected, deviceId, a.prompt ?? composePortraitPrompt({ ...character, profile, portrait_extra }), a.model), done = !a.wait || await this.wait(() => this.p.store.runRow(run)?.status !== 'running', a.timeout);
     return { draft: run, done: !!a.wait && done, ...this.characters.view(who.id) };
   }
 
@@ -478,7 +477,7 @@ export const OPS: Record<string, Op> = {
   'character create': { doc: '캐릭터를 만든다. 총괄로 세우려면 project update --character', args: { name: { doc: '캐릭터 이름', required: true }, role: { doc: '역할' }, look: { doc: '외모. 그림을 그릴 때만 쓴다' } }, run: (c, a) => c.characters.view(c.characters.create(a).id) },
   'character set': { doc: '이름, 역할, 외모를 바꾼다', args: { character, name: { doc: '새 이름' }, role: { doc: '역할' }, look: { doc: '외모. 그림을 그릴 때만 쓴다' } }, run: (c, a) => { const x = c.character(a.character); c.characters.update(x.id, a); return c.characters.view(x.id); } },
   'character photo': { doc: '사진 파일을 프로필로 쓴다. 3:4 세로 사진이 알맞다', args: { character, file: { doc: 'PNG, JPEG, WebP 파일 경로', type: 'path', required: true } }, run: (c, a) => { const x = c.character(a.character); c.characters.photoFrom(x.id, a.file); return c.characters.view(x.id); } },
-  'character draw': { doc: `사진 시안을 만든다 (${IMAGE_BACKENDS.join(', ')}, 1~2분)`, args: { character, prompt: { doc: '그림 프롬프트. 없으면 캐릭터 설정으로 만든 기본 프롬프트' }, backend: { doc: IMAGE_BACKENDS.join(', ') }, device: { doc: '그릴 기기' }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.draw(c.character(a.character), a) },
+  'character draw': { cli: '비용이 발생할 수 있으므로 캐릭터 화면이나 사용자 CLI에서 직접 생성하세요', doc: `사진 시안을 만든다 (${IMAGE_BACKENDS.join(', ')})`, args: { character, prompt: { doc: '그림 프롬프트. 없으면 기본과 저장한 추가 프롬프트를 합친다' }, backend: { doc: IMAGE_BACKENDS.join(', '), required: true }, model: { doc: 'OpenRouter 이미지 출력 모델 (OpenRouter 사용 시 필수)' }, device: { doc: '그릴 기기. 없으면 허브 기기' }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.draw(c.character(a.character), a) },
   'character apply': { doc: '시안을 프로필로 쓴다', args: { character, draft: { doc: '시안 id', required: true } }, run: (c, a) => { const x = c.character(a.character); c.characters.photoFrom(x.id, c.p.engine.draftFile(x.id, a.draft)); return c.characters.view(x.id); } },
   'character drop': { doc: '시안을 지운다', args: { character, draft: { doc: '시안 id', required: true } }, run: (c, a) => c.p.engine.dropDraft(c.character(a.character).id, a.draft) },
   'character default': { doc: '기본 이미지로 되돌린다', args: { character }, run: (c, a) => c.characters.setAvatar(c.character(a.character).id, null) },

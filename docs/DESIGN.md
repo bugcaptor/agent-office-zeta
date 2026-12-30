@@ -255,13 +255,11 @@ codex의 누적 토큰과 claude의 누적 비용은 허브가 직전 값과의 
 
 0.2까지는 프로젝트마다 캐릭터를 따로 두었다. 처음 켤 때 데이터베이스를 `aoz.db.v1`로 복사해 두고, 프로젝트의 캐릭터를 목록으로 옮겨 그 프로젝트의 총괄로 세운다.
 
-성격 프롬프트는 가져오지 않았다.
+기존 Agent Office `agent-office.character` schemaVersion 1의 `.aoc.json`과 ZIP을 읽고 쓴다. 이름·역할·`portraitRequest`(외모)는 기존 AOZ 행, 초상화는 `characters/<id>/avatar`, 나머지는 수정 가능한 `characters/<id>/original.json`에 둔다. 레거시 `appearance`는 파일에 `portraitRequest`가 없을 때 외모의 초기값으로도 쓰인다. 미지의 프로필/최상위 값과 호환 자산은 유지된다. AOZ 추가 이미지 프롬프트는 문자열 확장 필드 `aozPortraitExtra`로 내보낸다. 캐릭터 상세에만 호환 정보를 싣고, 대화 문맥이나 전체 캐릭터 목록에는 넣지 않는다. 호환 포맷의 초상화는 2MB 이하 PNG이고 스프라이트/미니미는 각각 1MB 이하 PNG다. 브라우저에서 내보낼 때 초상화가 규격에 맞지 않으면 480×640 PNG로 바꾼다. CLI 내보내기는 그 사진을 빼고 알린다.
 
-- 사진은 올리거나, 이미지 생성 도구가 있는 CLI(codex, agy)로 시안을 만들어 고른다. 빈 임시 폴더에서 실행하고 `out.png`만 가져온다. 프롬프트는 기존 Agent Office의 초상화 프롬프트에서 색을 무작위로 정하는 줄만 뺀 것이다.
-- 사진이 없으면 기본 이미지(`web/default-avatar.jpg`) 하나를 쓴다.
-- 올린 파일은 내용으로 PNG·JPEG·WebP인지 확인한다. 브라우저에서 480×640으로 잘라 보낸다.
-
-기존 Agent Office의 캐릭터 파일(`agent-office.character`, schemaVersion 1)을 들이고 내보낸다. 이름, 역할, `portraitRequest`(외모), 초상화만 캐릭터로 옮기고, 초상화를 뺀 원본은 `characters/<id>/original.json`에 둔다. 내보낼 때는 그 원본 위에 지금 값을 덮으므로 모르는 필드도 남는다. 원본은 대화에도 `aoz` 결과에도 넣지 않고, 보관한 값의 이름만 보여 준다. 포맷이 2MB 이하 PNG만 받으므로 맞지 않는 사진은 화면이 480x640 PNG로 바꿔 넣고, 명령으로 내보낼 때는 빼고 알린다.
+- `web/prompt.js`는 기존 Agent Office의 PC-98 초상화 프롬프트를 토대로 작성 중인 이름·역할·외모·유형·색상과 별도 추가 프롬프트를 합친다. 브라우저의 미리보기·복사·직접 생성, CLI의 기본 이미지 요청이 이를 공유한다. CLI에는 생성한 파일을 `out.png`로 저장하라는 실행 지시만 별도로 전달한다.
+- 시안은 현재 사진과 분리한다. 기존 캐릭터는 `characters/<id>/drafts`, 만들기 전에는 무작위 폼 범위로 `tmp/character-previews`에 둔다. 만들기 전 시안은 24시간 뒤 만료된다. 적용은 완료된 시안을 골라야 한다. 별도로 올린 PNG·JPEG·WebP는 브라우저에서 480×640 PNG로 맞춘 미리보기를 적용한다. 사진이 없으면 `web/default-avatar.jpg`를 쓴다.
+- 허브는 기능을 보고한 온라인 기기에만 요청한다. Codex는 `image_generation` 기능이 켜져 있어야 하며, Antigravity는 자동 확인 수단이 없어 관리자가 실행 기기에서 활성화한다. CLI는 등록한 프로젝트 폴더가 아닌 빈 임시 폴더에서 샌드박스로 실행한다. 실행 기기의 기존 로그인/인증은 유지한다. OpenRouter는 기존 키와 이미지용 모델 목록을 사용하며 명시적으로 선택한 모델에만 요청한다(자동 재시도·제공자 대체 없음). API 결과는 응답 내 PNG·JPEG·WebP 데이터만 받으며 외부 이미지 URL은 내려받지 않는다.
 
 ## 접근
 

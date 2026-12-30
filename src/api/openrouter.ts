@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Access, LimitWindow, RunEvent, RunSpec, WorkModel } from '../cli/types.ts';
 import { hasTokenCounts, noTokens } from '../cli/types.ts';
-import { clip, dataDir, digest, errorText, writeAtomic } from '../util.ts';
+import { clip, dataDir, digest, errorText, imageType, writeAtomic } from '../util.ts';
 import { secret } from './secrets.ts';
 import { toolsFor, useTool } from './tools.ts';
 
@@ -26,6 +26,87 @@ async function models(): Promise<any[]> {
   const r = await fetch(`${base()}/models`, { signal: AbortSignal.timeout(15_000) });
   if (!r.ok) throw new Error(`모델 목록을 받지 못했습니다 (${r.status})`);
   return ((await r.json()) as any).data;
+}
+
+export interface ImageModel { id: string; name: string }
+interface ImageRoute extends ImageModel { text: boolean }
+const IMAGE_BYTES = 20 * 1024 * 1024;
+let imageCatalog: { base: string; at: number; models: ImageRoute[] } | undefined;
+
+async function imageModels(): Promise<ImageRoute[]> {
+  const endpoint = base();
+  if (imageCatalog?.base === endpoint && Date.now() - imageCatalog.at < 10 * 60_000) return imageCatalog.models;
+  let list: any[];
+  try {
+    const r = await fetch(`${endpoint}/models`, { signal: AbortSignal.timeout(15_000), redirect: 'error' });
+    if (!r.ok) { await r.body?.cancel(); throw new Error(); }
+    list = (await readImageJson(r, 8 * 1024 * 1024)).data;
+  } catch { throw new Error('OpenRouter 이미지 모델 목록을 불러오지 못했습니다'); }
+  if (!Array.isArray(list)) throw new Error('OpenRouter 이미지 모델 목록의 형식을 읽을 수 없습니다');
+  const available = list.flatMap((m): ImageRoute[] => {
+    const inputs = m?.architecture?.input_modalities, outputs = m?.architecture?.output_modalities;
+    if (typeof m?.id !== 'string' || !m.id || !Array.isArray(inputs) || !inputs.includes('text') || !Array.isArray(outputs) || !outputs.includes('image') || m.id.startsWith('openrouter/')) return [];
+    return [{ id: m.id, name: typeof m.name === 'string' && m.name ? m.name : m.id, text: outputs.includes('text') }];
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  imageCatalog = { base: endpoint, at: Date.now(), models: available };
+  return available;
+}
+
+export async function listImageModels(): Promise<ImageModel[]> {
+  if (!secret('openrouter')) throw new Error('이 기기에 OpenRouter API 키가 없습니다');
+  return (await imageModels()).map(({ id, name }) => ({ id, name }));
+}
+
+/** One explicit image request. Never retry, route to another model/provider, or fetch a returned URL. */
+export async function runImageApi(modelId: string, prompt: string, signal: AbortSignal, emit: (e: RunEvent) => void): Promise<void> {
+  signal.throwIfAborted();
+  const auth = headers(), model = (await imageModels()).find((m) => m.id === modelId);
+  signal.throwIfAborted();
+  if (!model) throw new Error('OpenRouter의 이미지 출력 모델을 선택하세요');
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
+  let r: Response;
+  try {
+    r = await fetch(`${base()}/chat/completions`, { method: 'POST', headers: auth, signal: requestSignal, redirect: 'error', body: JSON.stringify({
+      model: model.id, messages: [{ role: 'user', content: prompt }], stream: false,
+      modalities: model.text ? ['image', 'text'] : ['image'], provider: { allow_fallbacks: false },
+    }) });
+  } catch { throw new Error('OpenRouter 이미지 요청 연결에 실패했거나 시간이 초과되었습니다'); }
+  if (!r.ok) {
+    await r.body?.cancel().catch(() => {});
+    const reason: Record<number, string> = { 400: '요청이나 모델을 지원하지 않습니다', 401: 'API 키가 올바르지 않습니다', 402: '잔액이나 사용 한도를 확인하세요', 403: '이 계정에서 허용되지 않습니다', 404: '모델을 사용할 수 없습니다', 429: '요청 한도에 도달했습니다' };
+    throw new Error(`OpenRouter ${r.status}: ${reason[r.status] ?? '이미지 요청에 실패했습니다'}`);
+  }
+  const result = await readImageJson(r, 30 * 1024 * 1024);
+  const usage = result?.usage;
+  if (Number.isFinite(usage?.cost)) emit({ t: 'usage-part', at: Date.now(), model: model.id, tokens: null, costUsd: usage.cost });
+  const images = result?.choices?.[0]?.message?.images;
+  for (const entry of Array.isArray(images) ? images : []) {
+    const url = entry?.image_url?.url;
+    if (typeof url !== 'string') continue;
+    const match = /^data:(image\/(?:png|jpeg|webp));base64,([a-z\d+/]+={0,2})$/i.exec(url);
+    if (!match || match[2].length > Math.ceil(IMAGE_BYTES / 3) * 4) continue;
+    const data = Buffer.from(match[2], 'base64');
+    if (data.length <= IMAGE_BYTES && imageType(data) === match[1].toLowerCase()) { emit({ t: 'image', data: match[2] }); return; }
+  }
+  throw new Error(result?.error ? 'OpenRouter가 이미지 생성에 실패했습니다' : 'OpenRouter 응답에 지원되는 이미지가 없습니다');
+}
+
+async function readImageJson(r: Response, max: number): Promise<any> {
+  const reader = r.body?.getReader();
+  if (!reader) throw new Error('OpenRouter가 빈 이미지 응답을 반환했습니다');
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read().catch(() => { throw new Error('OpenRouter 이미지 응답이 끊겼거나 시간이 초과되었습니다'); });
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) { await reader.cancel().catch(() => {}); throw new Error('OpenRouter 이미지 응답이 너무 큽니다'); }
+      chunks.push(Buffer.from(value));
+    }
+    try { return JSON.parse(Buffer.concat(chunks, size).toString('utf8')); }
+    catch { throw new Error('OpenRouter 이미지 응답의 형식을 읽을 수 없습니다'); }
+  } finally { reader.releaseLock(); }
 }
 
 let windows: { at: number; of: Map<string, number> } | null = null;

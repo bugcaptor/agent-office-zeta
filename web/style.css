@@ -137,7 +137,23 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .log { display: grid; gap: .6rem; font-size: .92rem; } .log li { min-width: 0; } .log .user { background: var(--tint); border-radius: 8px; padding: .5rem .75rem; white-space: pre-wrap; overflow-wrap: anywhere; } .log .tool code { display: block; font-size: .8rem; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .log .host { border-left: 3px solid var(--line); padding-left: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--soft); font-size: .85rem; max-height: 14rem; overflow-y: auto; } .log .note { color: var(--soft); font-size: .85rem; } .log .error { color: var(--bad); }
 fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 1rem 0 0; display: grid; gap: .8rem; min-width: 0; } fieldset:first-child { border-top: 0; padding-top: 0; } legend { font-weight: 700; font-size: 1.05rem; padding: 0; float: left; } legend + * { clear: both; } fieldset > * { min-width: 0; }
 .settings { gap: 1.4rem; } .savebar { position: sticky; bottom: 0; display: flex; align-items: center; gap: .5rem; margin: 0 -1rem -1rem; padding: .7rem 1rem; background: var(--paper); border-top: 1px solid var(--line); font-size: .9rem; } .savebar span { flex: 1; color: var(--soft); }
-.portrait-editor { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1rem; align-items: start; } .portrait-editor details { grid-column: 1 / -1; min-width: 0; } .portrait-editor details[open] summary { margin-bottom: .7rem; }
+.character-top h1 { min-width: 0; overflow-wrap: anywhere; }
+.character-columns { display: grid; gap: 1.5rem; align-items: start; }
+.character-info, .character-file { gap: 1.4rem; }
+.character-advanced[open] > summary, .character-prompts details[open] > summary { margin-bottom: .7rem; }
+.character-prompts textarea[readonly] { background: var(--sunk); }
+.character-legacy { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .8rem; align-items: start; }
+.character-json { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.character-form [aria-invalid=true] { border-color: var(--bad); }
+.character-form .savebar { z-index: 1; flex-wrap: wrap; }
+.portrait-editor, .portrait-candidate { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1rem; align-items: start; }
+.portrait-candidate, .portrait-generator { border-top: 1px solid var(--line); padding-top: .8rem; }
+.legacy-image img { max-width: 100%; max-height: 9rem; object-fit: contain; justify-self: start; }
+@media (min-width: 1050px) { .character-columns { grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); gap: 2rem; } }
+@media (max-width: 420px) {
+  .character-basic { grid-template-columns: 1fr; }
+  :is(.portrait-editor, .portrait-candidate) .portrait.large { width: 5.25rem; height: 7rem; }
+}
 .cast { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: 1.5rem 1.1rem; } .cast a { display: grid; gap: .1rem; color: inherit; text-decoration: none; overflow-wrap: anywhere; } .cast .portrait { margin-bottom: .45rem; } .cast a:hover .portrait, .picks button:hover .portrait { box-shadow: 0 0 0 2px var(--tie); } .cast .leads { color: var(--teal); }
 .lead { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1rem; align-items: start; } .lead h2 { overflow-wrap: anywhere; } .lead select.bare { width: auto; max-width: 100%; margin-top: .4rem; font-size: max(.88rem, var(--edit-font-min, 0px)); padding: .2rem .4rem; min-height: 0; }
 .picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.25rem, 1fr)); gap: .8rem; } .picks button { display: grid; gap: .3rem; padding: 0; border: 0; background: none; white-space: normal; font-size: .85rem; line-height: 1.3; justify-items: center; align-content: start; overflow-wrap: anywhere; } .picks [aria-pressed=true] .portrait { box-shadow: 0 0 0 3px var(--tie); } .picks [aria-pressed=true] span { font-weight: 700; }
@@ -163,7 +179,12 @@ fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 1re
 .tasks .task-muted:not(:hover, :focus-visible) .dot.done { background: color-mix(in srgb, var(--teal) 55%, var(--task-muted-meta)); }
 .tasks .task-muted:not(:hover, :focus-visible) .portrait { filter: saturate(.5); opacity: .78; }
 .imports > li { display: flex; align-items: center; gap: .7rem; padding: .5rem 0; } .imports > li + li { border-top: 1px solid var(--line); } .imports > li > div { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; } .imports select { width: 11rem; flex: none; }
-.drafts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr)); gap: .75rem; } .drafts img, .blank { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; object-position: top; border-radius: 8px; display: block; } .blank { display: grid; place-content: center; text-align: center; padding: .5rem; font-size: .8rem; background: var(--sunk); color: var(--soft); overflow: hidden; overflow-wrap: anywhere; } .blank.running { animation: pulse 1.8s ease-in-out infinite; } .blank.failed { color: var(--bad); } .drafts .buttons { justify-content: space-between; margin-top: .3rem; }
+.drafts { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: .75rem; }
+.drafts li { display: grid; align-content: start; gap: .3rem; min-width: 0; overflow-wrap: anywhere; }
+.drafts img, .drafts .blank { width: 100%; aspect-ratio: 3 / 4; object-fit: contain; background: var(--sunk); border-radius: 8px; display: block; }
+.drafts .blank { display: grid; align-items: center; text-align: center; padding: .5rem; font-size: .8rem; color: var(--soft); overflow: auto; }
+.drafts .blank.running { animation: pulse 1.8s ease-in-out infinite; } .drafts .blank.failed { color: var(--bad); }
+.drafts .chosen img { box-shadow: 0 0 0 2px var(--tie); }
 .linked { display: grid; gap: .8rem; } .linked li { display: flex; gap: .6rem; align-items: flex-start; } .linked li > div { flex: 1; min-width: 0; display: grid; gap: .2rem; } .linked small, .folders small { overflow-wrap: anywhere; } .linked:empty { display: none; }
 
 .wide { max-width: 68rem; margin: 0 auto; padding: 1.25rem 1rem 3rem; gap: 2rem; } .page section { display: grid; gap: .9rem; } .page section > * { min-width: 0; } .page section > button { justify-self: start; }

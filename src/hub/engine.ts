@@ -1,12 +1,12 @@
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { noTokens, type BackendId, type RunEvent, type RunSpec, type Tokens } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
 import type { Load } from '../device/load.ts';
 import { usageCost } from '../usage/daily.ts';
 import { cacheProfile } from '../usage/pricing.ts';
-import { bytes, clip, dataDir, errorText, HttpError, id, log } from '../util.ts';
+import { bytes, clip, dataDir, errorText, HttpError, id, imageType, log } from '../util.ts';
 import { parseReply, type Action } from './actions.ts';
 import { compactDue, decide, DEFAULT_OPEN_TOKENS, guessTokens, hitChance, roomIn, type Choice, type State } from './continuity.ts';
 import type { Devices } from './devices.ts';
@@ -41,8 +41,11 @@ export type BusEvent =
   | { type: 'devices' }
   | { type: 'load'; loads: Record<string, Load | null> };
 
-/** 그림을 만들 수 있는 CLI. claude와 pi에는 이미지 생성 도구가 없다. */
-export const IMAGE_BACKENDS: BackendId[] = ['codex', 'agy'];
+/** Candidates only; each connected device must advertise the actual capability. */
+export const IMAGE_BACKENDS: BackendId[] = ['codex', 'agy', 'openrouter'];
+export const PREVIEW_SCOPE = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+const PREVIEW_TTL = 24 * 3_600_000;
+const MAX_DRAFT_BYTES = 20 * 1024 * 1024;
 
 /** 이 턴이 무엇에서 이어졌는지. person: 사람의 말에서 바로 이어진 턴이다. */
 export interface Chain { depth: number; hops: number; person: boolean }
@@ -73,6 +76,7 @@ export class Engine {
   private windows = new Map<string, number | null>();
   private timer: NodeJS.Timeout | null = null;
   private paused = false;
+  private nextPreviewCleanup = 0;
   /** 줄 선 작업이 다음 실행에 물려줄 것 */
   private chains = new Map<number, Chain>();
   /** 세션이 부른 데몬 명령. Control이 채운다. */
@@ -92,7 +96,7 @@ export class Engine {
     this.quota.onChange = this.fallback.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
     devices.onEvent = (device, runId, seq, event) => {
       const r = this.store.runRow(runId);
-      if (r && (!r.meta.worktree || r.device_id === device)) this.onEvent(runId, seq, event);
+      if (r && (!(r.meta.worktree || r.kind === 'image') || r.device_id === device)) this.onEvent(runId, seq, event);
     };
     devices.onOnline = (deviceId) => this.resume(deviceId);
   }
@@ -102,7 +106,7 @@ export class Engine {
     this.resume(this.devices.local.id);
     // 잠들었다 깨어도 벽시계로 다시 본다. 때가 된 작업이 없으면 아무것도 읽지 않는다.
     this.timer = setInterval(() => {
-      this.compactIdle(); this.wake();
+      this.compactIdle(); this.wake(); this.cleanPreviews();
       // Retry lost/timed-out Git probes without requiring a new chat turn.
       for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT t.project_id FROM tasks t JOIN task_log l ON l.task_id=t.id AND l.kind='worktree' WHERE t.status='queued'`)) this.pump(p.project_id);
     }, 20_000);
@@ -118,7 +122,7 @@ export class Engine {
     this.quota.reconnect(deviceId);
     this.worktrees.reset(deviceId);
     for (const r of this.store.all<RunRow>(`SELECT * FROM runs WHERE status='running' AND device_id=?`, deviceId)) {
-      if (r.meta.worktree && r.meta.stopRequested) void this.devices.call(deviceId, 'run.stop', { runId: r.id }).catch(() => {});
+      if ((r.meta.worktree && r.meta.stopRequested) || (r.kind === 'image' && r.meta.dropped)) void this.devices.call(deviceId, 'run.stop', { runId: r.id }).catch(() => {});
       this.devices.replay(deviceId, r.id, this.live.get(r.id)?.seq ?? r.seq);
     }
     for (const p of this.store.all<Project>('SELECT * FROM projects WHERE archived=0')) { this.tick(p.id); this.pump(p.id); }
@@ -377,7 +381,12 @@ export class Engine {
   }
 
   private finish(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
-    if (run.meta.worktree && run.meta.stopRequested) e = { ...e, ok: false, error: '중단됨' };
+    if ((run.meta.worktree && run.meta.stopRequested) || (run.kind === 'image' && run.meta.dropped)) e = { ...e, ok: false, error: '중단됨' };
+    if (run.kind === 'image') {
+      const file = this.draftPath(run.project_id, run.id);
+      if (e.ok && !existsSync(file)) e = { ...e, ok: false, error: '사용할 수 있는 이미지 시안을 받지 못했습니다' };
+      if (!e.ok) rmSync(file, { force: true });
+    }
     if (e.permissionDenials?.length) run.meta = { ...run.meta, permissionDenials: e.permissionDenials };
     const endRun = () => this.store.update('runs', { id: run.id }, { status: e.ok ? 'done' : 'failed', ended_at: Date.now(), error: e.error, seq: live.seq,
       ...(e.permissionDenials?.length ? { meta: run.meta } : {}) });
@@ -812,37 +821,68 @@ export class Engine {
 
   // ── 프로필 사진 시안
 
-  private draftDir(cid: string): string { return join(dataDir(), 'characters', cid, 'drafts'); }
-  draftFile(cid: string, runId: string): string { return join(this.draftDir(cid), `${runId.replace(/\W/g, '')}.img`); }
+  private draftDir(cid: string): string {
+    return PREVIEW_SCOPE.test(cid) ? join(dataDir(), 'tmp', 'character-previews', cid) : join(dataDir(), 'characters', cid, 'drafts');
+  }
+  private draftPath(cid: string, runId: string): string { return join(this.draftDir(cid), `${runId.replace(/\W/g, '')}.img`); }
+  draftFile(cid: string, runId: string): string {
+    const run = this.store.runRow(runId), path = this.draftPath(cid, runId);
+    if (run?.kind !== 'image' || run.project_id !== cid || run.status !== 'done' || run.meta.dropped || this.expired(run) || !existsSync(path)) throw new HttpError(404, '완료된 이미지 시안이 없습니다');
+    return path;
+  }
 
-  /** 시안 실행의 project_id에는 캐릭터 id가 들어간다. */
-  draw(cid: string, backend: BackendId, deviceId: string, prompt: string): string {
+  /** project_id contains either a character id or the unsaved form's random preview scope. */
+  draw(cid: string, backend: BackendId, deviceId: string, prompt: string, model?: string): string {
     if (!IMAGE_BACKENDS.includes(backend)) throw new HttpError(400, '이 백엔드는 이미지를 만들지 못합니다');
-    if (!prompt.trim() || prompt.length > 4_000) throw new HttpError(400, '프롬프트는 1~4000자입니다');
-    if (!this.devices.online(deviceId)) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
-    if (this.store.one(`SELECT 1 FROM runs WHERE project_id=? AND kind='image' AND status='running'`, cid)) throw new HttpError(409, '이미 시안을 만들고 있습니다');
-    const runId = this.begin({ row: { project_id: cid, task_id: null, kind: 'image', backend, model: null, device_id: deviceId, meta: {} }, spec: { backend, mode: 'image', prompt } });
+    if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 32_000) throw new HttpError(400, '프롬프트는 1~32000자입니다');
+    this.requireImageDevice(deviceId, backend);
+    if (backend === 'openrouter' && (typeof model !== 'string' || !model.trim() || model.length > 200)) throw new HttpError(400, 'OpenRouter 이미지 모델을 선택하세요');
+    if (backend !== 'openrouter' && model !== undefined) throw new HttpError(400, 'CLI 이미지 생성은 기기의 기본 모델을 사용합니다');
+    if (this.store.one(`SELECT 1 FROM runs WHERE project_id=? AND kind='image' AND status='running' AND json_extract(meta,'$.dropped') IS NULL`, cid)) throw new HttpError(409, '이미 시안을 만들고 있습니다');
+    const runId = this.begin({ row: { project_id: cid, task_id: null, kind: 'image', backend, model: model ?? null, device_id: deviceId, meta: PREVIEW_SCOPE.test(cid) ? { preview: true } : {} }, spec: { backend, mode: 'image', prompt, model } });
     this.emit({ type: 'project', id: cid });
     return runId;
   }
 
-  private saveDraft(run: RunRow, data: string): void {
-    mkdirSync(this.draftDir(run.project_id), { recursive: true });
-    writeFileSync(this.draftFile(run.project_id, run.id), Buffer.from(data, 'base64'), { mode: 0o600 });
+  private requireImageDevice(deviceId: string, backend: BackendId): void {
+    const device = this.devices.get(deviceId);
+    if (!device?.online) throw new HttpError(503, '이미지를 만들 기기가 연결되어 있지 않습니다');
+    if (!device.backends.some((x) => x.id === backend && x.ready && x.image)) throw new HttpError(409, '이 기기에 선택한 이미지 생성 기능이 없습니다');
+  }
+  imageModels(deviceId: string): Promise<unknown> {
+    this.requireImageDevice(deviceId, 'openrouter');
+    return this.devices.call(deviceId, 'image.models', {});
   }
 
-  drafts(cid: string): { id: string; status: string; error: string | null; backend: string; startedAt: number }[] {
-    return this.store.all<RunRow>(`SELECT * FROM runs WHERE project_id=? AND kind='image' ORDER BY started_at DESC LIMIT 12`, cid)
-      .filter((r) => !r.meta.dropped && (r.status === 'running' || (r.status === 'failed' && Date.now() - r.started_at < 3_600_000) || existsSync(this.draftFile(cid, r.id))))
-      .map((r) => ({ id: r.id, status: r.status, error: r.error, backend: r.backend, startedAt: r.started_at }));
+  private saveDraft(run: RunRow, data: string): void {
+    if (run.kind !== 'image' || run.meta.dropped || this.expired(run) || typeof data !== 'string' || data.length > Math.ceil(MAX_DRAFT_BYTES / 3) * 4) return;
+    const picture = Buffer.from(data, 'base64');
+    if (picture.length > MAX_DRAFT_BYTES || !imageType(picture)) return;
+    mkdirSync(this.draftDir(run.project_id), { recursive: true });
+    writeFileSync(this.draftPath(run.project_id, run.id), picture, { mode: 0o600 });
+  }
+
+  private expired(run: RunRow): boolean { return run.meta.preview === true && run.started_at < Date.now() - PREVIEW_TTL; }
+  private cleanPreviews(): void {
+    if (Date.now() < this.nextPreviewCleanup) return;
+    this.nextPreviewCleanup = Date.now() + 3_600_000;
+    for (const r of this.store.all<RunRow>(`SELECT * FROM runs WHERE kind='image' AND started_at<? AND json_extract(meta,'$.preview')=1 AND json_extract(meta,'$.dropped') IS NULL`, Date.now() - PREVIEW_TTL)) {
+      void this.dropDraft(r.project_id, r.id).catch(() => {});
+    }
+  }
+  drafts(cid: string): { id: string; status: string; error: string | null; backend: string; model: string | null; device_id: string; startedAt: number }[] {
+    return this.store.all<RunRow>(`SELECT * FROM runs WHERE project_id=? AND kind='image' AND json_extract(meta,'$.dropped') IS NULL ORDER BY started_at DESC, rowid DESC LIMIT 12`, cid)
+      .filter((r) => !this.expired(r) && (r.status === 'running' || (r.status === 'failed' && Date.now() - r.started_at < 3_600_000) || existsSync(this.draftPath(cid, r.id))))
+      .map((r) => ({ id: r.id, status: r.status, error: r.error, backend: r.backend, model: r.model, device_id: r.device_id, startedAt: r.started_at }));
   }
   async dropDraft(cid: string, runId: string): Promise<void> {
     const run = this.store.runRow(runId);
     if (!run || run.project_id !== cid || run.kind !== 'image') throw new HttpError(404, '없는 시안입니다');
-    if (run.status === 'running') await this.devices.call(run.device_id, 'run.stop', { runId });
-    rmSync(this.draftFile(cid, runId), { force: true });
     this.store.update('runs', { id: runId }, { meta: { ...run.meta, dropped: true } });
+    rmSync(this.draftPath(cid, runId), { force: true });
+    if (run.meta.preview) try { rmdirSync(this.draftDir(cid)); } catch { /* other drafts may still be present */ }
     this.emit({ type: 'project', id: cid });
+    if (run.status === 'running') await this.devices.call(run.device_id, 'run.stop', { runId }).catch(() => {});
   }
 
   /** 화면에 보일 대화 상태 */

@@ -20,10 +20,10 @@ export function clip(text: string, max: number, mark = '…'): string {
   return chars.length <= max ? text : chars.slice(0, max).join('') + mark;
 }
 
-export function writeAtomic(file: string, text: string, mode = 0o600): void {
+export function writeAtomic(file: string, data: string | Buffer, mode = 0o600): void {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, text, { mode });
+  writeFileSync(tmp, data, { mode });
   renameSync(tmp, file);
 }
 

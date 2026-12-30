@@ -1,52 +1,73 @@
 import { api, Confirm, Dialog, Field, go, html, Icon, Link, Portrait, toast, useBusy, useData, useRef, useState } from '/lib.js';
-import { PortraitEditor, toPng } from '/portrait.js';
+import { NewPortraitEditor, newPortraitScope, PortraitEditor, PortraitPromptFields, toPng } from '/portrait.js';
+import { AdvancedFields, BasicFields, characterForm, imageBase64 } from '/character-fields.js';
 
-const KEYS = ['name', 'role', 'look'], MAX_PHOTO = 2 * 1024 * 1024;
+const MAX_PHOTO = 2 * 1024 * 1024;
 
 /** 모든 프로젝트가 함께 쓰는 캐릭터 */
 export function Characters({ state, id }) {
-  const [creating, setCreating] = useState(false), [busy, run] = useBusy(), list = state.characters;
+  const [busy, run] = useBusy(), list = state.characters;
+  if (id === 'new') return html`<${CharacterEditor} key="new" state=${state} />`;
   if (id) return html`<${Editor} key=${id} id=${id} state=${state} />`;
   const leads = (c) => state.projects.filter((p) => p.character_id === c.id && !p.archived && !p.solo).map((p) => p.name);
   return html`<main class="page"><header class="top"><button class="ghost only-small" aria-label="프로젝트 목록" onClick=${() => go('/')}><${Icon} name="back" /></button><h1>캐릭터</h1>
-      <div class="buttons"><${ImportButton} state=${state} /><button class="primary" onClick=${() => setCreating(true)}><${Icon} name="plus" />새 캐릭터</button></div></header>
+      <div class="buttons"><${ImportButton} state=${state} /><button class="primary" onClick=${() => go('/characters/new')}><${Icon} name="plus" />새 캐릭터</button></div></header>
     <div class="scroll"><div class="wide stack"><p class="dim">모든 프로젝트가 함께 씁니다. 프로젝트마다 한 명이 총괄을 맡아 대화하고, 작업에는 되도록 서로 다른 얼굴이 붙습니다.</p>
       ${list.length ? html`<ul class="cast">${list.map((c) => html`<li key=${c.id}><${Link} to=${`/characters/${c.id}`}><${Portrait} who=${c} size="card" /><b>${c.name}</b><small>${c.role || '역할 없음'}</small>${leads(c).length > 0 && html`<small class="leads">${leads(c).join(', ')} 총괄</small>`}<//></li>`)}</ul>
         <div class="buttons"><button disabled=${busy} onClick=${() => run(() => exportCharacters(list, true))}>모두 내보내기</button></div>`
-      : html`<div class="empty"><${Portrait} size="large" /><p>아직 캐릭터가 없습니다. 새로 만들거나 기존 Agent Office에서 내보낸 캐릭터 파일(.aoc.json)이나 묶음 zip을 가져오세요.</p></div>`}</div></div>
-    ${creating && html`<${Create} onClose=${() => setCreating(false)} />`}</main>`;
+      : html`<div class="empty"><${Portrait} size="large" /><p>아직 캐릭터가 없습니다. 새로 만들거나 기존 Agent Office에서 내보낸 캐릭터 파일(.aoc.json)이나 묶음 zip을 가져오세요.</p></div>`}</div></div></main>`;
 }
 
-function Create({ onClose }) {
-  const [form, set] = useState({ name: '', role: '', look: '' }), [busy, run] = useBusy();
-  const save = (e) => { e.preventDefault(); run(async () => { const { id } = await api('POST', '/characters', form); onClose(); go(`/characters/${id}`); }); };
-  return html`<${Dialog} title="새 캐릭터" onClose=${onClose}><form class="stack" onSubmit=${save}><${Fields} form=${form} set=${(o) => set({ ...form, ...o })} />
-    <div class="buttons"><button class="primary" disabled=${busy || !form.name.trim()}>만들기</button></div></form><//>`;
-}
-function Fields({ form, set }) {
-  const bind = (k) => ({ value: form[k], onInput: (e) => set({ [k]: e.target.value }) });
-  return html`<div class="two"><${Field} label="이름"><input required ...${bind('name')} /><//><${Field} label="역할"><input ...${bind('role')} placeholder="예: 게임 프로그래머" /><//></div>
-    <${Field} label="외모" hint="그림을 그릴 때만 씁니다."><input ...${bind('look')} placeholder="예: 짧은 청록색 머리, 둥근 안경" /><//>`;
-}
-
+const back = () => html`<button class="ghost" aria-label="모든 캐릭터" onClick=${() => go('/characters')}><${Icon} name="back" /></button>`;
 function Editor({ id, state }) {
-  const { data, error } = useData(`/characters/${id}`, (e) => e.type === 'project' && e.id === id), [edits, setEdits] = useState({}), [busy, run] = useBusy();
-  const back = html`<button class="ghost" aria-label="모든 캐릭터" onClick=${() => go('/characters')}><${Icon} name="back" /></button>`;
-  if (!data) return html`<main class="page"><header class="top">${back}<h1>캐릭터</h1></header><div class="empty"><p>${error ?? '불러오는 중'}</p></div></main>`;
-  const { character: c, drafts, kept } = data, form = { ...Object.fromEntries(KEYS.map((k) => [k, c[k]])), ...edits }, dirty = KEYS.some((k) => form[k] !== c[k]);
-  const save = async (e) => { e.preventDefault(); if (await run(() => api('PATCH', `/characters/${id}`, edits), '캐릭터를 저장했습니다')) setEdits({}); };
-  const leads = state.projects.filter((p) => p.character_id === id && !p.solo);
-  return html`<main class="page"><header class="top">${back}<h1>${c.name}</h1><div class="buttons"><button disabled=${busy} onClick=${() => run(() => openChat({ character_id: id }))}>대화하기</button></div></header>
-    <div class="scroll"><form class="wide narrow stack settings" onSubmit=${save}>
-      <fieldset><legend>캐릭터</legend><${Fields} form=${form} set=${(o) => setEdits((x) => ({ ...x, ...o }))} />
-        ${leads.length > 0 && html`<p class="dim">총괄을 맡은 프로젝트: ${leads.map((p, i) => html`${i ? ', ' : ''}<${Link} to=${`/p/${p.id}`}>${p.name}<//>`)}</p>`}</fieldset>
-      <fieldset><legend>프로필 사진</legend><${PortraitEditor} character=${c} drafts=${drafts} state=${state} form=${form} /></fieldset>
-      <fieldset><legend>캐릭터 파일</legend><p class="dim">기존 Agent Office가 읽는 파일로 내보냅니다.</p>
-        ${kept.length > 0 && html`<p class="dim">여기서 쓰지 않는 값도 보관하고 있다가 그대로 넣습니다: ${kept.join(', ')}</p>`}
-        <div class="buttons"><button type="button" disabled=${busy || dirty} onClick=${() => run(() => exportCharacters([c], false))}>내보내기</button></div></fieldset>
-      <fieldset><legend>캐릭터 지우기</legend><p class="dim">사진과 보관한 값도 지웁니다. 이 얼굴을 쓰던 프로젝트와 작업은 기본 이미지로 돌아갑니다. 나눈 대화는 남습니다.</p>
-        <div class="buttons"><${Confirm} type="button" label="지우기" again="정말 지우기" onConfirm=${async () => { if (await run(() => api('DELETE', `/characters/${id}`), '캐릭터를 지웠습니다')) go('/characters'); }} /></div></fieldset>
-      ${dirty && html`<div class="savebar"><span>저장하지 않은 변경이 있습니다</span><button type="button" class="quiet" onClick=${() => setEdits({})}>되돌리기</button><button class="primary" disabled=${busy}>저장</button></div>`}
+  const { data, error, reload, refresh } = useData(`/characters/${id}`, (e) => e.type === 'project' && e.id === id);
+  if (!data) return html`<main class="page"><header class="top">${back()}<h1>캐릭터</h1></header><div class="empty"><p>${error ?? '불러오는 중'}</p></div></main>`;
+  return html`<${CharacterEditor} state=${state} data=${data} reload=${reload} refresh=${refresh} />`;
+}
+
+function CharacterEditor({ data, state, reload, refresh }) {
+  const [edits, setEdits] = useState({}), [busy, run] = useBusy(), [selected, onSelect] = useState(null);
+  const c = data?.character, id = c?.id, creating = !c;
+  const [scope] = useState(() => creating ? newPortraitScope() : null);
+  const set = (o) => setEdits((x) => ({ ...x, ...(typeof o === 'function' ? o(x) : o) }));
+  const parsed = characterForm(data, edits), { form, body, errors } = parsed;
+  const dirty = Object.keys(edits).length > 0, invalid = !form.name.trim() || Object.keys(errors).length > 0;
+  const save = async (e) => {
+    e.preventDefault();
+    if (busy || invalid || (!creating && !dirty)) return;
+    if (creating) return run(async () => {
+      const photo = selected?.blob ? { avatarPngBase64: await imageBase64(selected.blob) } : selected?.draft ? { draft: selected.draft } : {};
+      const { id: newId } = await api('POST', '/characters', { ...body, ...photo });
+      go(`/characters/${newId}`);
+    }, '캐릭터를 만들었습니다');
+    if (await run(async () => { await api('PATCH', `/characters/${id}`, body); await reload(); }, '캐릭터를 저장했습니다')) setEdits({});
+  };
+  const leads = creating ? [] : state.projects.filter((p) => p.character_id === id && !p.solo);
+  return html`<main class="page"><header class="top character-top">${back()}<h1>${creating ? '새 캐릭터' : c.name}</h1>
+    ${!creating && html`<div class="buttons"><button disabled=${busy} onClick=${() => run(() => openChat({ character_id: id }))}>대화하기</button></div>`}</header>
+    <div class="scroll"><form class="wide stack settings character-form" onSubmit=${save}>
+      <div class="character-columns">
+        <div class="stack character-info">
+          <fieldset disabled=${busy}><legend>캐릭터 정보</legend><${BasicFields} form=${form} errors=${errors} set=${set} />
+            ${leads.length > 0 && html`<p class="dim">총괄을 맡은 프로젝트: ${leads.map((p, i) => html`${i ? ', ' : ''}<${Link} to=${`/p/${p.id}`}>${p.name}<//>`)}</p>`}
+            <${AdvancedFields} data=${data} parsed=${parsed} edits=${edits} set=${set} busy=${busy} />
+          </fieldset>
+          <fieldset disabled=${busy}><legend>이미지 프롬프트</legend><${PortraitPromptFields} form=${form} changeExtra=${(value) => set({ portrait_extra: value })} /></fieldset>
+        </div>
+        <fieldset class="character-photos"><legend>프로필 사진</legend>
+          ${creating ? html`<${NewPortraitEditor} scope=${scope} state=${state} form=${form} selected=${selected} onSelect=${onSelect} disabled=${busy} invalid=${!!(errors.colors || errors.archetype)} />`
+            : html`<${PortraitEditor} character=${c} drafts=${data.drafts} state=${state} form=${form} refresh=${refresh} disabled=${busy} invalid=${!!(errors.colors || errors.archetype)} />`}
+        </fieldset>
+      </div>
+      ${!creating && html`<div class="character-file stack">
+        <fieldset><legend>캐릭터 파일</legend><p class="dim">기존 Agent Office가 읽는 파일로 내보냅니다. 고급 정보와 확장 필드도 포함합니다.</p>
+          <div class="buttons"><button type="button" disabled=${busy || dirty} onClick=${() => run(() => exportCharacters([c], false))}>내보내기</button></div></fieldset>
+        <fieldset><legend>캐릭터 지우기</legend><p class="dim">사진과 보관한 값도 지웁니다. 이 얼굴을 쓰던 프로젝트와 작업은 기본 이미지로 돌아갑니다. 나눈 대화는 남습니다.</p>
+          <div class="buttons"><${Confirm} type="button" disabled=${busy} label="지우기" again="정말 지우기" onConfirm=${async () => { if (await run(() => api('DELETE', `/characters/${id}`), '캐릭터를 지웠습니다')) go('/characters'); }} /></div></fieldset>
+      </div>`}
+      ${(creating || dirty) && html`<div class="savebar"><span>${Object.keys(errors).length ? '캐릭터 정보의 입력을 확인하세요' : !form.name.trim() ? '캐릭터 이름을 입력하세요' : creating ? '작성한 정보와 선택한 사진을 저장합니다' : '저장하지 않은 변경이 있습니다'}</span>
+        ${!creating && html`<button type="button" disabled=${busy} class="quiet" onClick=${() => setEdits({})}>되돌리기</button>`}
+        <button class="primary" disabled=${busy || invalid}>${creating ? '만들기' : '저장'}</button></div>`}
     </form></div></main>`;
 }
 
@@ -106,7 +127,7 @@ function ImportDialog({ list, setList, onClose }) {
         <select aria-label=${`${x.bundle.profile.name} 가져오는 방법`} value=${x.to} onChange=${(e) => setList(list.map((y) => (y === x ? { ...x, to: e.target.value } : y)))}>
           <option value="new">새로 추가</option>${x.twin && html`<option value=${x.twin.id}>있는 것을 바꾸기</option>`}<option value="">가져오지 않음</option></select>`
       : html`<div><b>${x.file}</b><small class="bad-text">${x.error}</small></div>`}</li>`)}</ul>
-    ${chosen.some((x) => x.to !== 'new') && html`<p class="dim">바꾸면 지금 있는 캐릭터의 이름, 역할, 외모, 사진이 파일의 것이 됩니다. 총괄과 작업 배정은 그대로입니다.</p>`}
+    ${chosen.some((x) => x.to !== 'new') && html`<p class="dim">바꾸면 캐릭터 정보와 사진이 가져온 파일의 값으로 바뀝니다. 총괄과 작업 배정은 그대로입니다.</p>`}
     <div class="buttons"><button type="button" class="primary" disabled=${!chosen.length || busy} onClick=${start}>${chosen.length ? `${chosen.length}명 가져오기` : '가져올 캐릭터를 고르세요'}</button></div><//>`;
 }
 
@@ -115,7 +136,7 @@ async function exportCharacters(characters, bundle) {
   const items = [];
   for (const { id, avatar } of characters) {
     const photo = avatar && await (await fetch(`/api/characters/${id}/avatar`)).blob();
-    items.push({ id, ...(photo && (photo.type !== 'image/png' || photo.size > MAX_PHOTO) ? { portrait: await base64(await toPng(photo)) } : {}) });
+    items.push({ id, ...(photo && (photo.type !== 'image/png' || photo.size > MAX_PHOTO) ? { portrait: await imageBase64(await toPng(photo)) } : {}) });
   }
   const r = await fetch('/api/character-files/export', { method: 'POST', headers: { 'x-aoz': '1', 'content-type': 'application/json' }, body: JSON.stringify({ items, bundle }) });
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? '내보내지 못했습니다');
@@ -125,4 +146,3 @@ async function exportCharacters(characters, bundle) {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
   toast(`${a.download} 파일로 내보냈습니다`);
 }
-const base64 = (blob) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1)); r.onerror = no; r.readAsDataURL(blob); });

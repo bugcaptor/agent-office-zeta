@@ -89,7 +89,9 @@ const codex: Adapter = {
   id: 'codex', label: 'Codex',
   launch(spec, { access }) {
     const args = ['exec'];
-    if (spec.mode === 'chat' || access === 'read') args.push('-s', 'read-only');
+    // No interactive approval or sandbox escalation for a portrait.
+    if (spec.mode === 'image') { args.unshift('-a', 'never'); args.push('-s', 'workspace-write', '--ephemeral'); }
+    else if (spec.mode === 'chat' || access === 'read') args.push('-s', 'read-only');
     else if (access === 'full') args.push('--dangerously-bypass-approvals-and-sandbox');
     else args.push('--approve-for-me');
     args.push('--json', '--skip-git-repo-check');
@@ -190,7 +192,8 @@ const agy: Adapter = {
     if (spec.session) args.push('--conversation', spec.session);
     if (spec.model) args.push('--model', spec.model);
     if (spec.effort) args.push('--effort', spec.effort);
-    if (spec.mode === 'chat') args.push('--sandbox', '--disable-slash-commands');
+    if (spec.mode === 'image') args.push('--mode', 'accept-edits', '--sandbox', '--disable-slash-commands', '--no-server');
+    else if (spec.mode === 'chat') args.push('--sandbox', '--disable-slash-commands');
     else if (access === 'read') args.push('--mode', 'plan', '--sandbox');
     else if (access === 'full') args.push('--dangerously-skip-permissions');
     else args.push('--mode', 'auto');

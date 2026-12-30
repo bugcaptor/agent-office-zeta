@@ -11,7 +11,7 @@ import { readConfig, saveConfig } from '../config.ts';
 import { backendId } from '../device/device.ts';
 import { readCharacters, zip, zipName } from '../hub/character.ts';
 import { Control, type Parts } from '../hub/control.ts';
-import { IMAGE_BACKENDS, type BusEvent } from '../hub/engine.ts';
+import { IMAGE_BACKENDS, PREVIEW_SCOPE, type BusEvent } from '../hub/engine.ts';
 import type { Message, Project, Task } from '../hub/store.ts';
 import { lastTaskExecution, taskDisplay } from '../hub/task-display.ts';
 import { projectDailyCost } from '../usage/daily.ts';
@@ -472,18 +472,39 @@ export class HttpHub {
     const picture = (file: string): File => {
       try { const data = readFileSync(file); return new File(data, imageType(data) ?? 'application/octet-stream'); } catch { throw new HttpError(404, '사진이 없습니다'); }
     };
-    on('POST', '/characters', async (req) => ({ id: chars.create(await json(req)).id }));
-    on('GET', '/characters/:id', (_r, [cid]) => ({ character: chars.get(cid), drafts: engine.drafts(cid), kept: chars.kept(cid) }));
-    on('PATCH', '/characters/:id', async (req, [cid]) => chars.update(cid, await json(req)));
+    const preview = (scope: unknown): string => {
+      if (typeof scope !== 'string' || !PREVIEW_SCOPE.test(scope)) throw new HttpError(400, '새 캐릭터의 시안 범위를 확인하세요');
+      return scope;
+    };
+    const draw = async (req: IncomingMessage, scope: string) => {
+      person(req);
+      const b = await json(req, 192 * 1024);
+      if (!b || typeof b.device_id !== 'string' || !b.device_id) throw new HttpError(400, '이미지를 만들 기기를 선택하세요');
+      return { id: engine.draw(scope, backendId(b.backend), b.device_id, b.prompt, b.model) };
+    };
+    on('POST', '/characters', async (req) => {
+      const b = await json(req, 12 * 1024 * 1024);
+      if (b?.draft === undefined) return { id: chars.create(b).id };
+      if (typeof b.draft?.id !== 'string') throw new HttpError(400, '완료된 이미지 시안을 선택하세요');
+      const scope = preview(b.draft.scope), run = b.draft.id;
+      const row = chars.create(b, readFileSync(engine.draftFile(scope, run)));
+      void engine.dropDraft(scope, run).catch(() => {});
+      return { id: row.id };
+    });
+    on('GET', '/characters/:id', (_r, [cid]) => ({ ...chars.detail(cid), drafts: engine.drafts(cid) }));
+    on('PATCH', '/characters/:id', async (req, [cid]) => chars.update(cid, await json(req, 9 * 1024 * 1024)));
     on('DELETE', '/characters/:id', (_r, [cid]) => chars.remove(cid));
     for (const method of ['GET', 'HEAD']) on(method, '/characters/:id/avatar', (_r, [cid]) => picture(chars.avatarFile(chars.get(cid).id)));
     on('PUT', '/characters/:id/avatar', async (req, [cid]) => chars.setAvatar(cid, await readBody(req, 5 * 1024 * 1024)));
     on('DELETE', '/characters/:id/avatar', (_r, [cid]) => chars.setAvatar(cid, null));
-    on('POST', '/characters/:id/drafts', async (req, [cid]) => {
-      const b = await json(req);
-      return { id: engine.draw(chars.get(cid).id, backendId(b.backend), String(b.device_id ?? device.id), String(b.prompt ?? '')) };
-    });
+    on('GET', '/character-image-models', (req, _p, q) => { person(req); return engine.imageModels(q.get('device') ?? ''); });
+    on('GET', '/character-previews/:scope/drafts', (_r, [scope]) => ({ drafts: engine.drafts(preview(scope)) }));
+    on('POST', '/character-previews/:scope/drafts', (req, [scope]) => draw(req, preview(scope)));
+    for (const method of ['GET', 'HEAD']) on(method, '/character-previews/:scope/drafts/:run', (_r, [scope, run]) => picture(engine.draftFile(preview(scope), run)));
+    on('DELETE', '/character-previews/:scope/drafts/:run', (_r, [scope, run]) => engine.dropDraft(preview(scope), run));
+    on('POST', '/characters/:id/drafts', (req, [cid]) => draw(req, chars.get(cid).id));
     for (const method of ['GET', 'HEAD']) on(method, '/characters/:id/drafts/:run', (_r, [cid, run]) => picture(engine.draftFile(chars.get(cid).id, run)));
+    on('POST', '/characters/:id/drafts/:run/apply', (_r, [cid, run]) => chars.photoFrom(cid, engine.draftFile(chars.get(cid).id, run)));
     on('DELETE', '/characters/:id/drafts/:run', (_r, [cid, run]) => engine.dropDraft(chars.get(cid).id, run));
     // 기존 Agent Office와 주고받는 파일
     on('POST', '/character-files/read', async (req, _p, q) => readCharacters(q.get('name') || 'character.json', await readBody(req, 128 * 1024 * 1024)));

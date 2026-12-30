@@ -1,7 +1,7 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { clip, dataDir, errorText, HttpError, id, imageType, sha256, writeAtomic } from '../util.ts';
-import { buildBundle, bundleFile, checkBundle, faceOf, keptOf, MAX_PORTRAIT, readCharacters, zip, type Bundle } from './character.ts';
+import { dataDir, errorText, HttpError, id, imageType, sha256, writeAtomic } from '../util.ts';
+import { buildBundle, bundleFile, checkBundle, compatibilityOf, editCompatibility, encodeBundle, faceField, faceOf, keptOf, MAX_PORTRAIT, portraitPng, readCharacters, zip, type Bundle } from './character.ts';
 import type { Engine } from './engine.ts';
 import type { Character, Store } from './store.ts';
 
@@ -13,6 +13,7 @@ export function pickFace(store: Store, projectId: string): string | null {
 
 const dir = (cid: string): string => join(dataDir(), 'characters', cid);
 const keptFile = (cid: string): string => join(dir(cid), 'original.json');
+const avatarVersion = (data: Buffer | null): string | null => data ? sha256(data.toString('base64')).slice(0, 12) : null;
 const read = (file: string, max: number, what: string): Buffer => {
   let data: Buffer;
   try { data = readFileSync(file); } catch { throw new HttpError(404, `파일을 읽을 수 없습니다: ${file}`); }
@@ -33,23 +34,41 @@ export class Characters {
     if (!c) throw new HttpError(404, '없는 캐릭터입니다');
     return c;
   }
-  private fields(b: any): Partial<Character> {
-    const out: any = {};
-    for (const k of ['name', 'role', 'look'] as const) if (typeof b[k] === 'string') out[k] = clip(b[k].trim(), k === 'look' ? 2_000 : 100);
+  private fields(b: Record<string, unknown>): Partial<Pick<Character, 'name' | 'role' | 'look'>> {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, '캐릭터 정보를 확인하세요');
+    const out: Partial<Pick<Character, 'name' | 'role' | 'look'>> = {};
+    for (const k of ['name', 'role', 'look'] as const) if (typeof b[k] === 'string') out[k] = faceField(k, b[k]);
     if (out.name === '') throw new HttpError(400, '캐릭터 이름을 입력하세요');
     return out;
   }
-  create(b: any): Character {
-    const row = { id: id('chr'), created_at: Date.now(), ...this.fields(b) };
-    if (!row.name) throw new HttpError(400, '캐릭터 이름을 입력하세요');
-    this.store.insert('characters', row);
-    this.changed(row.id);
-    return this.get(row.id);
-  }
-  update(cid: string, b: any): void {
+  create(b: Record<string, unknown>, draft: Buffer | null = null): Character {
     const set = this.fields(b);
-    this.store.update('characters', { id: this.get(cid).id }, set);
-    if (set.name) this.store.run('UPDATE projects SET name=? WHERE solo=1 AND character_id=?', set.name, cid);
+    if (!set.name) throw new HttpError(400, '캐릭터 이름을 입력하세요');
+    if (draft && Object.hasOwn(b, 'avatarPngBase64')) throw new HttpError(400, '프로필 사진은 하나만 선택하세요');
+    const photo = Object.hasOwn(b, 'avatarPngBase64') ? portraitPng(b.avatarPngBase64) : draft;
+    if (photo && !imageType(photo)) throw new HttpError(400, 'PNG, JPEG, WebP 사진만 쓸 수 있습니다');
+    const cid = id('chr'), compat = editCompatibility(null, b, set.name);
+    let created = false;
+    try {
+      this.store.tx(() => {
+        this.store.insert('characters', { ...set, id: cid, created_at: Date.now(), avatar: avatarVersion(photo) });
+        created = true;
+        if (compat !== undefined) writeAtomic(keptFile(cid), compat);
+        if (photo) this.writeAvatar(cid, photo);
+      });
+    } catch (e) { if (created) rmSync(dir(cid), { recursive: true, force: true }); throw e; }
+    this.changed(cid);
+    return this.get(cid);
+  }
+  update(cid: string, b: Record<string, unknown>): void {
+    const c = this.get(cid), set = this.fields(b);
+    const hasCompatibility = ['profile', 'extensions', 'portrait_extra', 'assets'].some((k) => Object.hasOwn(b, k));
+    const compat = hasCompatibility ? editCompatibility(this.original(cid), b, set.name ?? c.name) : undefined;
+    this.store.tx(() => {
+      this.store.update('characters', { id: c.id }, set);
+      if (set.name) this.store.run('UPDATE projects SET name=? WHERE solo=1 AND character_id=?', set.name, cid);
+      if (compat !== undefined) writeAtomic(keptFile(cid), compat);
+    });
     this.changed(cid);
   }
   async remove(cid: string): Promise<void> {
@@ -64,14 +83,16 @@ export class Characters {
   }
 
   avatarFile(cid: string): string { return join(dir(cid), 'avatar'); }
+  private writeAvatar(cid: string, data: Buffer): void {
+    writeAtomic(this.avatarFile(cid), data);
+  }
   setAvatar(cid: string, data: Buffer | null): void {
     this.get(cid);
     if (data) {
       if (!imageType(data)) throw new HttpError(400, 'PNG, JPEG, WebP 사진만 쓸 수 있습니다');
-      mkdirSync(dir(cid), { recursive: true });
-      writeFileSync(this.avatarFile(cid), data, { mode: 0o600 });
+      this.writeAvatar(cid, data);
     } else rmSync(this.avatarFile(cid), { force: true });
-    this.store.update('characters', { id: cid }, { avatar: data ? sha256(data.toString('base64')).slice(0, 12) : null });
+    this.store.update('characters', { id: cid }, { avatar: avatarVersion(data) });
     this.changed(cid);
   }
   photoFrom(cid: string, file: string): void { this.setAvatar(cid, read(file, 20, '사진은')); }
@@ -83,14 +104,27 @@ export class Characters {
 
   // ── 기존 Agent Office와 주고받는 파일. 초상화는 프로필 사진으로 옮기고 나머지 원본을 둔다. 대화에는 넣지 않는다.
 
-  private original(cid: string): Bundle | null { try { return JSON.parse(readFileSync(keptFile(cid), 'utf8')); } catch { return null; } }
+  private original(cid: string): Bundle | null {
+    try {
+      const value = JSON.parse(readFileSync(keptFile(cid), 'utf8'));
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
+      return value;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+      throw new HttpError(500, '보관한 캐릭터 정보를 읽을 수 없습니다');
+    }
+  }
+  detail(cid: string) {
+    const character = this.get(cid), original = this.original(character.id);
+    return { character, kept: keptOf(original), ...compatibilityOf(original) };
+  }
   kept(cid: string): string[] { return keptOf(this.original(cid)); }
   /** over가 있으면 그 캐릭터의 이름, 역할, 외모, 사진을 파일의 것으로 바꾼다. 파일에 사진이 없으면 기본 이미지가 된다. */
   import(value: unknown, over?: string): Character {
     const { portraitPngBase64, ...rest } = checkBundle(value), face = faceOf(rest as Bundle);
-    const cid = over ? this.get(over).id : this.create(face).id;
+    const cid = over ? this.get(over).id : this.create({ ...face }).id;
     writeAtomic(keptFile(cid), JSON.stringify(rest));
-    if (over) this.update(cid, face);
+    if (over) this.update(cid, { ...face });
     this.setAvatar(cid, portraitPngBase64 ? Buffer.from(portraitPngBase64, 'base64') : null);
     return this.get(cid);
   }
@@ -116,7 +150,7 @@ export class Characters {
     if (typeof portrait === 'string') photo = Buffer.from(portrait, 'base64');
     else if (c.avatar) try { photo = readFileSync(this.avatarFile(cid)); } catch { /* 사진이 없다 */ }
     const fits = !!photo && imageType(photo) === 'image/png' && photo.length <= MAX_PORTRAIT;
-    return { name: bundleFile(c.name), data: Buffer.from(JSON.stringify(buildBundle(this.original(cid), c, fits ? photo : null), null, 2)), photo: fits || !c.avatar };
+    return { name: bundleFile(c.name), data: encodeBundle(buildBundle(this.original(cid), c, fits ? photo : null)), photo: fits || !c.avatar };
   }
   exportTo(file: string, list: Character[], many: boolean): object {
     if (!list.length) throw new HttpError(404, '내보낼 캐릭터가 없습니다');

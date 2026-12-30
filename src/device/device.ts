@@ -1,5 +1,5 @@
 import { access } from 'node:fs/promises';
-import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir, platform } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
@@ -8,7 +8,7 @@ import { ADAPTERS } from '../cli/adapters.ts';
 import { track } from '../cli/orphans.ts';
 import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
 import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type RunEvent, type RunSpec, type WorkModel, type WorktreeResult, type WorktreeSpec } from '../cli/types.ts';
-import { listWorkModels, runApi } from '../api/openrouter.ts';
+import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { LoadMeter } from './load.ts';
 import { DeviceWorktrees, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
@@ -19,7 +19,7 @@ import type { DaemonUpdates, UpdateView } from '../update/daemon.ts';
 interface FolderPermissions { access?: Access; claudePermissionMode?: ClaudeFullPermissionMode }
 export interface Folder extends FolderPermissions { id: string; name: string; path: string; access: Access }
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
-export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null }
+export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null; image?: true }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
 export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; update?: UpdateView }
 
@@ -77,9 +77,17 @@ export class Device {
     const clis = await Promise.all(CLI_IDS.map(async (cli): Promise<BackendInfo> => {
       const ready = !!which(cli);
       const detail = ready ? await capture(cli, ['--version'], { timeout: 10_000 }).then((r) => /\d+\.\d+[\w.-]*/.exec(r.out + r.err)?.[0] ?? null, () => null) : null;
-      return { id: cli, label: ADAPTERS[cli].label, kind: 'cli', ready, detail };
+      let image = false;
+      if (detail && cli === 'codex') image = await capture(cli, ['features', 'list'], { timeout: 5_000 })
+        .then(({ code, out }) => code === 0 && /^image_generation[ \t]+[^\r\n]+[ \t]+true[ \t]*\r?$/m.test(out), () => false);
+      // Antigravity does not expose a local image-tool capability probe. Enable only on configured devices.
+      if (detail && cli === 'agy') image = process.env.AOZ_AGY_IMAGE_GENERATION === '1';
+      return { id: cli, label: ADAPTERS[cli].label, kind: 'cli', ready, detail, ...(image ? { image: true } : {}) };
     }));
-    const apis = API_IDS.map((api): BackendInfo => ({ id: api, label: 'OpenRouter API', kind: 'api', ready: !!secretSource(api), detail: secretSource(api) }));
+    const apis = API_IDS.map((api): BackendInfo => {
+      const detail = secretSource(api);
+      return { id: api, label: 'OpenRouter API', kind: 'api', ready: !!detail, detail, ...(detail ? { image: true } : {}) };
+    });
     this.backends = [...clis, ...apis];
     this.models.clear();
     this.onChange();
@@ -104,6 +112,7 @@ export class Device {
       case 'limits.get': return { ...(await this.limits.get(backendId(p.backend), !!p.force)), now: Date.now() }; // 허브가 값의 나이를 알 수 있게 이 기기의 시각을 붙인다
       case 'load.get': return this.meter.get();
       case 'models.list': return p.efforts === true ? this.workModels(backendId(p.backend)) : this.listModels(backendId(p.backend));
+      case 'image.models': return listImageModels();
       case 'secrets.set': setSecret(backendId(p.backend), String(p.key ?? '').trim()); await this.detect(); return this.info();
       case 'device.rename': this.identity.name = clip(String(p.name).trim(), 60, '') || machineName(); this.save(); this.onChange(); return this.info();
       case 'device.refresh': await this.detect(); return this.info();
@@ -228,6 +237,7 @@ export class Device {
 
   start(spec: RunSpec): null {
     if (this.runs.has(spec.runId)) return null; // 재접속으로 두 번 온 요청
+    if (spec.mode === 'image' && !this.backends.some((b) => b.id === spec.backend && b.image)) throw new HttpError(409, '이 기기에 선택한 이미지 생성 기능이 없습니다');
     const run: Run = { abort: new AbortController(), events: [], stopped: false, ended: false };
     const folder = spec.mode === 'work' ? this.folder(spec.folderId) : null;
     if (spec.worktree !== undefined) {
@@ -302,6 +312,12 @@ export class Device {
       if (effectiveAccess(registered.access) === 'read') throw new Error('Read-only folders cannot use worktrees');
       return { ...registered, path: folder.path };
     };
+    if (spec.backend === 'openrouter' && spec.mode === 'image') {
+      try {
+        await runImageApi(spec.model ?? '', spec.prompt, run.abort.signal, (e) => { if (!run.stopped) this.emit(spec.runId, run, e); });
+        return { t: 'end', ok: !run.stopped, text: '', error: run.stopped ? '중단됨' : undefined };
+      } catch (e) { return { t: 'end', ok: false, text: '', error: run.stopped ? '중단됨' : errorText(e) }; }
+    }
     if (isApi(backendId(spec.backend))) {
       const r = await runApi(spec, current(), run.abort.signal, (e) => this.emit(spec.runId, run, e));
       return { t: 'end', ok: !run.stopped && !r.error, text: r.text, error: run.stopped ? '중단됨' : r.error };
@@ -310,17 +326,27 @@ export class Device {
     const adapter = ADAPTERS[cli];
     const file = which(cli);
     if (!file) throw new Error(`이 기기에 ${adapter.label}(${cli})가 설치되어 있지 않습니다`);
-    if (cli === 'codex' && !spec.model) spec = { ...spec, model: await this.codexModel(spec.mode) };
+    const drawing = spec.mode === 'image';
+    if (cli === 'codex' && !spec.model && !drawing) spec = { ...spec, model: await this.codexModel(spec.mode) };
     if (run.stopped) throw new Error('중단됨');
     folder = current();
-
-    const drawing = spec.mode === 'image';
-    if (drawing) spec = { ...spec, prompt: `${spec.prompt.trim()}\n${IMAGE_CONTRACT}` };
-    const cwd = folder?.path ?? (drawing ? join(dataDir(), 'tmp', safeName(spec.runId)) : join(dataDir(), 'chat', safeName(spec.projectId ?? 'default')));
+    if (drawing) {
+      // The portrait prompt is sent unchanged, with a CLI-only transport instruction in a separate block.
+      const root = join(dataDir(), 'tmp');
+      mkdirSync(root, { recursive: true });
+      const cwd = mkdtempSync(join(root, 'portrait-'));
+      try { return await this.executeCli({ ...spec, system: IMAGE_CONTRACT, session: undefined }, run, null, cli, file, cwd); }
+      finally { rmSync(cwd, { recursive: true, force: true }); }
+    }
+    const cwd = folder?.path ?? join(dataDir(), 'chat', safeName(spec.projectId ?? 'default'));
     if (!folder) mkdirSync(cwd, { recursive: true });
-    const newSession = randomUUID();
+    return this.executeCli(spec, run, folder, cli, file, cwd);
+  }
+
+  private async executeCli(spec: RunSpec, run: Run, folder: Folder | null, cli: Exclude<BackendId, 'openrouter'>, file: string, cwd: string): Promise<Extract<RunEvent, { t: 'end' }>> {
+    const adapter = ADAPTERS[cli], drawing = spec.mode === 'image', newSession = randomUUID();
     let systemFile: string | null = null;
-    if (spec.system) {
+    if (spec.system && !drawing) {
       systemFile = join(dataDir(), 'tmp', `${safeName(spec.runId)}.md`);
       mkdirSync(dirname(systemFile), { recursive: true });
       writeFileSync(systemFile, spec.system, { mode: 0o600 });
@@ -329,7 +355,7 @@ export class Device {
     const access = drawing ? 'work' : effectiveAccess(folder?.access);
     const { args, stdin, permissionMode } = adapter.launch(spec, { access, claudePermissionMode: folder?.claudePermissionMode, systemFile, newSession });
     const parser = adapter.parser(spec, newSession, access);
-    const before = Date.now(), child = launch(file, args, cwd, childEnv({ AOZ_RUN: spec.runId }, !!spec.worktree));
+    const before = Date.now(), child = launch(file, args, cwd, childEnv({ AOZ_RUN: spec.runId }, drawing || !!spec.worktree));
     if (permissionMode !== undefined && spec.mode === 'work') this.emit(spec.runId, run, { t: 'permission', folderAccess: access, requestedPermissionMode: permissionMode,
       executable: file, launcher: usesCmdLauncher(file) ? 'cmd' : 'direct', launchCwd: cwd });
     track(child, spec.runId, before);
@@ -346,22 +372,33 @@ export class Device {
       for (const e of parser.line(json)) {
         if (e.t === 'usage' && cli === 'pi') e.window = this.piWindows.get(e.model ?? '') || undefined;
         if (e.t === 'limits') this.limits.observe(cli, e.windows);
-        else this.emit(spec.runId, run, e);
+        else if (!drawing || ['usage', 'usage-part', 'session'].includes(e.t)) this.emit(spec.runId, run, e);
       }
     });
     if (cli === 'pi') void this.listModels('pi').catch(() => {}); // 문맥 한도를 알려 줄 수 있게 받아 둔다
-    const code = await new Promise<number | null>((res, rej) => { child.on('error', rej); child.on('close', res); });
-    await linesClosed;
-    if (systemFile) try { unlinkSync(systemFile); } catch { /* 이미 없음 */ }
+    let timedOut = false, code: number | null;
+    const timer = drawing ? setTimeout(() => { timedOut = true; run.abort.abort(); }, 300_000).unref() : undefined;
+    try {
+      code = await new Promise<number | null>((res, rej) => { child.on('error', rej); child.on('close', res); });
+      await linesClosed;
+    } finally {
+      clearTimeout(timer);
+      if (systemFile) try { unlinkSync(systemFile); } catch { /* 이미 없음 */ }
+    }
     const r = parser.result();
     // 읽지 못한 줄에 답이 있었을 수 있다. 빈 답을 성공으로 넘기지 않는다.
     if (unread) log(`run ${spec.runId} ${cli}: 읽지 못한 출력 ${unread}줄`);
     if (unread && !drawing && !r.text.trim()) r.error ??= `CLI의 답을 읽지 못했습니다 (깨진 출력 ${unread}줄)`;
     if (drawing) {
-      const image = readImage(join(cwd, IMAGE_NAME));
-      rmSync(cwd, { recursive: true, force: true });
+      const image = !run.stopped && !timedOut && !r.error && code === 0 ? readImage(join(cwd, IMAGE_NAME)) : null;
       if (image) this.emit(spec.runId, run, { t: 'image', data: image });
-      else if (!run.stopped) r.error ??= `그림 파일을 만들지 않았습니다: ${clip(r.text.trim(), 300)}`;
+      const diagnostic = `${r.error ?? ''}\n${stderr}`;
+      const error = run.stopped ? '중단됨' : timedOut ? '이미지 생성 제한 시간(5분)이 지났습니다' : image ? undefined
+        : /auth|login|not logged|unauthorized|401/i.test(diagnostic) ? `${adapter.label} 기기에서 로그인이나 인증 설정을 확인하세요`
+          : /quota|rate limit|429/i.test(diagnostic) ? `${adapter.label} 사용 한도에 도달했습니다`
+            : `${adapter.label}가 사용할 수 있는 그림 파일을 만들지 못했습니다. CLI 이미지 도구, 모델 및 권한을 확인하세요.${code ? ` (종료 코드 ${code})` : ''}`;
+      // The CLI can echo an upstream response containing credentials; never return or log raw output here.
+      return { t: 'end', ok: !error, text: '', error };
     }
     const failure = r.error ?? (r.done ? undefined : clip(stderr.trim() || `CLI가 코드 ${code}로 끝났습니다`, 1000));
     const denied = r.permissionDenials ?? [];
@@ -410,7 +447,8 @@ const IMAGE_NAME = 'out.png';
 const IMAGE_CONTRACT = `Generate the image with your image generation tool and save the final image as ./${IMAGE_NAME} in the current working directory. Do nothing else: do not write any other file and do not ask questions.`;
 function readImage(file: string): string | null {
   try {
-    if (statSync(file).size > 20 * 1024 * 1024) return null;
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 20 * 1024 * 1024) return null;
     const data = readFileSync(file);
     return imageType(data) ? data.toString('base64') : null;
   } catch { return null; }

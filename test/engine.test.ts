@@ -172,11 +172,13 @@ test('멈추면 말을 잃지 않고 다시 시도할 수 있다', async () => {
 
 test('프로필 시안은 대화를 막지 않고, 대화에 섞이지 않는다', () => {
   const { dev, engine, pid } = setup();
+  const info = dev.info.bind(dev);
+  dev.info = () => ({ ...info(), backends: [{ id: 'codex', ready: true, image: true }] });
   const run = engine.draw('chr1', 'codex', dev.id, '그림');
   engine.say(pid, 'a');
   assert.equal(dev.last.mode, 'chat');
   dev.answer('b');
-  dev.onEvent(run, 1, { t: 'image', data: Buffer.from('x').toString('base64') });
+  dev.onEvent(run, 1, { t: 'image', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/AV0AAAAASUVORK5CYII=' });
   dev.onEvent(run, 2, { t: 'end', ok: true, text: '' });
   assert.equal(engine.drafts('chr1')[0].status, 'done');
   assert.throws(() => engine.draw('chr1', 'claude', dev.id, '그림'), /만들지 못합니다/);
