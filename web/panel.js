@@ -1,4 +1,4 @@
-import { ACCESS, api, attempt, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, html, Icon, LABEL, Link, Markdown, money, Portrait, STATUS, taskDeviceName, toast, tokens, useBusy, useData, useEffect, useRef, useState, when } from '/lib.js';
+import { ACCESS, api, attempt, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, holdLimit, html, Icon, LABEL, Link, Markdown, money, Portrait, taskDeviceName, taskStatus, toast, tokens, useBusy, useData, useEffect, useNow, useRef, useState, when } from '/lib.js';
 import { LeadTab } from '/character.js';
 import { MediaScope } from '/media.js';
 import { Pane } from '/pane.js';
@@ -18,9 +18,20 @@ function TaskMachine({ task, devices }) {
   return html`<span class="task-machine" title=${name}><${Icon} name="device" /><span>${name}</span></span>`;
 }
 
+const dot = (t) => `dot ${t.hold ? 'held' : t.status}`;
+/** 무엇이 모자라 기다리는지. 짐작한 값은 짐작이라고 적는다. */
+function HoldNote({ task: t }) {
+  const now = useNow(30_000), h = t.hold, [busy, run] = useBusy(), full = h.kind === 'exhausted', need = h.windows.find((w) => w.need)?.need;
+  return html`<section class="hold" aria-label="사용량 회복 대기"><b>${full ? '구독 한도를 다 써서 기다립니다' : '구독 사용량이 모자랄 수 있어 기다립니다'}</b>
+    <ul>${h.windows.map((w) => html`<li key=${w.name}>${holdLimit(w, now)}${w.resetsAt > now && html` <small>(${when(w.resetsAt)})</small>`}</li>`)}</ul>
+    <p class="dim">${full ? '초기화되면 저절로 시작합니다.' : `${h.others ? `같은 구독으로 먼저 시작한 작업 ${h.others}개의 사용량까지 보아, ` : ''}한도마다 ${h.reserve}%를 남겨 둡니다. 회복되면 저절로 시작합니다.`}${need ? ` 예상 필요량은 이 프로젝트의 비슷한 실행 ${need.runs}번에서 잰 값입니다.` : ''} ${when(h.read)}에 읽은 한도입니다.</p>
+    ${!full && html`<div class="buttons"><button type="button" disabled=${busy} onClick=${() => run(() => api('POST', `/tasks/${t.id}/run`))}>지금 실행</button><small>이번 한 번만 기다리지 않습니다. 도중에 한도에 닿으면 실패할 수 있습니다.</small></div>`}</section>`;
+}
+
 function TaskList({ pid, view, state }) {
+  const now = useNow(60_000);
   return html`<${Pane} id=${`${pid}/tasks`}>${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${view.tasks.map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id}><${Link} to=${`/p/${pid}/tasks/${t.id}`}><${Portrait} who=${who} /><div><b>${t.title}</b>
-    <small><i class=${'dot ' + t.status} />${who ? `${who.name}, ` : ''}${STATUS[t.status]} ${when(t.updated_at)}</small><small class="task-meta"><span>${t.label}, ${LABEL[t.backend]}</span><${TaskMachine} task=${t} devices=${state.devices} /></small></div><//></li>`; })}</ul>`}<//>`;
+    <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${taskStatus(t)} ${when(t.updated_at)}</small>${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}</small>`}<small class="task-meta"><span>${t.label}, ${LABEL[t.backend]}</span><${TaskMachine} task=${t} devices=${state.devices} /></small></div><//></li>`; })}</ul>`}<//>`;
 }
 
 function TaskView({ pid, id, state }) {
@@ -31,10 +42,11 @@ function TaskView({ pid, id, state }) {
   const { task: t, log, usage: u } = data, active = t.status === 'running' || t.status === 'queued';
   const send = (e) => { e.preventDefault(); run(() => api('POST', `/tasks/${id}/send`, { text })).then((ok) => ok && set('')); };
   return pane(html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
-    <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim task-meta"><span><i class=${'dot ' + t.status} />${STATUS[t.status]}, ${t.label}, ${LABEL[t.backend]} ${t.model ?? ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
+    <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim task-meta"><span><i class=${dot(t)} />${taskStatus(t)}, ${t.label}, ${LABEL[t.backend]} ${t.model ?? ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
       ${t.requestedPermissionMode && html`<p class="dim">${t.status === 'queued' ? '이전 실행 ' : ''}Claude 권한: 요청 ${t.requestedPermissionMode} · 보고 ${t.permissionMode ?? '확인되지 않음'}</p>`}
       ${u.runs > 0 && html`<p class="dim">토큰 ${tokens(u.input + u.cache_read + u.cache_write)} 읽음 (캐시 ${hitRate(u)}%), ${tokens(u.output)} 씀, ${u.unpriced ? '비용 알 수 없음' : `약 ${money(u.cost)}`}</p>`}
       ${state.characters.length > 0 && html`<select class="bare" aria-label="이 작업의 얼굴" value=${t.character_id ?? ''} onChange=${(e) => attempt(() => api('PATCH', `/tasks/${id}`, { character_id: e.target.value || null }))}><option value="">얼굴 없음</option>${state.characters.map((c) => html`<option value=${c.id}>${c.name}</option>`)}</select>`}</div></div>
+    ${t.hold && html`<${HoldNote} task=${t} />`}
     <${MediaScope} pid=${pid} className="stack">
       <ol class="log">${log.map((l) => html`<li key=${l.id} data-row=${l.id} class=${l.kind}>${l.kind === 'text' || l.kind === 'user' ? html`<${Markdown} text=${l.body} plain=${l.kind === 'user'} />` : l.kind === 'tool' ? html`<code>${l.body}</code>` : html`<p>${l.body}</p>`}</li>`)}
         ${t.status === 'running' && html`<li class="waiting">일하고 있습니다</li>`}</ol>

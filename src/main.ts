@@ -36,7 +36,7 @@ const HELP = `Agent Office Zeta ${VERSION}
   --no-open               브라우저를 열지 않는다 (install)
 
 관리 명령 (JSON으로 답한다. 하나씩은 --help)
-${[...new Set(Object.keys(OPS).map((n) => n.split(' ')[0]))].filter((n) => n !== 'status').map((g) => `  aoz ${g} ${Object.keys(OPS).filter((n) => n.startsWith(`${g} `)).map((n) => n.split(' ')[1]).join('|')}`.trimEnd()).join('\n')}
+${[...new Set(Object.keys(OPS).map((n) => n.split(' ')[0]))].filter((n) => n !== 'status').map((g) => `  aoz ${g} ${g === 'limits' ? '[' : ''}${Object.keys(OPS).filter((n) => n.startsWith(`${g} `)).map((n) => n.split(' ')[1]).join('|')}${g === 'limits' ? ']' : ''}`.trimEnd()).join('\n')}
   aoz guide               다른 AI 에이전트에게 읽힐 사용 안내
 
 데이터: ${dataDir()} (AOZ_HOME으로 바꾼다)`;

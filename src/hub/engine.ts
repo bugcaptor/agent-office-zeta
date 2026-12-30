@@ -14,6 +14,7 @@ import { pickFace } from './characters.ts';
 import { broken, windowIn } from './failure.ts';
 import { Memory } from './memory.ts';
 import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, turn, WINDOW_BYTES, WORKER_PREFACE, type FolderView } from './prompt.ts';
+import { Quota } from './quota.ts';
 import type { Message, Project, RunKind, RunRow, Session, Store, Task } from './store.ts';
 
 /** 사람이나 작업 결과 없이 조회만 이어지는 턴의 상한 */
@@ -48,6 +49,7 @@ interface Live { seq: number; text: string }
 /** 프로젝트 대화와 작업을 돌린다. 진행 상태는 모두 DB에 있어 허브가 재시작해도 이어진다. */
 export class Engine {
   readonly bus = new EventEmitter<{ event: [BusEvent] }>();
+  readonly quota: Quota;
   private store: Store;
   private devices: Devices;
   private live = new Map<string, Live>();
@@ -68,13 +70,18 @@ export class Engine {
     this.store = store;
     this.devices = devices;
     this.bus.setMaxListeners(0);
+    this.quota = new Quota(store, devices);
+    this.quota.onRead = () => this.pumpAll();
+    this.quota.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
     devices.onEvent = (_device, runId, seq, event) => this.onEvent(runId, seq, event);
     devices.onOnline = (deviceId) => this.resume(deviceId);
   }
 
   start(): void {
+    this.quota.load();
     this.resume(this.devices.local.id);
-    this.timer = setInterval(() => this.compactIdle(), 20_000);
+    // 잠들었다 깨어도 벽시계로 다시 본다. 때가 된 작업이 없으면 아무것도 읽지 않는다.
+    this.timer = setInterval(() => { this.compactIdle(); this.wake(); }, 20_000);
   }
   stop(): void { if (this.timer) clearInterval(this.timer); }
   pause(): void { this.paused = true; this.stop(); }
@@ -84,6 +91,7 @@ export class Engine {
 
   /** 기기가 (다시) 붙었다. 돌던 실행의 놓친 이벤트를 받고, 기다리던 일을 시작한다. */
   private resume(deviceId: string): void {
+    this.quota.reconnect(deviceId);
     for (const r of this.store.all<RunRow>(`SELECT * FROM runs WHERE status='running' AND device_id=?`, deviceId)) this.devices.replay(deviceId, r.id, this.live.get(r.id)?.seq ?? r.seq);
     for (const p of this.store.all<Project>('SELECT * FROM projects WHERE archived=0')) { this.tick(p.id); this.pump(p.id); }
   }
@@ -303,6 +311,7 @@ export class Engine {
     this.emit({ type: 'usage', projectId: run.project_id });
     this.tick(run.project_id);
     this.pump(run.project_id);
+    if (run.kind === 'task' || run.kind === 'image') { this.quota.ended(this.store.runRow(run.id)!); this.wake(); }
   }
 
   private finishTurn(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
@@ -519,23 +528,38 @@ export class Engine {
 
   async stopTask(t: Task): Promise<void> {
     this.store.update('tasks', { id: t.id }, { next_prompt: null, ...(t.status === 'queued' ? { status: 'stopped', updated_at: Date.now() } : {}) });
+    this.quota.clear(t.id);
     const run = this.store.one<RunRow>(`SELECT * FROM runs WHERE task_id=? AND status='running'`, t.id);
     if (run) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
   }
 
-  /** 줄 선 작업을 시작한다. 쓰기가 되는 폴더에서는 한 번에 하나만 돈다. */
+  /** 사용량이 회복되기를 기다리는 작업을 예상과 관계없이 지금 시작한다. */
+  async runTask(t: Task): Promise<void> {
+    await this.quota.allow(t);
+    this.pump(t.project_id);
+    this.emit({ type: 'task', projectId: t.project_id, id: t.id });
+  }
+  setQuota(p: { hold?: unknown; reserve?: unknown }): ReturnType<Quota['set']> { const now = this.quota.set(p); this.pumpAll(); return now; }
+  /** 화면이 한도를 새로 읽었다. */
+  recheck(): void { for (const pid of this.quota.waiting(true)) this.pump(pid); }
+  private wake(): void { for (const pid of this.quota.waiting()) this.pump(pid); }
+  private pumpAll(): void { for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT project_id FROM tasks WHERE status='queued'`)) this.pump(p.project_id); }
+
+  /** 줄 선 작업을 시작한다. 쓰기가 되는 폴더에서는 한 번에 하나만 돌고, 사용량을 기다리는 작업은 폴더를 잡지 않는다. */
   private pump(pid: string): void {
     if (this.paused) return;
     for (const t of this.store.all<Task>(`SELECT * FROM tasks WHERE project_id=? AND status='queued' ORDER BY id`, pid)) {
       if (!this.devices.online(t.device_id)) continue;
       const device = this.devices.get(t.device_id), access = device?.folders.find((f) => f.id === t.folder_id)?.access;
-      if (access !== 'read' && this.store.one(`SELECT 1 FROM tasks WHERE status='running' AND device_id=? AND folder_id=?`, t.device_id, t.folder_id)) continue;
+      if (access !== 'read' && this.store.one(`SELECT 1 FROM tasks WHERE status='running' AND device_id=? AND folder_id=?`, t.device_id, t.folder_id)) { this.quota.lapse(t.id); continue; }
+      if (this.quota.check(t) !== 'go') continue;
+      const quota = this.quota.begin(t);
       this.store.update('tasks', { id: t.id }, { status: 'running', next_prompt: null, updated_at: Date.now() });
       const last = t.native_id ? null : this.store.one<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', t.id);
       const before = last ? earlierWork(this.store, t.id, t.next_prompt!, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES) : '';
       this.begin({
-        row: { project_id: pid, task_id: t.id, kind: 'task', backend: t.backend, model: t.model, device_id: t.device_id, native_id: t.native_id, meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: t.next_prompt, fresh: !t.native_id, earlier: bytes(before) } },
+        row: { project_id: pid, task_id: t.id, kind: 'task', backend: t.backend, model: t.model, device_id: t.device_id, native_id: t.native_id, meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: t.next_prompt, fresh: !t.native_id, earlier: bytes(before), quota } },
         spec: { backend: t.backend, model: t.model ?? undefined, effort: t.effort ?? undefined, mode: 'work', folderId: t.folder_id, session: t.native_id ?? undefined, system: WORKER_PREFACE, prompt: t.native_id ? t.next_prompt! : `Task: ${t.title}\n\n${before}${t.next_prompt}` },
       });
       this.chains.delete(t.id);

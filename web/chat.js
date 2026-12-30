@@ -1,6 +1,6 @@
 import { Component } from 'preact';
 import { useMemo } from 'preact/hooks';
-import { api, attempt, Bar, duration, faceOf, go, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
+import { api, attempt, Bar, duration, faceOf, go, holdLimit, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
 import { PAGE } from '/chat-history.js';
 import { LiveReply } from '/chat-live.js';
 import { useChatWindow } from '/chat-window.js';
@@ -71,13 +71,14 @@ function Gauge({ status, project }) {
 }
 
 function TaskSummary({ pid, tasks, devices }) {
-  const running = tasks.filter((t) => t.status === 'running'), queued = tasks.filter((t) => t.status === 'queued').length;
-  if (!running.length && !queued) return null;
+  const running = tasks.filter((t) => t.status === 'running'), held = tasks.filter((t) => t.hold), queued = tasks.filter((t) => t.status === 'queued').length - held.length;
+  if (!running.length && !queued && !held.length) return null;
   const shown = running.slice(0, 2), extra = running.length - shown.length;
-  const counts = `진행 중 ${running.length} · 대기 ${queued}`, url = `/p/${pid}/tasks`;
+  const counts = `진행 중 ${running.length} · 대기 ${queued}${held.length ? ` · 사용량 회복 대기 ${held.length}` : ''}`, url = `/p/${pid}/tasks`;
   return html`<nav class="task-summary" aria-label="현재 프로젝트 작업">
     <${Link} class="task-summary-count" to=${url} aria-label=${`${counts}${extra ? ` · 실행 작업 ${extra}개 더 있음` : ''}. 작업 탭 열기`}>${counts}${extra > 0 && html`<small>+${extra}개</small>`}<//>
     ${shown.length > 0 && html`<${RunningTasks} tasks=${shown} devices=${devices} url=${url} />`}
+    ${held.length > 0 && html`<${HeldTask} task=${held.at(-1)} url=${url} />`}
   </nav>`;
 }
 
@@ -87,6 +88,12 @@ function RunningTasks({ tasks, devices, url }) {
     const meta = [taskDeviceName(t, devices), t.startedAt != null && `${duration(now - t.startedAt)} 경과`].filter(Boolean).join(' · ');
     return html`<li key=${t.id}><${Link} class="task-summary-item" to=${`${url}/${t.id}`}><i class="dot running" aria-hidden="true" /><span title=${t.title}>${t.title}</span>${meta && html`<small>${meta}</small>`}<//></li>`;
   })}</ul>`;
+}
+
+/** 가장 먼저 맡긴 것 하나만 보인다. 나머지는 수로 알 수 있다. */
+function HeldTask({ task: t, url }) {
+  const now = useNow(30_000), text = t.hold.windows.map((w) => holdLimit(w, now)).join(', ');
+  return html`<${Link} class="task-summary-item held" to=${`${url}/${t.id}`} title=${`${t.title}\n${text}`}><i class="dot held" aria-hidden="true" /><span>${t.title}</span><small>${text}</small><//>`;
 }
 
 export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {

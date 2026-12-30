@@ -498,12 +498,13 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id);
-      return { task: { ...t, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all('SELECT * FROM (SELECT * FROM task_log WHERE task_id=? ORDER BY id DESC LIMIT 400) ORDER BY id', t.id),
+      return { task: { ...t, hold: c.hold(t), executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all('SELECT * FROM (SELECT * FROM task_log WHERE task_id=? ORDER BY id DESC LIMIT 400) ORDER BY id', t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
     on('POST', '/tasks/:id/send', async (req, [tid]) => engine.sendTask(task(tid), String((await json(req)).text ?? '')));
     on('PATCH', '/tasks/:id', async (req, [tid]) => c.setTaskFace(task(tid), (await json(req)).character_id));
+    on('POST', '/tasks/:id/run', (_r, [tid]) => engine.runTask(task(tid)));
     on('POST', '/tasks/:id/stop', (_r, [tid]) => engine.stopTask(task(tid)));
 
     // 사용량
@@ -514,6 +515,8 @@ export class HttpHub {
       return projectDailyCost(store, pid, since, now);
     });
     on('GET', '/usage', (_r, _p, q) => c.usage(q.get('project'), q.get('days')));
+    on('GET', '/limits/policy', () => engine.quota.view());
+    on('PUT', '/limits/policy', async (req) => engine.setQuota(await json(req, 1024)));
     on('GET', '/limits', (_r, _p, q) => c.limits(q.get('force') === '1'));
 
     // aoz 명령

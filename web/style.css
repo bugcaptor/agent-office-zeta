@@ -52,7 +52,7 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .stored summary { padding: .5rem 1rem; color: var(--soft); font-size: .88rem; }
 .side > footer { padding: .5rem; border-top: 1px solid var(--line); } .side > footer a { display: flex; align-items: center; gap: .6rem; padding: .5rem .6rem; border-radius: 8px; color: inherit; text-decoration: none; } .side > footer small { margin-left: auto; }
 
-.dot { display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; background: var(--soft); flex: none; margin-right: .45rem; } .dot.done { background: var(--teal); } .dot.failed, .dot.blocked { background: var(--bad); } .dot.running { background: var(--warm); animation: pulse 1.6s ease-in-out infinite; } .dot.queued { background: none; box-shadow: inset 0 0 0 2px var(--soft); }
+.dot { display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; background: var(--soft); flex: none; margin-right: .45rem; } .dot.done { background: var(--teal); } .dot.failed, .dot.blocked { background: var(--bad); } .dot.running { background: var(--warm); animation: pulse 1.6s ease-in-out infinite; } .dot.queued { background: none; box-shadow: inset 0 0 0 2px var(--soft); } .dot.held { background: none; box-shadow: inset 0 0 0 2px var(--warm); }
 @keyframes pulse { 50% { opacity: .35; } }
 
 .project { display: grid; grid-template-columns: minmax(0, 1fr) 24rem; min-height: 0; } .chat, .page, .panel { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
@@ -74,7 +74,8 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .task-summary-item .dot { margin: 0; }
 .task-summary-item > :is(span, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-summary-item > small { flex: 0 0 auto; max-width: 40%; }
-@container task-summary (max-width: 24rem) { .task-summary-item > small { display: none; } }
+.task-summary-item.held > small { max-width: 60%; }
+@container task-summary (max-width: 24rem) { .task-summary-item > small { display: none; } .task-summary-item.held { flex-wrap: wrap; } .task-summary-item.held > small { display: block; max-width: 100%; white-space: normal; } }
 .composer { padding: .5rem 1rem .9rem; } .composer > * { max-width: 46rem; margin: 0 auto; } .composer > p { padding-bottom: .4rem; }
 .inputbox { display: flex; align-items: flex-end; gap: .25rem; padding: .35rem; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); } .inputbox:focus-within { border-color: var(--tie); } .inputbox textarea { border: 0; background: none; resize: none; outline: none; padding: .4rem .6rem; font-size: max(1rem, var(--edit-font-min, 0px)); max-height: 240px; } .round { width: 2.4rem; min-height: 2.4rem; padding: 0; border-radius: 10px; flex: none; }
 
@@ -130,6 +131,7 @@ fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 1re
 .picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.25rem, 1fr)); gap: .8rem; } .picks button { display: grid; gap: .3rem; padding: 0; border: 0; background: none; white-space: normal; font-size: .85rem; line-height: 1.3; justify-items: center; align-content: start; overflow-wrap: anywhere; } .picks [aria-pressed=true] .portrait { box-shadow: 0 0 0 3px var(--tie); } .picks [aria-pressed=true] span { font-weight: 700; }
 .list.tasks a { align-items: center; gap: .75rem; } .list.tasks a > div { min-width: 0; }
 .list .task-meta, .task-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem .5rem; overflow-wrap: anywhere; }
+.hold { display: grid; gap: .5rem; border: 1px solid var(--warm); border-radius: 8px; padding: .75rem .9rem; } .hold ul { margin: 0; padding: 0; list-style: none; display: grid; gap: .2rem; } .hold p { margin: 0; } .hold li, .held-text { overflow-wrap: anywhere; }
 .task-machine { display: inline-flex; align-items: center; gap: .25rem; min-width: 0; max-width: 100%; padding: 0 .35rem; border-radius: 5px; background: var(--sunk); color: var(--soft); font-size: .8rem; }
 .task-machine .icon { width: .9rem; height: .9rem; } .task-machine > span { min-width: 0; }
 .tasks .task-machine > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

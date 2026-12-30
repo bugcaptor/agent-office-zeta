@@ -91,7 +91,7 @@ export class Device {
       case 'folders.update': return this.updateFolder(p);
       case 'folders.remove': return this.removeFolder(p.id);
       case 'dirs.list': return p.start ? this.startDirs() : this.listDirs(p.path, !!p.hidden);
-      case 'limits.get': return this.limits.get(backendId(p.backend), !!p.force);
+      case 'limits.get': return { ...(await this.limits.get(backendId(p.backend), !!p.force)), now: Date.now() }; // 허브가 값의 나이를 알 수 있게 이 기기의 시각을 붙인다
       case 'load.get': return this.meter.get();
       case 'models.list': return this.listModels(backendId(p.backend));
       case 'secrets.set': setSecret(backendId(p.backend), String(p.key ?? '').trim()); await this.detect(); return this.info();

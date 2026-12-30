@@ -8,6 +8,7 @@ import { clip, dataDir, errorText, HttpError, id, VERSION } from '../util.ts';
 import { Characters, pickFace } from './characters.ts';
 import type { Devices, DeviceView } from './devices.ts';
 import { IMAGE_BACKENDS, type Caller, type Engine } from './engine.ts';
+import type { Hold } from './quota.ts';
 import type { Character, Message, Project, RunRow, Store, Task } from './store.ts';
 
 export interface Parts { store: Store; device: Device; devices: Devices; engine: Engine; link: HubLink }
@@ -171,7 +172,7 @@ export class Control {
     return { project: p.name, id: p.id, chat: p.solo ? true : undefined, state: s.running ? (s.running.kind === 'compact' ? 'compacting' : 'answering') : s.waitingForDevice ? 'device_offline' : this.pending(p.id) ? 'pending' : 'idle',
       runningFor: s.running ? `${Math.round((now - s.running.startedAt) / 1000)}s` : undefined,
       session: st && { backend: st.backend, model: st.model, turns: st.turns, contextTokens: st.tokens, maxContext: st.maxContext, lastUsed: new Date(st.lastUsedAt).toISOString(), cacheWarmMinutes: Math.max(0, Math.round((st.warmUntil - now) / 60_000)), summarized: st.summarized, nextTurn: st.next.reason },
-      activeTasks: this.p.store.all('SELECT id,title,status FROM tasks WHERE project_id=? AND status IN (\'queued\',\'running\') ORDER BY id', p.id) };
+      activeTasks: this.p.store.all<Pick<Task, 'id' | 'title' | 'status'>>('SELECT id,title,status FROM tasks WHERE project_id=? AND status IN (\'queued\',\'running\') ORDER BY id', p.id).map((t) => ({ ...t, waiting: this.waiting(t)?.for })) };
   }
   messageView = (m: Message): object => ({ id: m.id, role: m.role, at: new Date(m.created_at).toISOString(), body: clip(m.body, 8_000, '… [cut]'), ...(m.meta.actions?.length ? { actions: m.meta.actions } : {}), ...(m.state === 1 ? {} : { state: ['waiting', '', 'failed', 'next_turn'][m.state] }) });
   async say(p: Project, text: string, wait: boolean, timeout: unknown): Promise<unknown> {
@@ -185,8 +186,17 @@ export class Control {
   }
 
   // ── 작업
+  /** 구독 사용량이 회복되기를 기다리는 중이면 그 근거 */
+  hold(t: Pick<Task, 'id' | 'status'>): Hold | null { return t.status === 'queued' ? this.p.engine.quota.hold(t.id) : null; }
+  private waiting(t: Pick<Task, 'id' | 'status'>) {
+    const h = this.hold(t), at = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
+    return h ? { for: '사용량 회복 대기', reason: h.kind === 'exhausted' ? '공급자의 구독 한도를 다 썼습니다' : h.others ? '같은 구독으로 먼저 시작한 작업까지 더하면 모자랄 수 있습니다' : '시작하면 구독 사용량이 모자랄 수 있습니다',
+      limits: h.windows.map((w) => ({ name: w.name, remainingPercent: w.left, resetsAt: at(w.resetsAt), ...(w.need ? { expectedPercent: w.need.percent || '<1', fromRuns: w.need.runs } : {}) })),
+      reservePercent: h.reserve, otherRuns: h.others, since: at(h.since), measuredAt: at(h.read), nextCheck: at(h.next),
+      note: h.kind === 'exhausted' ? '초기화되면 저절로 시작합니다' : '회복되면 저절로 시작합니다. 기다리지 않으려면 task run' } : undefined;
+  }
   taskView(t: Task): object {
-    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, character: this.p.store.character(t.character_id)?.name, backend: t.backend, model: t.model, updated: new Date(t.updated_at).toISOString() };
+    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend: t.backend, model: t.model, updated: new Date(t.updated_at).toISOString() };
   }
   projectTasks(pid: string) {
     type Row = Pick<Task, 'id' | 'project_id' | 'device_id' | 'folder_id' | 'label' | 'title' | 'backend' | 'model' | 'effort' | 'status' | 'character_id' | 'created_at' | 'updated_at'>;
@@ -202,7 +212,7 @@ export class Control {
       FROM shown JOIN tasks t ON t.id=shown.id
       LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY started_at DESC, rowid DESC LIMIT 1)
       ORDER BY t.id DESC`, pid, pid)
-      .map(({ run_device_id, run_device_name, ...t }) => ({ ...t, executionDevice: this.taskDevice(t, run_device_id, run_device_name) }));
+      .map(({ run_device_id, run_device_name, ...t }) => ({ ...t, hold: this.hold(t), executionDevice: this.taskDevice(t, run_device_id, run_device_name) }));
   }
   taskRun(tid: number): Pick<RunRow, 'id' | 'device_id' | 'status' | 'error' | 'meta'> | null {
     return this.p.store.one('SELECT id,device_id,status,error,meta FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', tid);
@@ -258,10 +268,11 @@ export class Control {
     };
   }
   taskUsage(tid: number): unknown { return this.p.store.one(`SELECT ${SUMS} FROM runs WHERE task_id=?`, tid); }
-  limits(force: boolean): Promise<any[]> {
-    const { devices } = this.p;
-    return Promise.all(devices.list().flatMap((d) => d.backends.filter((b) => b.ready && d.online).map((b) =>
-      devices.call(d.id, 'limits.get', { backend: b.id, force }).catch((e) => ({ backend: b.id, windows: [], error: errorText(e), at: Date.now() })).then((l) => ({ device: d.id, ...l })))));
+  async limits(force: boolean): Promise<any[]> {
+    const { devices, engine } = this.p, list: any[] = await Promise.all(devices.list().flatMap((d) => d.backends.filter((b) => b.ready && d.online).map((b) =>
+      devices.call(d.id, 'limits.get', { backend: b.id, force }).catch((e) => ({ backend: b.id, windows: [], error: errorText(e), at: Date.now() })).then((l) => { engine.quota.learn(d.id, l); return { device: d.id, ...l }; }))));
+    engine.recheck();
+    return list;
   }
 
   // ── 세션끼리 주고받기
@@ -370,6 +381,8 @@ export const OPS: Record<string, Op> = {
   'task send': { doc: '같은 작업 세션에 이어서 시킨다', args: { task: { doc: '작업 번호', type: 'number', required: true }, text: { doc: '할 말. -이면 표준 입력', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => { c.p.engine.sendTask(c.task(a.task), a.text); return c.taskResult(a.task, a.wait, a.timeout); } },
   'task stop': { doc: '작업을 멈춘다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: (c, a) => c.p.engine.stopTask(c.task(a.task)) },
 
+  'task run': { person: true, doc: '사용량 회복을 기다리는 작업을 예상과 관계없이 한 번 지금 시작한다. 공급자의 한도를 다 썼으면 시작하지 않는다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: async (c, a) => { await c.p.engine.runTask(c.task(a.task)); return c.taskView(c.task(a.task)); } },
+
   'task face': { doc: '작업을 알아볼 캐릭터를 바꾼다', args: { task: { doc: '작업 번호', type: 'number', required: true }, character }, run: (c, a) => { c.setTaskFace(c.task(a.task), c.character(a.character).id); return c.taskView(c.task(a.task)); } },
 
   'character list': { open: true, doc: '모든 프로젝트가 함께 쓰는 캐릭터', run: (c) => c.characters.list().map((x) => ({ id: x.id, name: x.name, role: x.role, photo: !!x.avatar, leads: (c.characters.view(x.id) as any).leads })) },
@@ -404,6 +417,9 @@ export const OPS: Record<string, Op> = {
 
   'usage': { open: true, doc: '토큰과 API 단가 기준 추정 비용', args: { project: { ...project, required: false }, days: { doc: '최근 며칠 (기본 7)', type: 'number' } }, run: (c, a) => { const { recent: _, ...u } = c.usage(a.project ? c.project(a.project).id : null, a.days); return u; } },
   'limits': { open: true, doc: '각 AI의 구독 한도', args: { force: { doc: '새로 읽는다', type: 'boolean' } }, run: (c, a) => c.limits(!!a.force) },
+  'limits policy': { open: true, doc: '구독 사용량이 모자랄 때 작업을 세워 두는 설정', run: (c) => c.p.engine.quota.view() },
+  'limits set': { person: true, doc: '구독 사용량이 모자랄 때 작업을 세워 두는 설정을 바꾼다. 준 값만 바꾼다', args: { hold: { doc: 'on: 회복될 때까지 기다린다(기본). off: 바로 시작한다' }, reserve: { doc: '한도마다 남겨 둘 여유 (0~50%, 기본 5). 0이면 다 쓴 한도와 실측으로 어림한 필요량만 본다', type: 'number' } },
+    run: (c, a) => c.p.engine.setQuota({ hold: a.hold === undefined ? undefined : a.hold === 'on' ? true : a.hold === 'off' ? false : a.hold, reserve: a.reserve }) },
 };
 function access(v: unknown): unknown {
   if (v !== undefined && !isAccess(v)) throw new HttpError(400, 'access는 read, work, full 중 하나입니다');

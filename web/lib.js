@@ -121,6 +121,8 @@ export function visible(t) {
 
 export const LABEL = { claude: 'Claude Code', codex: 'Codex', pi: 'Pi', agy: 'Antigravity', openrouter: 'OpenRouter API' };
 export const STATUS = { queued: '대기', running: '진행 중', done: '완료', failed: '실패', blocked: '권한에 막힘', stopped: '중단' };
+/** 구독 사용량이 회복되기를 기다리는 작업은 순서를 기다리는 작업과 나눠 보인다. */
+export const taskStatus = (t) => (t.hold ? '사용량 회복 대기' : STATUS[t.status]);
 export const ACCESS = { read: '읽기만', work: '읽고 고치기', full: '제한 없음' };
 export const EFFORTS = {
   claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['minimal', 'low', 'medium', 'high', 'xhigh'], pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
@@ -138,6 +140,9 @@ export function when(ms) {
   return d.toDateString() === now.toDateString() ? time : `${d.getMonth() + 1}월 ${d.getDate()}일 ${time}`;
 }
 export function useNow(ms = 15000) { const [, t] = useState(0); useEffect(() => { const i = setInterval(() => t((n) => n + 1), ms); return () => clearInterval(i); }, [ms]); return Date.now(); }
+
+/** 기다리게 한 한도. 예상 필요량은 실측 자료로 어림했을 때만 있다. */
+export const holdLimit = (w, now) => [`${w.name} ${w.left}% 남음`, w.resetsAt && (w.resetsAt > now ? `${duration(w.resetsAt - now)} 뒤 초기화` : '초기화됨'), w.need && `예상 필요량 ${w.need.percent ? `약 ${w.need.percent}%` : '1% 미만'}`].filter(Boolean).join(' · ');
 
 const PATHS = {
   plus: 'M12 5v14M5 12h14', back: 'M15 5l-7 7 7 7', close: 'M6 6l12 12M18 6L6 18', send: 'M12 19V5M6 11l6-6 6 6', stop: 'M7 7h10v10H7z', device: 'M4 5h16v11H4zM9 20h6M12 16v4',
