@@ -1,4 +1,6 @@
 export const CLI_IDS = ['claude', 'codex', 'pi', 'agy'] as const;
+export interface WorkModel { id: string; efforts: string[] }
+
 export const API_IDS = ['openrouter'] as const;
 export type CliId = (typeof CLI_IDS)[number];
 export type ApiId = (typeof API_IDS)[number];

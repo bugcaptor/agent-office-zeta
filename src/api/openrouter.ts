@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Access, LimitWindow, RunEvent, RunSpec } from '../cli/types.ts';
+import type { Access, LimitWindow, RunEvent, RunSpec, WorkModel } from '../cli/types.ts';
 import { hasTokenCounts, noTokens } from '../cli/types.ts';
 import { clip, dataDir, digest, errorText, writeAtomic } from '../util.ts';
 import { secret } from './secrets.ts';
@@ -36,8 +36,10 @@ function loadWindows(): void {
   models().then((list) => { mine.of = new Map(list.map((m) => [m.id, Math.min(m.context_length || Infinity, m.top_provider?.context_length || Infinity)])); }).catch(() => { mine.at = 0; });
 }
 
-export async function listModels(): Promise<string[]> {
-  return (await models()).filter((m: any) => m.supported_parameters?.includes('tools')).map((m: any) => m.id).sort();
+export async function listWorkModels(): Promise<WorkModel[]> {
+  return (await models()).filter((m: any) => m.supported_parameters?.includes('tools')).map((m: any): WorkModel => ({
+    id: m.id, efforts: m.supported_parameters?.includes('reasoning') || m.supported_parameters?.includes('reasoning_effort') ? ['low', 'medium', 'high'] : [],
+  })).sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export async function keyLimits(): Promise<{ account: string; windows: LimitWindow[]; note?: string; spent: { day: number; month: number } }> {

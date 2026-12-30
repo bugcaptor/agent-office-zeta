@@ -8,7 +8,7 @@ import { clip, dataDir, errorText, HttpError, id, VERSION } from '../util.ts';
 import { Characters, pickFace } from './characters.ts';
 import type { Devices, DeviceView } from './devices.ts';
 import { IMAGE_BACKENDS, type Caller, type Engine } from './engine.ts';
-import type { Origin } from './fallback.ts';
+import type { Brain } from './fallback.ts';
 import type { Hold } from './quota.ts';
 import type { Character, Message, Project, RunRow, Store, Task } from './store.ts';
 
@@ -190,8 +190,8 @@ export class Control {
   // ── 작업
   /** 구독 사용량이 회복되기를 기다리는 중이면 그 근거 */
   hold(t: Pick<Task, 'id' | 'status'>): Hold | null { return t.status === 'queued' ? this.p.engine.quota.hold(t.id) : null; }
-  /** 다른 서비스로 옮긴 작업이면 원래 요청한 서비스 */
-  requested(t: Pick<Task, 'backend'>, o: Origin | null): Pick<Origin, 'backend' | 'model' | 'effort'> | null { return o && o.backend !== t.backend ? { backend: o.backend, model: o.model, effort: o.effort } : null; }
+  /** 다른 서비스로 옮긴 작업이면 마지막으로 직접 요청한 서비스 */
+  requested(t: Pick<Task, 'backend'>, o: Brain | null): Brain | null { return o && o.backend !== t.backend ? { backend: o.backend, model: o.model, effort: o.effort } : null; }
   private waiting(t: Pick<Task, 'id' | 'status'>) {
     const h = this.hold(t), at = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
     return h ? { for: '사용량 회복 대기', reason: h.kind === 'exhausted' ? '공급자의 구독 한도를 다 썼습니다' : h.others ? '같은 구독으로 먼저 시작한 작업까지 더하면 모자랄 수 있습니다' : '시작하면 구독 사용량이 모자랄 수 있습니다',
@@ -205,8 +205,8 @@ export class Control {
     return waiting ? { note: '사용자가 바꾸지 않고 기다리기로 했습니다' } : ready.length ? { available: ready, note: '다른 AI로 바꾸는 것은 사용자가 웹의 작업 화면에서 허용해야 합니다' } : undefined;
   }
   taskView(t: Task): object {
-    const requested = this.requested(t, this.p.engine.fallback.origin(t.id)) ?? undefined;
-    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend: t.backend, model: t.model, requested, updated: new Date(t.updated_at).toISOString() };
+    const requested = this.requested(t, this.p.engine.fallback.requested(t.id)) ?? undefined;
+    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend: t.backend, model: t.model, effort: t.effort, requested, updated: new Date(t.updated_at).toISOString() };
   }
   projectTasks(pid: string) {
     type Row = Pick<Task, 'id' | 'project_id' | 'device_id' | 'folder_id' | 'label' | 'title' | 'backend' | 'model' | 'effort' | 'status' | 'character_id' | 'created_at' | 'updated_at'>;
@@ -219,14 +219,20 @@ export class Control {
       SELECT t.id,t.project_id,t.device_id,t.folder_id,t.label,t.title,t.backend,t.model,t.effort,t.status,t.character_id,t.created_at,t.updated_at,
         r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name,
         CASE WHEN t.status='running' AND r.status='running' THEN r.started_at END AS startedAt,
-        (SELECT CASE WHEN kind='origin' THEN body END FROM task_log WHERE task_id=t.id ORDER BY id LIMIT 1) AS origin
+        coalesce((SELECT json_extract(body,'$.to') FROM task_log WHERE task_id=t.id AND kind='execution' ORDER BY id DESC LIMIT 1),
+          (SELECT CASE WHEN kind='origin' THEN body END FROM task_log WHERE task_id=t.id ORDER BY id LIMIT 1)) AS origin
       FROM shown JOIN tasks t ON t.id=shown.id
       LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY started_at DESC, rowid DESC LIMIT 1)
       ORDER BY t.id DESC`, pid, pid)
       .map(({ run_device_id, run_device_name, origin, ...t }) => ({ ...t, hold: this.hold(t), alternatives: this.hold(t) ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) }));
   }
-  taskRun(tid: number): Pick<RunRow, 'id' | 'device_id' | 'status' | 'error' | 'meta'> | null {
-    return this.p.store.one('SELECT id,device_id,status,error,meta FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', tid);
+  taskRun(tid: number): Pick<RunRow, 'id' | 'backend' | 'model' | 'started_at' | 'device_id' | 'status' | 'error' | 'meta'> | null {
+    return this.p.store.one('SELECT id,backend,model,started_at,device_id,status,error,meta FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', tid);
+  }
+  lastExecution(run: ReturnType<Control['taskRun']>) {
+    if (!run) return null;
+    const effort = run.meta?.effort !== undefined ? run.meta.effort : run.meta?.quota?.effort || undefined;
+    return { backend: run.backend, model: run.model, effort, startedAt: run.started_at, status: run.status };
   }
   taskDevice(t: Pick<Task, 'device_id' | 'status'>, runDeviceId: string | null | undefined, runDeviceName: unknown) {
     // 대기 중에는 다음 배정, 그 밖에는 마지막 실행의 기기를 표시한다. 폴더를 다시 연결해도 이 값은 바뀌지 않는다.
@@ -240,7 +246,7 @@ export class Control {
   }
   async taskResult(tid: number, wait: unknown, timeout: unknown): Promise<unknown> {
     const done = !wait || await this.wait(() => !['queued', 'running'].includes(this.task(tid).status), timeout), t = this.task(tid), run = this.taskRun(tid);
-    return { ...this.taskView(t), ...this.taskPermissions(run), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
+    return { ...this.taskView(t), ...this.taskPermissions(run), lastExecution: this.lastExecution(run), executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
   }
 
   private switches(tid: number): object[] | undefined {
@@ -398,6 +404,11 @@ export const OPS: Record<string, Op> = {
   'task stop': { doc: '작업을 멈춘다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: (c, a) => c.p.engine.stopTask(c.task(a.task)) },
 
   'task run': { person: true, doc: '사용량 회복을 기다리는 작업을 예상과 관계없이 한 번 지금 시작한다. 공급자의 한도를 다 썼으면 시작하지 않는다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: async (c, a) => { await c.p.engine.runTask(c.task(a.task)); return c.taskView(c.task(a.task)); } },
+
+  'task models': { doc: '대기 작업을 실행할 기기의 모델과 지원하는 effort를 확인한다', args: { task: { doc: '작업 번호', type: 'number', required: true }, backend: { doc: BACKENDS } }, run: (c, a) => c.p.engine.taskExecution.options(c.task(a.task).id, a.backend) },
+  'task configure': { cli: '대기 작업의 실행 설정은 사용자가 웹이나 aoz CLI에서 바꿀 수 있습니다', doc: '대기 작업 하나의 CLI/API·모델·effort를 바꾼다. 다른 서비스로 보내려면 --confirmed와 승인 암호가 필요하다', args: {
+    task: { doc: '작업 번호', type: 'number', required: true }, backend: { doc: BACKENDS }, model: { doc: '이 기기의 모델. ""이면 CLI 기본 모델' }, effort: { doc: '모델이 지원하는 생각 깊이. ""이면 기본값' }, pin: { doc: '대체 AI 승인 암호. -이면 표준 입력' },
+  }, run: async (c, a) => c.taskView(await c.p.engine.changeTaskExecution(c.task(a.task).id, a)) },
 
   'task face': { doc: '작업을 알아볼 캐릭터를 바꾼다', args: { task: { doc: '작업 번호', type: 'number', required: true }, character }, run: (c, a) => { c.setTaskFace(c.task(a.task), c.character(a.character).id); return c.taskView(c.task(a.task)); } },
 

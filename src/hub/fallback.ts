@@ -25,7 +25,7 @@ interface Data {
   auto: BackendId[];
   services: Record<BackendId, Service>; projects: Record<string, Rule>;
   /** 사람이 회복을 기다리기로 한 작업 */
-  waits: number[];
+  waits: (number | { id: number; revision: number })[];
   pin: { salt: string; hash: string } | null;
 }
 export interface Brain { backend: BackendId; model: string | null; effort: string | null }
@@ -38,6 +38,7 @@ export interface Switch { at: number; from: Brain; to: Brain; by: By; kind: Hold
 const isMode = (v: unknown): v is Mode => MODES.includes(v as Mode);
 const targets = (v: unknown): BackendId[] => (Array.isArray(v) ? TARGETS.filter((b) => v.includes(b)) : []);
 const word = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+const waitId = (w: Data['waits'][number]): number => typeof w === 'number' ? w : w.id;
 const INHERIT: Rule = { mode: 'inherit', services: [] };
 
 /** 기기가 알려 준 목록에 있는지. claude는 별칭만 알려 주므로 그 계열의 전체 이름도 받는다. */
@@ -79,7 +80,7 @@ export class Fallback {
     const order = (Array.isArray(s?.order) ? s.order : []).filter((b: any, i: number, l: any[]) => TARGETS.includes(b) && l.indexOf(b) === i);
     const projects = Object.fromEntries(Object.entries(s?.projects ?? {}).map(([k, r]: [string, any]): [string, Rule] => [k, { mode: isMode(r?.mode) ? r.mode : r?.mode === 'inherit' ? 'inherit' : 'ask', services: targets(r?.services) }]));
     return { mode: isMode(s?.mode) ? s.mode : 'ask', order: [...order, ...TARGETS.filter((b) => !order.includes(b))], auto: targets(s?.auto).filter((b) => services[b].use), services, projects,
-      waits: (Array.isArray(s?.waits) ? s.waits : []).filter(Number.isInteger), pin: typeof s?.pin?.salt === 'string' && typeof s.pin.hash === 'string' ? s.pin : null };
+      waits: (Array.isArray(s?.waits) ? s.waits : []).filter((w: any) => Number.isInteger(w) || (Number.isInteger(w?.id) && Number.isInteger(w?.revision))), pin: typeof s?.pin?.salt === 'string' && typeof s.pin.hash === 'string' ? s.pin : null };
   }
   private save(d: Data): void { writeAtomic(this.file(), JSON.stringify(d)); }
 
@@ -94,7 +95,8 @@ export class Fallback {
     this.save({ ...this.read(), pin: { salt, hash: scryptSync(next, salt, 32).toString('hex') } });
     log('대체 AI 승인 암호를 정했습니다');
   }
-  private verify(given: unknown): void {
+  hasPin(): boolean { return !!this.read().pin; }
+  verify(given: unknown): void {
     const pin = this.read().pin;
     if (!pin) throw new HttpError(409, '먼저 설정 > 대체 AI 서비스에서 승인 암호를 정하세요');
     if (Date.now() < this.locked) throw new HttpError(429, '승인 암호가 여러 번 틀려 잠시 막았습니다. 10분 뒤 다시 하세요');
@@ -173,7 +175,7 @@ export class Fallback {
   }
   /** 지운 프로젝트의 허락을 남기지 않는다. */
   forget(pid: string): void {
-    const d = this.read(), waits = d.waits.filter((id) => this.store.task(id));
+    const d = this.read(), waits = d.waits.filter((w) => this.store.task(waitId(w)));
     if (!d.projects[pid] && waits.length === d.waits.length) return;
     delete d.projects[pid];
     this.save({ ...d, waits });
@@ -209,11 +211,15 @@ export class Fallback {
     const row = this.store.one<{ body: string }>(`SELECT CASE WHEN kind='origin' THEN body END body FROM task_log WHERE task_id=? ORDER BY id LIMIT 1`, taskId);
     return row?.body ? JSON.parse(row.body) : null;
   }
+  requested(taskId: number): Brain | null {
+    const change = this.store.taskConfig(taskId);
+    return change ? JSON.parse(change.body).to as Brain : this.origin(taskId);
+  }
   switches(taskId: number): Switch[] { return this.store.all<{ body: string }>(`SELECT body FROM task_log WHERE task_id=? AND kind='switch' ORDER BY id`, taskId).map((r) => JSON.parse(r.body)); }
 
   /** 전역 기본 모델이 실행할 기기에도 있는지 본다. 없으면 CLI의 기본 모델로 시작한다. false면 목록을 읽는 중이다. */
   vet(t: Task): boolean {
-    if (t.native_id || !t.model) return true;
+    if (t.native_id || !t.model || this.store.taskConfig(t.id)) return true;
     const o = this.origin(t.id);
     if (!o?.preset || o.backend !== t.backend || o.model !== t.model) return true;
     const l = this.lists.get(`${t.device_id} ${t.backend}`);
@@ -229,7 +235,11 @@ export class Fallback {
   /** 앞서 실행한 적이 있다. 다른 서비스는 그 세션을 이어 갈 수 없다. */
   private resumed(t: Task): boolean { return !!t.native_id || !!this.store.one('SELECT 1 FROM runs WHERE task_id=? LIMIT 1', t.id); }
   /** 사람이 서비스를 짚은 작업. 원래 요청을 모르는 옛 작업도 그렇게 본다. */
-  private pinned(t: Task): boolean { return (this.origin(t.id)?.explicit ?? true) || this.switches(t.id).at(-1)?.by === 'task'; }
+  private pinned(t: Task): boolean { return !!this.store.taskConfig(t.id) || (this.origin(t.id)?.explicit ?? true) || this.switches(t.id).at(-1)?.by === 'task'; }
+  private waiting(d: Data, id: number): boolean {
+    const revision = this.store.taskConfig(id)?.id ?? 0;
+    return d.waits.some((w) => waitId(w) === id && (typeof w === 'number' ? 0 : w.revision) === revision);
+  }
 
   private option(t: Task, backend: BackendId, d: Data): Option {
     const to = this.brain(this.store.project(t.project_id)!, backend, d), device = this.devices.get(t.device_id), names = this.lists.get(`${t.device_id} ${backend}`)?.names ?? [];
@@ -250,7 +260,7 @@ export class Fallback {
   /** 기다리게 된 작업. 후보를 확인해 두고, 미리 허락한 곳이 있으면 돌려준다. 기다릴 까닭이 바뀔 때만 다시 확인한다. */
   consider(t: Task): (Option & { by: By }) | null {
     const h = this.quota.hold(t.id), d = this.read(), rule = this.rule(d, t.project_id);
-    if (!h || rule.mode === 'never' || d.waits.includes(t.id)) { this.seen.delete(t.id); return null; }
+    if (!h || rule.mode === 'never' || this.waiting(d, t.id)) { this.seen.delete(t.id); return null; }
     const key = `${h.since} ${h.read} ${h.next} ${t.backend} ${this.rev}`, s = this.seen.get(t.id);
     if (s?.key !== key) {
       const mine = { key, busy: true, options: s?.options ?? [], at: s?.at ?? 0 };
@@ -295,7 +305,7 @@ export class Fallback {
   done(taskId: number): void {
     this.seen.delete(taskId);
     const d = this.read();
-    if (d.waits.includes(taskId)) this.save({ ...d, waits: d.waits.filter((x) => x !== taskId) });
+    if (d.waits.some((w) => waitId(w) === taskId)) this.save({ ...d, waits: d.waits.filter((w) => waitId(w) !== taskId) });
   }
 
   private held(id: number): { t: Task; h: Hold } {
@@ -304,7 +314,7 @@ export class Fallback {
     return { t, h };
   }
   /** 화면에서 본 것과 같은 것을 허락하는지 가리는 값. 지시나 모델이 바뀌면 달라진다. */
-  private token(t: Task, o: Brain, resumed: boolean): string { return digest(String(t.id), t.title, t.next_prompt ?? '', t.backend, t.model ?? '', o.backend, o.model ?? '', o.effort ?? '', String(resumed)); }
+  private token(t: Task, o: Brain, resumed: boolean): string { return digest(String(t.id), String(this.store.taskConfig(t.id)?.id ?? 0), t.title, t.next_prompt ?? '', t.backend, t.model ?? '', t.effort ?? '', o.backend, o.model ?? '', o.effort ?? '', String(resumed)); }
 
   async approve(id: number, b: any): Promise<void> {
     this.verify(b.pin);
@@ -331,8 +341,10 @@ export class Fallback {
   }
   /** 바꾸지 않고 회복을 기다린다. 다시 고를 수도 있다. */
   wait(id: number, on: boolean): void {
-    const { t } = this.held(id), d = this.read();
-    this.save({ ...d, waits: [...d.waits.filter((x) => x !== id), ...(on ? [id] : [])] });
+    const { t } = this.held(id), d = this.read(), revision = this.store.taskConfig(id)?.id ?? 0;
+    const waits = d.waits.filter((w) => waitId(w) !== id);
+    if (on) waits.push(revision ? { id, revision } : id);
+    this.save({ ...d, waits });
     this.seen.delete(id);
     this.onChange(t.project_id, id);
   }
@@ -345,11 +357,11 @@ export class Fallback {
 
   /** 기다리는 작업의 후보. 목록에는 쓸 수 있는 서비스의 이름만 준다. */
   brief(taskId: number): { waiting: boolean; ready: BackendId[] } {
-    return { waiting: this.read().waits.includes(taskId), ready: (this.seen.get(taskId)?.options ?? []).filter((o) => o.ok).map((o) => o.backend) };
+    return { waiting: this.waiting(this.read(), taskId), ready: (this.seen.get(taskId)?.options ?? []).filter((o) => o.ok).map((o) => o.backend) };
   }
   choices(t: Task): object | null {
     if (!this.quota.hold(t.id)) return null;
-    const d = this.read(), rule = this.rule(d, t.project_id), s = this.seen.get(t.id), resumed = this.resumed(t), pinned = this.pinned(t), waiting = d.waits.includes(t.id);
+    const d = this.read(), rule = this.rule(d, t.project_id), s = this.seen.get(t.id), resumed = this.resumed(t), pinned = this.pinned(t), waiting = this.waiting(d, t.id);
     return { mode: rule.mode, source: rule.own.mode === 'inherit' ? 'global' : 'project', waiting, checking: !waiting && rule.mode !== 'never' && (!s || s.busy), at: s?.at || null, resumed, pinned, pin: !!d.pin,
       options: (s?.options ?? []).map((o) => ({ ...o, allowed: !resumed && !pinned && !!rule.allowed(o.backend), token: this.token(t, o, resumed) })),
       ...(resumed ? { handoff: `이 폴더에서 다른 AI가 먼저 이 작업을 했습니다. 그 대화는 넘기지 않았습니다. 폴더의 지금 상태를 먼저 확인하고, 끝난 일은 되풀이하지 마세요.\n\n${t.next_prompt ?? ''}` } : {}) };

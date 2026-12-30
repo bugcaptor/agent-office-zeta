@@ -83,7 +83,7 @@ export function SwitchCard({ task: t }) {
   const to = ready.find((o) => o.backend === pick) ?? ready[0], sent = edit && edit.of === c.handoff ? edit.text : c.handoff;
   // 암호는 보고 있던 서비스와 지시에만 통한다. 그사이 바뀌면 비워서, 보지 않은 것을 허용하지 않게 한다.
   const pin = typed && typed.of === to?.token ? typed.text : '', setPin = (text) => setTyped({ of: to.token, text });
-  const act = (body, done) => run(() => api('POST', `/tasks/${t.id}/switch`, body), done);
+  const act = (body, done) => run(() => api('POST', `/tasks/${t.id}/switch`, { ...body, revision: t.hold.revision ?? 0 }), done);
   const approve = async (scope) => { if (await act({ action: 'approve', scope, to: to.backend, token: to.token, pin, ...(c.resumed ? { handoff: sent } : {}) })) setTyped(null); };
   if (c.mode === 'never') return html`<p class="dim">${c.source === 'project' ? '이 프로젝트' : '전역 설정'}에서 다른 AI로 바꾸지 않게 정해 두었습니다.</p>`;
   if (c.waiting) return html`<div class="buttons"><span class="dim">다른 AI로 바꾸지 않고 회복을 기다립니다.</span><button type="button" disabled=${busy} onClick=${() => act({ action: 'ask' })}>다시 고르기</button></div>`;

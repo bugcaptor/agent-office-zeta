@@ -16,6 +16,7 @@ import { broken, windowIn } from './failure.ts';
 import { Memory } from './memory.ts';
 import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, turn, WINDOW_BYTES, WORKER_PREFACE, type FolderView } from './prompt.ts';
 import { Quota } from './quota.ts';
+import { TaskExecution } from './task-execution.ts';
 import type { Message, Project, RunKind, RunRow, Session, Store, Task } from './store.ts';
 
 /** 사람이나 작업 결과 없이 조회만 이어지는 턴의 상한 */
@@ -52,6 +53,7 @@ export class Engine {
   readonly bus = new EventEmitter<{ event: [BusEvent] }>();
   readonly quota: Quota;
   readonly fallback: Fallback;
+  readonly taskExecution: TaskExecution;
   private store: Store;
   private devices: Devices;
   private live = new Map<string, Live>();
@@ -75,6 +77,7 @@ export class Engine {
     this.quota = new Quota(store, devices);
     this.quota.onRead = () => this.pumpAll();
     this.fallback = new Fallback(store, devices, this.quota);
+    this.taskExecution = new TaskExecution(store, devices, this.fallback);
     this.fallback.onReady = (projectId) => this.pump(projectId);
     this.quota.onChange = this.fallback.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
     devices.onEvent = (_device, runId, seq, event) => this.onEvent(runId, seq, event);
@@ -223,14 +226,20 @@ export class Engine {
 
   private begin(o: { row: Partial<RunRow>; spec: Omit<RunSpec, 'runId'> }): string {
     const runId = id('run');
-    this.store.insert('runs', { ...o.row, id: runId, status: 'running', started_at: Date.now() });
-    this.live.set(runId, { seq: 0, text: '' });
-    this.emit({ type: 'usage', projectId: o.row.project_id! });
-    this.devices.call(o.row.device_id!, 'run.start', { ...o.spec, runId }).catch((e) => {
-      // 연결이 막 끊겼다면 기기가 받았을 수도 있다. 다시 붙으면 replay가 가려 준다.
-      if (this.devices.online(o.row.device_id!)) this.onEvent(runId, 1, { t: 'end', ok: false, text: '', error: errorText(e) });
-    });
+    this.recordRun(runId, o.row);
+    this.launchRun(runId, o.row.project_id!, o.row.device_id!, o.spec);
     return runId;
+  }
+  private recordRun(runId: string, row: Partial<RunRow>): void {
+    this.store.insert('runs', { ...row, id: runId, status: 'running', started_at: Date.now() });
+  }
+  private launchRun(runId: string, pid: string, deviceId: string, spec: Omit<RunSpec, 'runId'>): void {
+    this.live.set(runId, { seq: 0, text: '' });
+    this.emit({ type: 'usage', projectId: pid });
+    this.devices.call(deviceId, 'run.start', { ...spec, runId }).catch((e) => {
+      // 연결이 막 끊겼다면 기기가 받았을 수도 있다. 다시 붙으면 replay가 가려 준다.
+      if (this.devices.online(deviceId)) this.onEvent(runId, 1, { t: 'end', ok: false, text: '', error: errorText(e) });
+    });
   }
 
   // ── 실행 이벤트
@@ -541,8 +550,19 @@ export class Engine {
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
   }
 
+  async changeTaskExecution(id: number, args: Parameters<TaskExecution['prepare']>[1]): Promise<Task> {
+    const commit = await this.taskExecution.prepare(id, args), t = commit();
+    this.fallback.done(id);
+    this.quota.clear(id);
+    this.quota.recheckConfig(t);
+    this.pump(t.project_id);
+    this.emit({ type: 'task', projectId: t.project_id, id });
+    return this.store.task(id)!;
+  }
+
   /** 사용량이 회복되기를 기다리는 작업을 예상과 관계없이 지금 시작한다. */
-  async runTask(t: Task): Promise<void> {
+  async runTask(t: Task, revision?: unknown): Promise<void> {
+    if (revision !== undefined && revision !== (this.store.taskConfig(t.id)?.id ?? 0)) throw new HttpError(409, '실행 설정이 바뀌었습니다. 새 대기 사유를 확인하세요');
     await this.quota.allow(t);
     this.pump(t.project_id);
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
@@ -562,29 +582,43 @@ export class Engine {
   /** 줄 선 작업을 시작한다. 쓰기가 되는 폴더에서는 한 번에 하나만 돌고, 사용량을 기다리는 작업은 폴더를 잡지 않는다. */
   private pump(pid: string): void {
     if (this.paused) return;
-    for (let t of this.store.all<Task>(`SELECT * FROM tasks WHERE project_id=? AND status='queued' ORDER BY id`, pid)) {
-      if (!this.devices.online(t.device_id)) continue;
-      const device = this.devices.get(t.device_id), access = device?.folders.find((f) => f.id === t.folder_id)?.access;
-      if (access !== 'read' && this.store.one(`SELECT 1 FROM tasks WHERE status='running' AND device_id=? AND folder_id=?`, t.device_id, t.folder_id)) { this.quota.lapse(t.id); continue; }
-      if (!this.fallback.vet(t)) continue;
-      t = this.store.task(t.id)!;
+    const busy = (t: Task, access: string | undefined) => access !== 'read' && !!this.store.one(`SELECT 1 FROM tasks WHERE status='running' AND device_id=? AND folder_id=?`, t.device_id, t.folder_id);
+    for (const { id: tid } of this.store.all<Pick<Task, 'id'>>(`SELECT id FROM tasks WHERE project_id=? AND status='queued' ORDER BY id`, pid)) {
+      const queued = this.store.task(tid);
+      if (queued?.status !== 'queued' || !queued.next_prompt || !this.devices.online(queued.device_id)) continue;
+      const device = this.devices.get(queued.device_id), access = device?.folders.find((f) => f.id === queued.folder_id)?.access;
+      if (busy(queued, access)) { this.quota.lapse(tid); continue; }
+      if (!this.fallback.vet(queued)) continue;
+      let t = this.store.task(tid)!;
+      let config = this.store.taskConfig(t.id);
       const state = this.quota.check(t);
       if (state === 'wait') {
         const to = this.fallback.consider(t);
         if (!to) continue;
         this.fallback.move(t, to, to.by);
         t = this.store.task(t.id)!;
+        config = this.store.taskConfig(t.id);
       } else if (state !== 'go') continue;
-      this.fallback.done(t.id);
-      const quota = this.quota.begin(t);
-      this.store.update('tasks', { id: t.id }, { status: 'running', next_prompt: null, updated_at: Date.now() });
-      const last = t.native_id ? null : this.store.one<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', t.id);
-      const before = last ? earlierWork(this.store, t.id, t.next_prompt!, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES) : '';
-      this.begin({
-        row: { project_id: pid, task_id: t.id, kind: 'task', backend: t.backend, model: t.model, device_id: t.device_id, native_id: t.native_id, meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: t.next_prompt, fresh: !t.native_id, earlier: bytes(before), quota } },
-        spec: { backend: t.backend, model: t.model ?? undefined, effort: t.effort ?? undefined, mode: 'work', folderId: t.folder_id, session: t.native_id ?? undefined, system: WORKER_PREFACE, prompt: t.native_id ? t.next_prompt! : `Task: ${t.title}\n\n${before}${t.next_prompt}` },
+      const runId = id('run');
+      // 상태 변경과 실행 이력을 함께 확정한 뒤에만 기기에 실행을 요청한다.
+      const spec = this.store.tx((): Omit<RunSpec, 'runId'> | null => {
+        const now = this.store.task(t.id);
+        if (now?.status !== 'queued' || !now.next_prompt || now.backend !== t.backend || now.model !== t.model || now.effort !== t.effort ||
+          this.store.taskConfig(t.id)?.id !== config?.id || busy(now, access) || this.store.one(`SELECT 1 FROM runs WHERE task_id=? AND status='running'`, t.id)) return null;
+        const last = this.store.one<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', t.id);
+        const before = last && !now.native_id ? earlierWork(this.store, t.id, now.next_prompt, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES) : '';
+        const edit = config && JSON.parse(config.body);
+        const preserveSession = !!now.native_id && edit?.resumed === true && edit.to.backend === now.backend && edit.to.model === now.model;
+        this.store.update('tasks', { id: t.id, status: 'queued' }, { status: 'running', next_prompt: null, updated_at: Date.now() });
+        this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
+          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession } });
+        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, system: WORKER_PREFACE, prompt: now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}` };
       });
+      if (!spec) continue;
       this.chains.delete(t.id);
+      this.launchRun(runId, pid, t.device_id, spec);
+      this.fallback.done(t.id);
+      this.quota.clear(t.id);
       this.emit({ type: 'task', projectId: pid, id: t.id });
     }
   }
@@ -595,7 +629,7 @@ export class Engine {
     if (e.error) this.logTask(t.id, 'error', e.error);
     const why = e.ok || e.blocked ? null : this.brokenSession(run, e.error);
     // 이어 온 세션이 막혔으면 앞에서 한 일을 넘겨 새 세션에서 같은 지시를 한 번 더 한다. 넘긴 것까지 더해 한도를 넘었으면 줄여서 한 번 더 한다.
-    if (why && run.meta.given && (!run.meta.fresh || (why === 'overflow' && run.meta.earlier > SMALL_BYTES))) {
+    if (why && !run.meta.preserveSession && run.meta.given && (!run.meta.fresh || (why === 'overflow' && run.meta.earlier > SMALL_BYTES))) {
       this.logTask(t.id, 'note', '이 세션으로는 더 이어 갈 수 없어, 앞에서 한 일을 넘기고 새 세션에서 계속합니다.');
       const old: Chain = run.meta.chain ?? START, next = this.chains.get(t.id) ?? START;
       this.chains.set(t.id, { depth: Math.max(old.depth, next.depth), hops: Math.max(old.hops, next.hops), person: false });
@@ -603,8 +637,9 @@ export class Engine {
       return;
     }
     const stopped = e.error === '중단됨', status = e.ok ? 'done' : stopped ? 'stopped' : e.blocked ? 'blocked' : 'failed', reply = parseReply(e.text), result = reply.body || e.error || '';
-    this.store.update('tasks', { id: t.id }, { status: t.next_prompt ? 'queued' : status, native_id: why ? null : run.native_id ?? t.native_id, model: t.model ?? run.model, result, updated_at: Date.now() });
-    const chain: Chain = run.meta.chain ?? START, asked = this.fallback.origin(t.id), moved = asked && asked.backend !== run.backend ? `\n\n(host: ran on ${[run.backend, run.model].filter(Boolean).join(' ')} instead of ${[asked.backend, asked.model].filter(Boolean).join(' ')}, as the person allowed, because the subscription was short)` : '';
+    if (why && run.meta.preserveSession) this.logTask(t.id, 'note', '기존 세션을 이어 갈 수 없어 변경한 설정으로 새 세션을 열거나 과거 기록을 다시 보내지 않았습니다.');
+    this.store.update('tasks', { id: t.id }, { status: t.next_prompt ? 'queued' : status, native_id: why ? (run.meta.preserveSession ? t.native_id : null) : run.native_id ?? t.native_id, model: t.model ?? run.model, result, updated_at: Date.now() });
+    const chain: Chain = run.meta.chain ?? START, asked = this.fallback.requested(t.id), moved = asked && asked.backend !== run.backend ? `\n\n(host: ran on ${[run.backend, run.model].filter(Boolean).join(' ')} instead of ${[asked.backend, asked.model].filter(Boolean).join(' ')}, as the person allowed, because the subscription was short)` : '';
     const report = (note = ''): void => this.reportTask(run, e, status, result, chain, note + moved);
     if (e.ok && reply.actions.length + reply.errors.length) void this.actTask(t.id, reply.actions, reply.errors, chain).then((note) => { if (note !== null) report(note); }).catch((err) => log('작업 명령 처리 실패:', err));
     else report();

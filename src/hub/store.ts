@@ -161,6 +161,9 @@ export class Store {
   session(id: string): Session | null { return this.one('SELECT * FROM sessions WHERE project_id=?', id); }
   summary(id: string): Summary | null { return this.one('SELECT * FROM summaries WHERE project_id=?', id); }
   task(id: number): Task | null { return this.one('SELECT * FROM tasks WHERE id=?', id); }
+  taskConfig(id: number): { id: number; body: string } | null {
+    return this.one(`SELECT id,body FROM task_log WHERE task_id=? AND kind='execution' ORDER BY id DESC LIMIT 1`, id);
+  }
   runRow(id: string): RunRow | null { return this.one('SELECT * FROM runs WHERE id=?', id); }
 
   addMessage(m: { project_id: string; role: Role; body: string; meta?: unknown; state?: number }): number {

@@ -3,11 +3,12 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, u
 import { randomUUID } from 'node:crypto';
 import { homedir, platform } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { EFFORTS } from '../../web/backends.js';
 import { ADAPTERS } from '../cli/adapters.ts';
 import { track } from '../cli/orphans.ts';
 import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
-import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type RunEvent, type RunSpec } from '../cli/types.ts';
-import { listModels, runApi } from '../api/openrouter.ts';
+import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type RunEvent, type RunSpec, type WorkModel } from '../cli/types.ts';
+import { listWorkModels, runApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { LoadMeter } from './load.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
@@ -37,7 +38,7 @@ export class Device {
   private recent: string[];
   private backends: BackendInfo[] = [];
   private runs = new Map<string, Run>();
-  private models = new Map<BackendId, { at: number; list: string[] }>();
+  private models = new Map<BackendId, { at: number; list: WorkModel[] }>();
   private piWindows = new Map<string, number>();
   onEvent: Sink = () => {};
   onChange: () => void = () => {};
@@ -77,6 +78,7 @@ export class Device {
     }));
     const apis = API_IDS.map((api): BackendInfo => ({ id: api, label: 'OpenRouter API', kind: 'api', ready: !!secretSource(api), detail: secretSource(api) }));
     this.backends = [...clis, ...apis];
+    this.models.clear();
     this.onChange();
   }
 
@@ -93,7 +95,7 @@ export class Device {
       case 'dirs.list': return p.start ? this.startDirs() : this.listDirs(p.path, !!p.hidden);
       case 'limits.get': return { ...(await this.limits.get(backendId(p.backend), !!p.force)), now: Date.now() }; // 허브가 값의 나이를 알 수 있게 이 기기의 시각을 붙인다
       case 'load.get': return this.meter.get();
-      case 'models.list': return this.listModels(backendId(p.backend));
+      case 'models.list': return p.efforts === true ? this.workModels(backendId(p.backend)) : this.listModels(backendId(p.backend));
       case 'secrets.set': setSecret(backendId(p.backend), String(p.key ?? '').trim()); await this.detect(); return this.info();
       case 'device.rename': this.identity.name = clip(String(p.name).trim(), 60, '') || machineName(); this.save(); this.onChange(); return this.info();
       case 'device.refresh': await this.detect(); return this.info();
@@ -167,20 +169,26 @@ export class Device {
     return { path: at, parent: at === parse(at).root ? null : dirname(at), dirs };
   }
 
-  async listModels(cli: BackendId): Promise<string[]> {
+  async listModels(cli: BackendId): Promise<string[]> { return (await this.workModels(cli)).map((m) => m.id); }
+
+  private async workModels(cli: BackendId): Promise<WorkModel[]> {
     const old = this.models.get(cli);
     if (old && Date.now() - old.at < 3_600_000) return old.list;
-    let list: string[] = [];
-    if (cli === 'claude') list = ['fable', 'opus', 'sonnet', 'haiku'];
-    else if (cli === 'codex') list = ((await codexRpc('model/list')).data ?? []).map((m: any) => m.id);
-    else if (cli === 'agy') list = (await capture('agy', ['models'])).out.split('\n').map((l) => l.split('\t')).filter((c) => c.length > 1).map((c) => c[0].trim());
-    else if (cli === 'openrouter') list = await listModels();
+    let list: WorkModel[];
+    const model = (id: string, efforts: string[] = []): WorkModel => ({ id, efforts: EFFORTS[cli].filter((e) => efforts.includes(e)) });
+    // 목록이 별칭/지원 여부만 알려 주면 확실한 값만 제공한다. 모르면 CLI 기본 effort를 쓴다.
+    if (cli === 'claude') list = ['fable', 'opus', 'sonnet', 'haiku'].map((id) => model(id, id === 'opus' || id === 'sonnet' ? ['low', 'medium', 'high'] : []));
+    else if (cli === 'codex') list = ((await codexRpc('model/list')).data ?? []).map((m: any) => model(m.id, Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts.map((e: any) => e?.reasoningEffort) : []));
+    else if (cli === 'agy') list = (await capture('agy', ['models'])).out.split('\n').map((l) => l.split('\t')).filter((c) => c.length > 1).map((c) => model(c[0].trim()));
+    else if (cli === 'openrouter') list = await listWorkModels();
     else {
-      const rows = (await capture('pi', ['--list-models'])).out.split('\n').slice(1).map((l) => l.trim().split(/\s+/)).filter((c) => c.length > 3);
-      list = rows.map((c) => `${c[0]}/${c[1]}`);
-      this.piWindows = new Map(rows.map((c) => [`${c[0]}/${c[1]}`, readSize(c[2])]));
+      const rows = (await capture('pi', ['--list-models'])).out.trim().split('\n').map((l) => l.trim().split(/\s+/)), thinking = rows.shift()?.indexOf('thinking') ?? -1;
+      const models = rows.filter((c) => c.length > 3);
+      list = models.map((c) => model(`${c[0]}/${c[1]}`, /^yes$/i.test(c[thinking]) ? ['off', 'minimal', 'low', 'medium', 'high'] : ['off']));
+      this.piWindows = new Map(models.map((c) => [`${c[0]}/${c[1]}`, readSize(c[2])]));
     }
-    this.models.set(cli, { at: Date.now(), list });
+    list = list.filter((m) => typeof m.id === 'string' && !!m.id);
+    if (list.length) this.models.set(cli, { at: Date.now(), list });
     return list;
   }
 

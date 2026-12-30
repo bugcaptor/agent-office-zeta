@@ -18,6 +18,7 @@ export class LimitDevice extends FakeDevice {
   account: Partial<Record<BackendId, string>> = { claude: 'acc', codex: 'acc' };
   /** 기기가 알려 주는 모델. 없으면 읽지 못한 것이다. */
   models: Partial<Record<BackendId, string[]>> = {};
+  modelEfforts: Partial<Record<BackendId, Record<string, string[]>>> = {};
   missing: BackendId[] = [];
   asked: { backend: BackendId; force: boolean }[] = [];
   /** 실제로 CLI에 물어본 횟수 */
@@ -27,7 +28,10 @@ export class LimitDevice extends FakeDevice {
   private cache = new Map<BackendId, any>();
   info(): any { return { ...super.info(), backends: ['claude', 'codex', 'pi', 'agy', 'openrouter'].map((id) => ({ id, label: id, kind: 'cli', ready: !this.missing.includes(id as BackendId), detail: '1' })) }; }
   async call(method: string, p: any): Promise<any> {
-    if (method === 'models.list') return this.models[p.backend as BackendId] ?? null;
+    if (method === 'models.list') {
+      const b = p.backend as BackendId, names = this.models[b];
+      return p.efforts && this.modelEfforts[b] ? names?.map((id) => ({ id, efforts: this.modelEfforts[b]?.[id] ?? [] })) : names ?? null;
+    }
     if (method !== 'limits.get') return super.call(method, p);
     this.asked.push(p);
     if (this.silent) return new Promise(() => {});

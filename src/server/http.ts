@@ -498,18 +498,25 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id);
-      return { task: { ...t, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.origin(t.id)), executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind<>'origin' ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
+      return { task: { ...t, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), lastExecution: c.lastExecution(run), executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind<>'origin' ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
     on('POST', '/tasks/:id/send', async (req, [tid]) => engine.sendTask(task(tid), String((await json(req)).text ?? '')));
     on('PATCH', '/tasks/:id', async (req, [tid]) => c.setTaskFace(task(tid), (await json(req)).character_id));
-    on('POST', '/tasks/:id/run', (_r, [tid]) => engine.runTask(task(tid)));
-    // 다른 서비스로 옮기기. 허락은 사람이 승인 암호로 하고, 세션의 aoz 명령에는 없다.
+    on('POST', '/tasks/:id/run', async (req, [tid]) => { const { revision } = await json(req, 1024); return engine.runTask(task(tid), revision); });
+    // 실행 설정과 전환 허용은 사용자 제어 경로에서만 받는다.
     const person = (req: IncomingMessage): void => { if (req.headers['x-aoz-run']) throw new HttpError(403, '작업 세션은 할 수 없습니다'); };
+    on('GET', '/tasks/:id/execution', (_r, [tid], q) => engine.taskExecution.options(task(tid).id, q.get('backend') ?? undefined));
+    on('POST', '/tasks/:id/execution', async (req, [tid]) => {
+      person(req);
+      const b = await json(req, 4096);
+      return c.taskView(await engine.changeTaskExecution(task(tid).id, b));
+    });
     on('POST', '/tasks/:id/switch', async (req, [tid]) => {
       person(req);
       const b = await json(req), t = task(tid);
+      if (b.revision !== undefined && b.revision !== (store.taskConfig(t.id)?.id ?? 0)) throw new HttpError(409, '실행 설정이 바뀌었습니다. 새 대기 사유를 확인하세요');
       if (b.action === 'approve') return engine.approveSwitch(t, b);
       if (b.action === 'check') return engine.fallback.check(t.id);
       if (b.action !== 'wait' && b.action !== 'ask') throw new HttpError(400, 'action은 approve, check, wait, ask 중 하나입니다');
@@ -543,7 +550,7 @@ export class HttpHub {
     on('GET', '/limits', (_r, _p, q) => c.limits(q.get('force') === '1'));
 
     // aoz 명령
-    on('POST', '/control', async (req) => { const b = await json(req); return c.run(String(b.op), b.params ?? {}, c.caller(b.run)); });
+    on('POST', '/control', async (req) => { const b = await json(req); return c.run(String(b.op), b.params ?? {}, c.caller(b.run || req.headers['x-aoz-run'])); });
 
     // Updates are not Control ops or general device RPCs. A paired worker can only be asked to check.
     on('GET', '/update', () => device.updates?.view ?? null);

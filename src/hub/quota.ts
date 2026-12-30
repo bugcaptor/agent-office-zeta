@@ -37,6 +37,8 @@ export interface HeldWindow { name: string; left: number; resetsAt: number | nul
 /** 구독 사용량이 회복되기를 기다리는 작업. 작업의 상태는 그대로 queued다. */
 export interface Hold {
   projectId: string; deviceId: string; backend: BackendId;
+  /** 작업별 실행 설정이 바뀌기 전의 대기/강제 실행 허용을 재시작 후에도 되살리지 않는다. */
+  revision?: number;
   /** exhausted: 공급자의 한도를 다 썼다. short: 시작하면 모자랄 것 같다. */
   kind: 'exhausted' | 'short';
   windows: HeldWindow[]; reserve: number;
@@ -113,8 +115,10 @@ export class Quota {
     if (!this.policy.hold) return;
     let saved: any;
     try { saved = JSON.parse(readFileSync(this.file(), 'utf8')); } catch { return; }
-    const waiting = (id: number, pid?: string): boolean => { const t = this.store.task(id); return t?.status === 'queued' && (pid === undefined || t.project_id === pid); };
-    for (const [id, h] of (saved?.holds ?? []) as [number, Hold][]) if (waiting(id, h.projectId)) this.holds.set(id, { ...h, next: 0 });
+    for (const [id, h] of (saved?.holds ?? []) as [number, Hold][]) {
+      const t = this.store.task(id);
+      if (t?.status === 'queued' && t.project_id === h.projectId && t.device_id === h.deviceId && t.backend === h.backend && (h.revision ?? 0) === this.revision(id)) this.holds.set(id, { ...h, next: 0 });
+    }
     for (const id of (saved?.allowed ?? []) as number[]) if (this.holds.has(id)) this.allowed.add(id);
     for (const r of (saved?.reads ?? []) as Reading[]) this.reads.set(keyOf(r.deviceId, r.limits.backend), { ...r, asked: 0, forced: 0 });
   }
@@ -141,6 +145,7 @@ export class Quota {
 
   // ── 기다리는 작업
 
+  private revision(id: number): number { return this.store.taskConfig(id)?.id ?? 0; }
   hold(taskId: number): Hold | null { return this.holds.get(taskId) ?? null; }
   /** 다시 볼 때가 된 작업이 있는 프로젝트. all이면 때가 되지 않았어도 준다. */
   waiting(all = false): string[] {
@@ -163,10 +168,13 @@ export class Quota {
   /** 예상만 한 번 무시한다. 공급자의 한도를 다 쓴 것은 그대로 기다린다. */
   async allow(t: Task): Promise<void> {
     if (t.status !== 'queued' || !this.holds.has(t.id)) throw new HttpError(409, '구독 사용량이 회복되기를 기다리는 작업이 아닙니다');
-    const key = keyOf(t.device_id, t.backend);
+    const key = keyOf(t.device_id, t.backend), revision = this.revision(t.id);
     if (this.devices.online(t.device_id) && Date.now() - (this.reads.get(key)?.forced ?? 0) >= ASK_GAP) await this.ask(t.device_id, t.backend, true);
-    if (!this.holds.has(t.id)) return; // 읽어 보니 회복되어 이미 시작했다
-    const full = this.weigh(t, true);
+    if (this.revision(t.id) !== revision) throw new HttpError(409, '실행 설정이 바뀌었습니다. 새 대기 사유를 확인하세요');
+    const now = this.store.task(t.id);
+    if (!now || now.status !== 'queued' || !this.holds.has(t.id)) return; // 읽어 보니 회복되어 이미 시작했다
+    if (now.backend !== t.backend || now.model !== t.model || now.effort !== t.effort) throw new HttpError(409, '실행 설정이 바뀌었습니다. 새 대기 사유를 확인하세요');
+    const full = this.weigh(now, true);
     if (full) throw new HttpError(409, `공급자의 한도를 다 써서 지금은 시작할 수 없습니다: ${full.windows.map((w) => `${w.name}${w.resetsAt ? ` (${new Date(w.resetsAt).toLocaleString('ko-KR')} 초기화)` : ''}`).join(', ')}. 회복되면 저절로 시작합니다`);
     this.allowed.add(t.id);
     this.save();
@@ -175,6 +183,9 @@ export class Quota {
   private covers(t: Task): boolean {
     return this.policy.hold && SUBSCRIPTIONS.includes(t.backend) && !!this.devices.get(t.device_id)?.backends.find((b) => b.id === t.backend)?.ready;
   }
+
+  /** 새 서비스/계정의 한도를 현재 기기에서 다시 확인한다. 기존 조회 간격은 지킨다. */
+  recheckConfig(t: Task): void { if (this.covers(t)) void this.refresh(t.device_id, t.backend, true); }
 
   /** go: 시작한다. ask: 한도를 읽고 있고 끝나면 onRead가 온다. wait: 회복을 기다린다. */
   check(t: Task): 'go' | 'ask' | 'wait' {
@@ -187,7 +198,7 @@ export class Quota {
     const found = this.weigh(t, allowed);
     if (!found) return 'go';
     const resets = found.windows.flatMap((w) => (w.resetsAt === null ? [] : [w.resetsAt + GRACE]));
-    const hold: Hold = { projectId: t.project_id, deviceId: t.device_id, backend: t.backend, ...found, reserve: this.policy.reserve, since: old?.since ?? now, read: seen!.read, next: Math.min(now + (found.others ? SETTLE : RECHECK), ...resets) };
+    const hold: Hold = { projectId: t.project_id, deviceId: t.device_id, backend: t.backend, revision: this.revision(t.id) || undefined, ...found, reserve: this.policy.reserve, since: old?.since ?? now, read: seen!.read, next: Math.min(now + (found.others ? SETTLE : RECHECK), ...resets) };
     this.holds.set(t.id, hold);
     this.save();
     if (JSON.stringify(old) !== JSON.stringify(hold)) this.onChange(t.project_id, t.id);
@@ -316,9 +327,8 @@ export class Quota {
     return out;
   }
 
-  /** 시작한다. 실행에 남길 기록을 돌려준다. 한 번 무시하기는 여기서 끝난다. */
-  begin(t: Task): RunQuota | undefined {
-    this.clear(t.id);
+  /** 시작할 실행에 남길 기록을 돌려준다. 대기 및 한 번 무시하기는 실행을 잡은 뒤 지운다. */
+  snapshot(t: Task): RunQuota | undefined {
     const r = this.covers(t) ? this.latest(t.device_id, t.backend) : null;
     if (!r || r.read === null) return undefined;
     const windows = applicable(t.backend, t.model, r.limits.windows), need = [...this.needs(t, r, windows)];
