@@ -55,7 +55,7 @@ const claude: Adapter = {
           text += '\n\n'; out.push({ t: 'text', delta: '\n\n' });
         } else if (m.type === 'assistant' && main) {
           const reported = m.message?.model;
-          if (spec.mode === 'chat' && typeof reported === 'string' && reported && reported !== chatModel && reported !== '<synthetic>') out.push({ t: 'model', model: chatModel = reported });
+          if (spec.mode !== 'image' && typeof reported === 'string' && reported && reported !== chatModel && reported !== '<synthetic>') out.push({ t: 'model', model: chatModel = reported });
           const u = m.message?.usage;
           if (u) context = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
           for (const b of m.message?.content ?? []) if (b.type === 'tool_use') out.push({ t: 'tool', name: b.name, detail: toolDetail(b.input) });
@@ -106,7 +106,7 @@ const codex: Adapter = {
         const out: RunEvent[] = [];
         if (m.type === 'thread.started') {
           out.push({ t: 'session', id: m.thread_id, model: spec.model });
-          if (spec.mode === 'chat' && typeof m.model === 'string' && m.model) out.push({ t: 'model', model: m.model });
+          if (spec.mode !== 'image' && typeof m.model === 'string' && m.model) out.push({ t: 'model', model: m.model });
         } else if (m.type === 'item.completed' && m.item?.type === 'agent_message') {
           last = m.item.text; const delta = (text ? '\n\n' : '') + last; text += delta; out.push({ t: 'text', delta });
         } else if (m.type === 'item.started' && m.item && !['agent_message', 'reasoning', 'tool_call'].includes(m.item.type)) {
@@ -151,7 +151,7 @@ const pi: Adapter = {
         if (!named) { named = true; out.push({ t: 'session', id: spec.session ?? newSession }); }
         const a = m.message;
         const reported = a?.role === 'assistant' && typeof a.provider === 'string' && a.provider && typeof a.model === 'string' && a.model ? `${a.provider}/${a.model}` : undefined;
-        if (spec.mode === 'chat' && reported && reported !== chatModel && (m.type === 'message_start' || m.type === 'message_end')) out.push({ t: 'model', model: chatModel = reported });
+        if (spec.mode !== 'image' && reported && reported !== chatModel && (m.type === 'message_start' || m.type === 'message_end')) out.push({ t: 'model', model: chatModel = reported });
         if (m.type === 'message_update' && m.assistantMessageEvent?.type === 'text_delta') {
           text += m.assistantMessageEvent.delta; out.push({ t: 'text', delta: m.assistantMessageEvent.delta });
         } else if (m.type === 'tool_execution_start') out.push({ t: 'tool', name: m.toolName, detail: toolDetail(m.args) });
@@ -204,7 +204,7 @@ const agy: Adapter = {
         const out: RunEvent[] = [];
         if (m.event === 'init') {
           out.push({ t: 'session', id: m.conversation_id, model: spec.model });
-          if (spec.mode === 'chat' && typeof m.model === 'string' && m.model) out.push({ t: 'model', model: m.model });
+          if (spec.mode !== 'image' && typeof m.model === 'string' && m.model) out.push({ t: 'model', model: m.model });
         } else if (m.event === 'step_update') {
           const s = m.step_update ?? {};
           if (s.step_type === 'agent_response') {

@@ -1,4 +1,5 @@
 import { api, attempt, duration, EFFORTS, Field, holdLimit, html, Icon, LABEL, Link, RECEIVER, useBusy, useData, useNow, useState, when } from '/lib.js';
+import { backendName, defaultModelName, separateEffort } from '/model-label.js';
 
 const MODES = {
   ask: ['매번 확인', '작업마다 바꿀지 묻습니다. 허용하기 전에는 원래 AI의 회복을 기다립니다.'],
@@ -7,7 +8,10 @@ const MODES = {
   never: ['전환 금지', '다른 AI로 바꾸지 않고 회복만 기다립니다.'],
 };
 const names = (list) => list.map((b) => LABEL[b]).join(', ');
-export const brainName = (b) => `${LABEL[b.backend]} ${b.model ?? '(CLI 기본 모델)'}${b.effort ? ` · ${b.effort}` : ''}`;
+export const brainName = (b) => {
+  const effort = separateEffort(b.backend, b.model, b.effort);
+  return `${backendName(b.backend)} ${b.model ?? `(${defaultModelName(b.backend)})`}${effort ? ` · ${effort}` : ''}`;
+};
 
 /** 바깥 폼 안에서도 쓰므로 Enter가 바깥 폼을 보내지 않게 한다. */
 const Pin = ({ value, onInput, onEnter, label = '승인 암호', hint, auto = 'current-password' }) => html`<${Field} label=${label} hint=${hint}><input type="password" autocomplete=${auto} value=${value} onInput=${(e) => onInput(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); onEnter?.(); } }} /><//>`;

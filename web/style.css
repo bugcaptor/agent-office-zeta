@@ -143,6 +143,9 @@ fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 1re
 .picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.25rem, 1fr)); gap: .8rem; } .picks button { display: grid; gap: .3rem; padding: 0; border: 0; background: none; white-space: normal; font-size: .85rem; line-height: 1.3; justify-items: center; align-content: start; overflow-wrap: anywhere; } .picks [aria-pressed=true] .portrait { box-shadow: 0 0 0 3px var(--tie); } .picks [aria-pressed=true] span { font-weight: 700; }
 .list.tasks a { align-items: center; gap: .75rem; } .list.tasks a > div { min-width: 0; }
 .list .task-meta, .task-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem .5rem; overflow-wrap: anywhere; }
+.task-meta > span { min-width: 0; }
+.task-model { overflow-wrap: anywhere; }
+.task-effort { color: var(--soft); }
 .hold { display: grid; gap: .5rem; border: 1px solid var(--warm); border-radius: 8px; padding: .75rem .9rem; } .hold ul { margin: 0; padding: 0; list-style: none; display: grid; gap: .2rem; } .hold p { margin: 0; } .hold li, .held-text { overflow-wrap: anywhere; }
 .switch { border-top: 1px solid var(--line); padding-top: .7rem; } .switch .unfit { gap: 0; } .outside { padding-left: .75rem; border-left: 3px solid var(--warm); } .granted ul { display: grid; gap: .3rem; } .requested { font-size: .92rem; overflow-wrap: anywhere; } .log .switch { border-top: 0; padding: 0 0 0 .75rem; border-left: 3px solid var(--warm); font-size: .88rem; }
 .services { display: grid; } .service { display: grid; gap: .5rem; padding: .9rem 0; border-top: 1px solid var(--line); } .service .row { align-items: center; } .service .buttons { flex-wrap: nowrap; } .down .icon { rotate: 180deg; } .changes { padding: .9rem 1rem; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); }

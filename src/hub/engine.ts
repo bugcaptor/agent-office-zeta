@@ -272,7 +272,8 @@ export class Engine {
           ...(e.permissionMode || e.cliVersion || e.cliCwd ? { meta: { ...run.meta, permissionMode: e.permissionMode, cliVersion: e.cliVersion, cliCwd: e.cliCwd } } : {}) });
         this.reportChatModel(run, seq, e.model, run.backend === 'claude');
       } else if (e.t === 'model') {
-        this.reportChatModel(run, seq, e.model, true);
+        if (run.task_id !== null) this.reportTaskModel(run, seq, e.model);
+        else this.reportChatModel(run, seq, e.model, true);
         return;
       } else if (e.t === 'usage-part') {
         this.store.tx(() => {
@@ -306,6 +307,15 @@ export class Engine {
     // 모델 보고만으로는 RAM에만 있는 대화 조각의 재전송 위치를 넘기지 않는다.
     this.store.update('runs', { id: run.id }, { meta: { ...current.meta, chatModel: reported } });
     this.emit({ type: 'chat-model', projectId: run.project_id, runId: run.id, reported });
+  }
+
+  private reportTaskModel(run: RunRow, seq: number, value: unknown): void {
+    if (typeof value !== 'string' || !value.trim()) return;
+    const id = value.trim(), previous = run.meta.taskModel as ReportedModel | undefined;
+    if (previous && (seq <= previous.seq || id === previous.id)) return;
+    // 표시용 보고만 따로 남긴다. 세션 재개와 사용량 집계가 보는 모델 및 재전송 위치는 바꾸지 않는다.
+    this.store.update('runs', { id: run.id }, { meta: { ...run.meta, taskModel: { id, seq } } });
+    this.emit({ type: 'task', projectId: run.project_id, id: run.task_id! });
   }
 
   private chatLaunch(run: RunRow): Pick<Orchestrator, 'model' | 'effort'> {

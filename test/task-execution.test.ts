@@ -27,13 +27,16 @@ const cross = { confirmed: true, pin: PIN };
 
 // A normal folder queue cannot be reordered by editing a task, including when a lookup takes time.
 test('일반 대기: 작업 하나만 제자리에서 바꾸고 대기 순서와 실제 어댑터 인자를 보존한다', async (t) => {
-  const s = office(t), p = s.project('project'), beforeProject = s.store.project(p);
+  const s = office(t), p = s.project('project');
+  s.store.update('projects', { id: p }, { work_model: 'gpt-one', work_effort: 'medium' });
+  const beforeProject = s.store.project(p);
   s.store.insert('characters', { id: 'face', name: 'face', created_at: 1 });
   const blocker = await s.start(p, { folder: 'repo' });
   const first = await s.start(p, { folder: 'repo', title: '제목', instructions: '이 지시만' });
   const second = await s.start(p, { folder: 'repo', instructions: '그 다음' });
   const before = s.task(first), neighbor = s.task(second);
   assert.equal(before.status, 'queued'); assert.equal(s.hold(first), null);
+  assert.deepEqual(s.control.projectTasks(p).find((t) => t.id === first)?.execution, { source: 'next', backend: 'codex', model: 'gpt-one', effort: 'medium', effortState: 'configured' });
   await assert.rejects(s.change(first, { backend: 'claude', model: 'opus' }), /동의/);
   await assert.rejects(s.change(first, { backend: 'claude', model: 'opus', confirmed: true }), /승인 암호/);
   const saved = await s.control.run('task configure', { task: first, backend: 'claude', model: 'opus', effort: 'high', ...cross }) as any;
@@ -178,7 +181,8 @@ test('task send 재개 대기: 검증된 CLI·모델의 effort만 바뀌고 세�
   await assert.rejects(s.change(id, { model: 'gpt-two', effort: 'low' }), /문맥/);
   await s.change(id, { effort: 'high' }); await settle();
   const view = await s.control.run('task show', { task: id }) as any;
-  assert.deepEqual([view.effort, view.lastExecution.effort, s.task(id).next_prompt, s.task(id).native_id], ['high', 'medium', 'NEW_ONLY', 'same-session']);
+  assert.deepEqual([view.executionSource, view.effort, view.lastExecution.effort, s.task(id).next_prompt, s.task(id).native_id], ['next', 'high', 'medium', 'NEW_ONLY', 'same-session']);
+  assert.equal(s.control.projectTasks(p)[0].execution.effort, 'high');
   s.dev.windows.codex = [win('5시간', 0, START + 3 * HOUR)]; s.dev.forget(); await s.pass(31 * MIN);
   const run = s.runs(id).at(-1)!, spec = s.dev.specs.find((sp) => sp.runId === run.id)!;
   assert.deepEqual([spec.backend, spec.model, spec.effort, spec.session, spec.prompt], ['codex', 'gpt-one', 'high', 'same-session', 'NEW_ONLY']);
@@ -187,6 +191,8 @@ test('task send 재개 대기: 검증된 CLI·모델의 effort만 바뀌고 세�
   s.dev.end(run.id, '', 'No conversation found with session ID'); await settle();
   assert.equal(s.runs(id).length, 2, '실패해도 새 세션으로 로그를 재전송하지 않는다');
   assert.equal(s.task(id).status, 'failed');
+  const resumed = await s.control.run('task show', { task: id }) as any;
+  assert.deepEqual([resumed.executionSource, resumed.effort, resumed.lastExecution.effort], ['last', 'high', 'high']);
   s.dev.windows.codex = [win('5시간', 100)]; s.dev.forget(); await s.pass(6 * MIN);
   s.engine.sendTask(s.task(id), '다음'); await settle();
   assert.equal(s.engine.taskExecution.view(s.task(id))?.mode, 'locked');
@@ -222,6 +228,65 @@ test('HTTP와 CLI 제어 경로는 설정/이력을 구분하고 기존 사용�
   assert.equal(s.task(id).effort, 'medium');
 });
 
+test('AGY가 보고한 강도 변형을 우선 표시하지만 실행 인자와 세션 모델은 그대로 둔다', async (t) => {
+  const s = office(t), p = s.project('project', 'agy');
+  s.store.update('projects', { id: p }, { work_model: 'gemini-4-neon-high', work_effort: 'high' });
+  const blocker = await s.start(p, { folder: 'repo' });
+  const id = await s.start(p, { folder: 'repo' });
+  const shown = () => s.control.projectTasks(p).find((task) => task.id === id)!.execution;
+  assert.deepEqual(shown(), { source: 'next', backend: 'agy', model: 'gemini-4-neon-high', effort: 'high', effortState: 'model' });
+  await s.finish(blocker);
+  const run = s.runs(id)[0], spec = s.dev.specs.find((sp) => sp.runId === run.id)!;
+  assert.deepEqual([spec.model, spec.effort, shown().model, shown().effort], ['gemini-4-neon-high', 'high', 'gemini-4-neon-high', 'high']);
+  for (const event of ADAPTERS.agy.parser(spec, 'agy-session', 'work').line({ event: 'init', conversation_id: 'agy-session', model: 'gemini-4-neon-xhigh' })) s.dev.send(run.id, event);
+  assert.deepEqual([shown().model, shown().effort, shown().effortState], ['gemini-4-neon-xhigh', 'xhigh', 'model']);
+  await s.finish(id, 'agy-session');
+  assert.deepEqual([shown().model, shown().effort, s.runs(id)[0].model, s.task(id).model], ['gemini-4-neon-xhigh', 'xhigh', 'gemini-4-neon-high', 'gemini-4-neon-high']);
+});
+
+function recorded(s: ReturnType<typeof office>, projectId: string, task: object, run?: object) {
+  const id = s.store.insert('tasks', { project_id: projectId, device_id: s.dev.id, folder_id: 'f1', label: 'repo', title: '이력', backend: 'claude', model: 'current-setting', effort: 'high', status: 'done', created_at: START, updated_at: START, ...task });
+  if (run) s.store.insert('runs', { id: `old-${id}`, project_id: projectId, device_id: s.dev.id, task_id: id, kind: 'task', status: 'done', backend: 'codex', started_at: START, ...run });
+  return id;
+}
+
+test('CLI와 웹 API: 과거 실행의 미확인·기본값·미지원을 구분하고 현재 설정을 빌리지 않는다', async (t) => {
+  const s = office(t), p = s.project('project'), origin = await http(t, s);
+  s.store.update('projects', { id: p }, { work_model: 'current-project-model', work_effort: 'xhigh' });
+  const unknown = recorded(s, p, {}, {});
+  const legacyDefault = recorded(s, p, {}, { model: 'old-default', meta: { quota: { effort: '' } } });
+  const legacyExplicit = recorded(s, p, {}, { model: 'old-explicit', meta: { quota: { effort: 'medium' } } });
+  const explicitDefault = recorded(s, p, {}, { model: 'default-trumps-quota', meta: { effort: null, quota: { effort: 'high' } } });
+  const image = recorded(s, p, {}, { backend: 'agy', model: 'gemini-3-pro-image', meta: { effort: null } });
+  const notVariant = recorded(s, p, {}, { backend: 'agy', model: 'unlisted-high', meta: {} });
+  const unstarted = recorded(s, p, { status: 'stopped' });
+  const api = async (path: string) => {
+    const r = await fetch(`${origin}/api${path}`);
+    assert.equal(r.status, 200, path);
+    return r.json() as Promise<any>;
+  };
+  const list = (await api(`/projects/${p}`)).tasks;
+  for (const [id, expected] of [
+    [unknown, ['last', 'codex', null, null, 'unknown']],
+    [legacyDefault, ['last', 'codex', 'old-default', null, 'auto']],
+    [legacyExplicit, ['last', 'codex', 'old-explicit', 'medium', 'configured']],
+    [explicitDefault, ['last', 'codex', 'default-trumps-quota', null, 'auto']],
+    [image, ['last', 'agy', 'gemini-3-pro-image', null, 'unsupported']],
+    [notVariant, ['last', 'agy', 'unlisted-high', null, 'unknown']],
+    [unstarted, ['none', 'claude', 'current-setting', null, 'unknown']],
+  ] as const) {
+    const view = ({ source, backend, model, effort, effortState }: any) => [source, backend, model, effort, effortState];
+    assert.deepEqual(view(list.find((x: any) => x.id === id).execution), expected);
+    assert.deepEqual(view((await api(`/tasks/${id}`)).task.execution), expected);
+    const shown = await s.control.run('task show', { task: id }) as any;
+    assert.deepEqual(view({ ...shown, source: shown.executionSource }), expected);
+  }
+  const env = { ...process.env, AOZ_PORT: new URL(origin).port, AOZ_RUN: '' };
+  const { stdout } = await promisify(execFile)(process.execPath, ['bin/aoz.mjs', 'task', 'show', String(unknown)], { env });
+  const shown = JSON.parse(stdout);
+  assert.deepEqual([shown.backend, shown.model, shown.effort, shown.effortState, shown.executionSource], ['codex', null, null, 'unknown', 'last']);
+});
+
 const chrome = process.env.AOZ_TEST_CHROME;
 for (const width of [1440, 390]) test(`Chrome ${width}px: 대기 상세에서 기기의 모델과 effort를 고르고 저장한다`, { skip: !chrome, timeout: 45_000 }, async (t) => {
   const s = office(t), pid = s.project('prj_000000000092'), origin = await http(t, s);
@@ -246,7 +311,47 @@ for (const width of [1440, 390]) test(`Chrome ${width}px: 대기 상세에서 �
     await until(`document.querySelector('.hold')?.textContent.includes('2% 남음') && document.querySelector('.log .execution')?.textContent.includes('실행 설정 변경')`, '새 대기 사유와 변경 이력');
     assert.deepEqual([s.task(q).backend, s.task(q).status, s.work()], ['claude', 'queued', 0]);
     s.dev.windows.claude = [win('5시간', 0, START + 3 * HOUR)]; s.dev.forget(); await s.pass(31 * MIN);
-    await until(`!document.querySelector('[data-row="execution-settings"]') && document.querySelector('.panel').textContent.includes('최근 실행')`, '실행이 시작되면 변경 버튼이 사라짐');
+    await until(`!document.querySelector('[data-row="execution-settings"]') && document.querySelector('.panel').textContent.includes('현재 실행')`, '실행이 시작되면 변경 버튼이 사라짐');
+    assert.deepEqual(errors, []);
+  });
+});
+
+test('Chrome 작업 목록·상세: 실제 CLI 배지와 Effort, 320px 다크 모드에서 긴 모델명 줄바꿈', { skip: !chrome, timeout: 35_000 }, async (t) => {
+  const s = office(t), pid = s.project('prj_000000000093'), origin = await http(t, s);
+  const long = `provider/${'verylongmodel'.repeat(12)}-high`;
+  const pi = recorded(s, pid, { title: '긴 모델' }, { backend: 'pi', model: long, meta: { effort: 'off' } });
+  const agy = recorded(s, pid, { title: 'AGY' }, { backend: 'agy', model: 'gemini-4-neon-xhigh' });
+  const codex = recorded(s, pid, { title: 'Codex' }, { model: 'gpt-one', meta: { effort: null } });
+  const claude = recorded(s, pid, { title: 'Claude' }, { backend: 'claude', model: 'opus' });
+  const image = recorded(s, pid, { title: '미지원' }, { backend: 'agy', model: 'gemini-3-pro-image' });
+  const router = recorded(s, pid, { title: 'API 대기', status: 'queued', backend: 'openrouter', model: 'provider/api-model', effort: 'medium' });
+  await chromeSession(chrome!, join(home, 'task-effort'), async ({ send, js, errors }) => {
+    const row = (id: number) => `document.querySelector('.tasks [data-row="${id}"]')`;
+    const model = (id: number) => `${row(id)}.querySelector('.task-model')`;
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await send('Page.navigate', { url: `${origin}/p/${pid}/tasks` });
+    await eventually(() => js(`!!${row(router)}`), '작업 목록');
+    assert.deepEqual(await js(`[${[pi, agy, codex, claude, image, router].map((id) => `${model(id)}.querySelector('.backend-badge').title`)}]`), ['Pi', 'Antigravity', 'Codex', 'Claude Code', 'Antigravity', 'OpenRouter API']);
+    assert.match(await js(`${model(pi)}.textContent`), /-high · off$/);
+    assert.equal(await js(`${model(agy)}.textContent`), 'Antigravity gemini-4-neon-xhigh');
+    assert.match(await js(`${model(codex)}.textContent`), /자동/);
+    assert.match(await js(`${model(claude)}.textContent`), /미확인/);
+    assert.match(await js(`${model(image)}.textContent`), /미지원/);
+    assert.match(await js(`${model(router)}.textContent`), /api-model · medium$/);
+    assert.ok(await js(`!!${row(pi)}.querySelector('.task-machine')`));
+    await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 760, deviceScaleFactor: 1, mobile: true });
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+    assert.ok(await js(`matchMedia('(prefers-color-scheme: dark)').matches && ${row(pi)}.scrollWidth <= ${row(pi)}.clientWidth`));
+    const detail = `document.querySelector('.panel .lead')`;
+    await js(`${row(pi)}.querySelector('a').click()`);
+    await eventually(() => js(`${detail}?.textContent.includes('Effort: off')`), '긴 모델의 상세');
+    assert.ok(await js(`${detail}.scrollWidth <= ${detail}.clientWidth`));
+    await js(`document.querySelector('.panel .backlink').click()`);
+    await eventually(() => js(`!!${row(agy)}`), '목록으로 복귀');
+    await js(`${row(agy)}.querySelector('a').click()`);
+    await eventually(() => js(`${detail}?.textContent.includes('Effort: 모델명에 포함')`), 'AGY의 상세');
+    const text = await js(`${detail}.querySelector('.task-model').textContent`);
+    assert.equal(text.match(/xhigh/g).length, 1);
     assert.deepEqual(errors, []);
   });
 });

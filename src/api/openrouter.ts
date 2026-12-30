@@ -153,7 +153,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
       const { message, usage, finish } = await request({
         model: spec.model, session_id: session, messages: withCacheMarks(spec.model, messages, ttl),
         ...(folder ? { tools: toolsFor(folder.access) } : {}), ...(spec.effort ? { reasoning: { effort: spec.effort } } : {}),
-      }, signal, (delta) => emit({ t: 'text', delta }), spec.mode === 'chat' ? (model) => emit({ t: 'model', model }) : undefined).catch((e) => {
+      }, signal, (delta) => emit({ t: 'text', delta }), (model) => emit({ t: 'model', model })).catch((e) => {
         emit({ t: 'usage-part', at: Date.now(), model: spec.model, tokens: null });
         throw e;
       });

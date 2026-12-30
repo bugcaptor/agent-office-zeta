@@ -52,7 +52,7 @@ test('처음 정책은 전환 전 확인: 허용하기 전에는 바꾸지 않�
   assert.deepEqual([spec.backend, spec.model, spec.effort, spec.folderId, spec.session, spec.mode], ['claude', 'opus', 'high', 'f2', undefined, 'work']);
   assert.match(spec.prompt, /저장 형식을 정리해/);
   const shown = await s.show(id);
-  assert.deepEqual([shown.backend, shown.model, shown.requested], ['claude', 'opus', { backend: 'codex', model: 'gpt-6.3-astra', effort: null }]);
+  assert.deepEqual([shown.backend, shown.model, shown.effort, shown.executionSource, shown.requested], ['claude', 'opus', 'high', 'last', { backend: 'codex', model: 'gpt-6.3-astra', effort: null }]);
   assert.deepEqual([shown.switches.length, shown.switches[0].allowedBy, shown.switches[0].reason, shown.switches[0].limits[0].remainingPercent], [1, '이 작업만 허용', 'short', 2]);
   assert.equal(s.control.projectTasks(a)[0].requested?.backend, 'codex');
   const run = s.runs(id)[0];
@@ -60,6 +60,8 @@ test('처음 정책은 전환 전 확인: 허용하기 전에는 바꾸지 않�
   s.dev.send(run.id, { t: 'usage', cumulative: false, costUsd: 0.5, model: 'claude-opus-5-6', tokens: { input: 10, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 5 } });
   s.dev.end(run.id, '끝'); await settle();
   assert.match(s.dev.last.prompt, /ran on claude claude-opus-5-6 instead of codex gpt-6\.3-astra/, '총괄에게 실제로 쓴 AI를 알린다');
+  const done = s.control.projectTasks(a).find((task) => task.id === id)!.execution;
+  assert.deepEqual([done.backend, done.model, done.effort], ['claude', 'claude-opus-5-6', 'high']);
   assert.deepEqual(s.control.usage(a, 7).models.filter((m: any) => m.cost).map((m: any) => [m.backend, m.cost]), [['claude', 0.5]]);
   // 이어서 시키면 바꾼 서비스의 세션을 잇고, 다른 작업은 다시 묻는다
   s.engine.sendTask(s.task(id), '하나 더'); await settle();
@@ -387,7 +389,7 @@ for (const width of [1440, 390]) test(`Chrome 대체 AI ${width}px: 암호, 설�
     assert.match(text, /지금: Codex \(CLI 기본 모델\) → 바꾸면: Claude Code opus/); assert.match(text, /5시간 80% 남음/); assert.match(text, /Antigravity: 설정에서 기본 모델/);
     await fits('.hold'); await js(`document.querySelector('.switch').scrollIntoView()`); await shot('card');
     await type('.switch input[type=password]', PIN); await click('이 작업만 허용', '.switch');
-    await until(`document.querySelector('.requested')?.textContent.includes('실제로 쓰는 AI: Claude Code opus')`, '요청과 실제');
+    await until(`document.querySelector('.requested')?.textContent.includes('요청한 AI: Codex') && document.querySelector('.panel .task-model')?.textContent.includes('Claude Code opus')`, '요청과 실제');
     await until(`document.querySelector('.log .switch')?.textContent.includes('Codex (CLI 기본 모델) → Claude Code opus')`, '전환 이력');
     await fits('.log .switch'); await js(`document.querySelector('.panel .scroll').scrollTo(0, 0)`); await shot('switched');
     assert.equal(store.task(two)!.status, 'queued');

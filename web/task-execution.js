@@ -1,6 +1,7 @@
 import { api, Dialog, Field, html, Icon, LABEL, RECEIVER, toast, useData, useState, when } from '/lib.js';
 import { BackendBadge } from '/backend-badge.js';
 import { brainName } from '/fallback.js';
+import { backendName, defaultModelName } from '/model-label.js';
 
 export function ExecutionEditor({ task: t, online, onSaved }) {
   const [open, setOpen] = useState(false), edit = t.executionEdit;
@@ -60,7 +61,20 @@ export function ExecutionLog({ body }) {
   return html`<p><b>실행 설정 변경:</b> ${brainName(from)} → ${brainName(to)}</p>`;
 }
 
-export function LastExecution({ run, queued }) {
-  if (!run) return null;
-  return html`<p class="dim task-meta"><span>${queued ? '이전 실행' : '최근 실행'} (${when(run.startedAt)}): <${BackendBadge} backend=${run.backend} />${LABEL[run.backend]} ${run.model ?? '(모델 기록 없음)'} · Effort: ${run.effort === undefined ? '기록 없음' : run.effort ?? 'CLI 기본값 사용'}</span></p>`;
+const effortText = {
+  auto: '자동 (기본값)', unsupported: '미지원', unknown: '미확인', model: '모델명에 포함',
+};
+
+export function TaskModel({ execution: x, detail = false }) {
+  const model = x.model ?? (x.source === 'next' ? `(${defaultModelName(x.backend)})` : '(모델 기록 없음)');
+  const effort = x.effortState === 'configured' ? x.effort : effortText[x.effortState];
+  const hint = x.effortState === 'configured' ? '실행 옵션으로 지정한 강도' : x.effort ?? effort;
+  return html`<span class="task-model"><${BackendBadge} backend=${x.backend} />${backendName(x.backend)} ${model}${(detail || x.effortState !== 'model') && html`<span class="task-effort" title=${hint}> · ${detail || x.effortState !== 'configured' ? 'Effort: ' : ''}${effort}</span>`}</span>`;
+}
+
+export function ExecutionInfo({ task: t }) {
+  const x = t.execution, queued = x.source === 'next', previous = queued && t.lastExecution;
+  const label = queued ? '다음 실행' : x.source === 'none' ? '작업 설정 (실행 기록 없음)' : `${t.status === 'running' ? '현재 실행' : '최근 실행'} (${when(x.startedAt)})`;
+  return html`<p class="task-meta"><span>${label}: <${TaskModel} execution=${x} detail /></span></p>
+    ${previous && html`<p class="dim task-meta"><span>이전 실행 (${when(previous.startedAt)}): <${TaskModel} execution=${previous} detail /></span></p>`}`;
 }

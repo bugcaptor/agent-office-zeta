@@ -1,14 +1,6 @@
-import { EFFORTS, html, LABEL, useBus, useState } from '/lib.js';
+import { html, useBus, useState } from '/lib.js';
 import { BackendBadge } from '/backend-badge.js';
-
-const effortOf = (backend, effort) => EFFORTS[backend]?.includes(effort) ? effort : null;
-const shortModel = (id) => id.split('/').at(-1) || id;
-function modelEffort(backend, model) {
-  const suffix = model && /(?:[:\s-]([a-z]+)|\(([a-z]+)\)|\[([a-z]+)\])$/i.exec(shortModel(model));
-  return suffix ? effortOf(backend, (suffix[1] ?? suffix[2] ?? suffix[3]).toLowerCase()) : null;
-}
-const backendName = (backend) => LABEL[backend] ?? backend;
-const unnamed = (backend) => backend === 'openrouter' ? '모델 미지정' : '기본 모델';
+import { backendName, chatModelEffort as modelEffort, defaultModelName as unnamed, namedEffort as effortOf, shortModel } from '/model-label.js';
 const full = (backend, model, effort) => `${backendName(backend)} · ${model ?? unnamed(backend)}${effort && effort !== modelEffort(backend, model) ? ` · ${effort}` : ''}`;
 
 /** 모델만 바뀌는 스트림 이벤트는 대화 기록을 다시 읽거나 그리지 않는다. */

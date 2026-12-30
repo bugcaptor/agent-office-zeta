@@ -11,6 +11,7 @@ import { IMAGE_BACKENDS, type Caller, type Engine } from './engine.ts';
 import type { Brain } from './fallback.ts';
 import type { Hold } from './quota.ts';
 import type { Character, Message, Project, RunRow, Store, Task } from './store.ts';
+import { lastTaskExecution, RUN_DISPLAY, taskDisplay, type RunDisplay } from './task-display.ts';
 
 export interface Parts { store: Store; device: Device; devices: Devices; engine: Engine; link: HubLink }
 /** 접속 주소는 HTTP 서버가 안다. */
@@ -204,9 +205,10 @@ export class Control {
     const { waiting, ready } = this.p.engine.fallback.brief(tid);
     return waiting ? { note: '사용자가 바꾸지 않고 기다리기로 했습니다' } : ready.length ? { available: ready, note: '다른 AI로 바꾸는 것은 사용자가 웹의 작업 화면에서 허용해야 합니다' } : undefined;
   }
-  taskView(t: Task): object {
+  taskView(t: Task, last = lastTaskExecution(this.taskRun(t.id))): object {
     const requested = this.requested(t, this.p.engine.fallback.requested(t.id)) ?? undefined;
-    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend: t.backend, model: t.model, effort: t.effort, requested, updated: new Date(t.updated_at).toISOString() };
+    const { source: executionSource, backend, model, effort, effortState } = taskDisplay(t, last);
+    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, updated: new Date(t.updated_at).toISOString() };
   }
   queueView(pid: string) {
     return this.p.engine.taskQueue.list(pid).map(({ id, device_id, folder_id, label, title, queuePosition }) => ({ id, deviceId: device_id, folderId: folder_id, folder: label, title, queuePosition, waiting: this.waiting({ id, status: 'queued' })?.for }));
@@ -214,31 +216,29 @@ export class Control {
   projectTasks(pid: string) {
     type Row = Pick<Task, 'id' | 'project_id' | 'device_id' | 'folder_id' | 'label' | 'title' | 'backend' | 'model' | 'effort' | 'status' | 'character_id' | 'created_at' | 'updated_at'>;
     // 최근 50개보다 오래된 작업도 실행 중이거나 대기 중이면 작업 탭과 요약에서 빠지지 않는다.
-    const list = this.p.store.all<Row & { run_device_id: string | null; run_device_name: string | null; startedAt: number | null; origin: string | null }>(`
+    const list = this.p.store.all<Row & RunDisplay & { run_device_id: string | null; run_device_name: string | null; startedAt: number | null; origin: string | null }>(`
       WITH shown AS (
         SELECT id FROM (SELECT id FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 50)
         UNION SELECT id FROM tasks WHERE project_id=? AND status IN ('running','queued')
       )
       SELECT t.id,t.project_id,t.device_id,t.folder_id,t.label,t.title,t.backend,t.model,t.effort,t.status,t.character_id,t.created_at,t.updated_at,
-        r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name,
+        ${RUN_DISPLAY}, r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name,
         CASE WHEN t.status='running' AND r.status='running' THEN r.started_at END AS startedAt,
         coalesce((SELECT json_extract(body,'$.to') FROM task_log WHERE task_id=t.id AND kind='execution' ORDER BY id DESC LIMIT 1),
           (SELECT CASE WHEN kind='origin' THEN body END FROM task_log WHERE task_id=t.id ORDER BY id LIMIT 1)) AS origin
       FROM shown JOIN tasks t ON t.id=shown.id
       LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY started_at DESC, rowid DESC LIMIT 1)
       ORDER BY t.id DESC`, pid, pid)
-      .map(({ run_device_id, run_device_name, origin, ...t }) => ({ ...t, hold: this.hold(t), alternatives: this.hold(t) ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) }));
+      .map(({ run_device_id, run_device_name, origin, runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported, ...t }) => {
+        const hold = this.hold(t), last = lastTaskExecution({ runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported });
+        return { ...t, hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
+      });
     const queued = new Map(list.filter((t) => t.status === 'queued').map((t) => [t.id, t]));
     return [...this.p.engine.taskQueue.list(pid).map(({ id, queuePosition }) => ({ ...queued.get(id)!, queuePosition })),
       ...list.filter((t) => t.status !== 'queued').map((t) => ({ ...t, queuePosition: null }))];
   }
-  taskRun(tid: number): Pick<RunRow, 'id' | 'backend' | 'model' | 'started_at' | 'device_id' | 'status' | 'error' | 'meta'> | null {
-    return this.p.store.one('SELECT id,backend,model,started_at,device_id,status,error,meta FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', tid);
-  }
-  lastExecution(run: ReturnType<Control['taskRun']>) {
-    if (!run) return null;
-    const effort = run.meta?.effort !== undefined ? run.meta.effort : run.meta?.quota?.effort || undefined;
-    return { backend: run.backend, model: run.model, effort, startedAt: run.started_at, status: run.status };
+  taskRun(tid: number): (Pick<RunRow, 'id' | 'device_id' | 'error' | 'meta'> & RunDisplay) | null {
+    return this.p.store.one(`SELECT r.id,r.device_id,r.error,r.meta,${RUN_DISPLAY} FROM runs r WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1`, tid);
   }
   taskDevice(t: Pick<Task, 'device_id' | 'status'>, runDeviceId: string | null | undefined, runDeviceName: unknown) {
     // 대기 중에는 다음 배정, 그 밖에는 마지막 실행의 기기를 표시한다. 폴더를 다시 연결해도 이 값은 바뀌지 않는다.
@@ -252,7 +252,8 @@ export class Control {
   }
   async taskResult(tid: number, wait: unknown, timeout: unknown): Promise<unknown> {
     const done = !wait || await this.wait(() => !['queued', 'running'].includes(this.task(tid).status), timeout), t = this.task(tid), run = this.taskRun(tid);
-    return { ...this.taskView(t), ...this.taskPermissions(run), lastExecution: this.lastExecution(run), executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
+    const lastExecution = lastTaskExecution(run);
+    return { ...this.taskView(t, lastExecution), ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
   }
 
   private switches(tid: number): object[] | undefined {

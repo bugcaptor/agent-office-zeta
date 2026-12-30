@@ -13,6 +13,7 @@ import { readCharacters, zip, zipName } from '../hub/character.ts';
 import { Control, type Parts } from '../hub/control.ts';
 import { IMAGE_BACKENDS, type BusEvent } from '../hub/engine.ts';
 import type { Message, Project, Task } from '../hub/store.ts';
+import { lastTaskExecution, taskDisplay } from '../hub/task-display.ts';
 import { projectDailyCost } from '../usage/daily.ts';
 import { clip, dataDir, errorText, HttpError, imageType, log, VERSION } from '../util.ts';
 import { Access, bare, isLoopback, tailnet, type TailState } from './access.ts';
@@ -497,8 +498,8 @@ export class HttpHub {
     // 작업
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
-      const t = task(tid), run = c.taskRun(t.id);
-      return { task: { ...t, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), lastExecution: c.lastExecution(run), executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
+      const t = task(tid), run = c.taskRun(t.id), lastExecution = lastTaskExecution(run);
+      return { task: { ...t, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });

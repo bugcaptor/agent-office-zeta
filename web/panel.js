@@ -1,10 +1,9 @@
 import { ACCESS, api, attempt, canSwitch, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, holdLimit, html, Icon, LABEL, Link, Markdown, money, Portrait, taskDeviceName, taskStatus, toast, tokens, useBusy, useData, useEffect, useNow, useRef, useState, when } from '/lib.js';
-import { BackendBadge } from '/backend-badge.js';
 import { LeadTab } from '/character.js';
 import { brainName, ProjectFallback, SwitchCard, SwitchLog } from '/fallback.js';
 import { MediaScope } from '/media.js';
 import { Pane } from '/pane.js';
-import { ExecutionEditor, ExecutionLog, LastExecution } from '/task-execution.js';
+import { ExecutionEditor, ExecutionInfo, ExecutionLog, TaskModel } from '/task-execution.js';
 
 export function Panel({ pid, tab, taskId, view, state, onClose }) {
   const go2 = (t) => go(`/p/${pid}/${t}`);
@@ -35,7 +34,7 @@ function HoldNote({ task: t }) {
 function TaskList({ pid, view, state }) {
   const now = useNow(60_000);
   return html`<${Pane} id=${`${pid}/tasks`}>${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${view.tasks.map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id}><${Link} to=${`/p/${pid}/tasks/${t.id}`}><${Portrait} who=${who} /><div><b>${t.title}</b>
-    <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${taskStatus(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 · 작업 #${t.id}</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${BackendBadge} backend=${t.backend} />${brainName(t)}${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small></div><//></li>`; })}</ul>`}<//>`;
+    <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${taskStatus(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 · 작업 #${t.id}</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small></div><//></li>`; })}</ul>`}<//>`;
 }
 
 function TaskView({ pid, id, state }) {
@@ -48,10 +47,8 @@ function TaskView({ pid, id, state }) {
   const send = (e) => { e.preventDefault(); run(() => api('POST', `/tasks/${id}/send`, { text })).then((ok) => ok && set('')); };
   return pane(html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
     <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim task-meta"><span><i class=${dot(t)} />${taskStatus(t)}, ${t.label}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
-      ${queued ? html`<p class="task-meta"><span>다음 실행: <${BackendBadge} backend=${t.backend} />${LABEL[t.backend]} ${t.model ?? '(CLI 기본 모델)'} · Effort: ${t.effort ?? '기본값'}</span></p>`
-        : !t.lastExecution && html`<p class="dim task-meta"><span>작업 설정: <${BackendBadge} backend=${t.backend} />${brainName(t)}</span></p>`}
-      ${t.requested && html`<p class="requested">요청한 AI: ${brainName(t.requested)}<br />${queued ? '다음에 쓰는 AI' : '실제로 쓰는 AI'}: ${brainName(t)}</p>`}
-      <${LastExecution} run=${t.lastExecution} queued=${queued} />
+      <${ExecutionInfo} task=${t} />
+      ${t.requested && html`<p class="requested">요청한 AI: ${brainName(t.requested)}</p>`}
       ${t.requestedPermissionMode && html`<p class="dim">${t.status === 'queued' ? '이전 실행 ' : ''}Claude 권한: 요청 ${t.requestedPermissionMode} · 보고 ${t.permissionMode ?? '확인되지 않음'}</p>`}
       ${u.runs > 0 && html`<p class="dim">토큰 ${tokens(u.input + u.cache_read + u.cache_write)} 읽음 (캐시 ${hitRate(u)}%), ${tokens(u.output)} 씀, ${u.unpriced ? '비용 알 수 없음' : `약 ${money(u.cost)}`}</p>`}
       ${state.characters.length > 0 && html`<select class="bare" aria-label="이 작업의 얼굴" value=${t.character_id ?? ''} onChange=${(e) => attempt(() => api('PATCH', `/tasks/${id}`, { character_id: e.target.value || null }))}><option value="">얼굴 없음</option>${state.characters.map((c) => html`<option value=${c.id}>${c.name}</option>`)}</select>`}</div></div>

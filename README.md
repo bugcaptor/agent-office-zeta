@@ -139,7 +139,9 @@ aoz task configure 12 --model MODEL --effort high
 
 명령에서 생략한 값은 그대로이며, CLI를 바꾸면 모델과 Effort, 모델만 바꾸면 Effort가 기본값으로 돌아간다(명시하면 그 값을 쓴다). 모델 또는 Effort를 `""`로 지정해 기본값을 선택할 수도 있다. Antigravity와 OpenRouter는 모델을 지정해야 한다. API는 `GET /api/tasks/:id/execution?backend=codex`로 선택지를 읽고 `POST /api/tasks/:id/execution`으로 바꾼다.
 
-`task send`로 이어 하는 대기는 별개다. 기존 Claude/Codex 세션과 같은 기기·모델임이 확인될 때만 Effort를 바꿀 수 있다. 이 경로에서는 CLI나 모델을 바꾸거나 자동으로 새 세션에 기록을 넘기지 않는다. 구독 회복 대기에서 다른 서비스로 안전하게 인계하려면 아래의 사용자 승인과 인계문 절차를 이용한다. 작업 상세는 다음 실행 설정과 이전 실행을 나누어 보여 준다. 이미 실행 중이거나 끝난 작업은 바꿀 수 없다.
+`task send`로 이어 하는 대기는 별개다. 기존 Claude/Codex 세션과 같은 기기·모델임이 확인될 때만 Effort를 바꿀 수 있다. 이 경로에서는 CLI나 모델을 바꾸거나 자동으로 새 세션에 기록을 넘기지 않는다. 구독 회복 대기에서 다른 서비스로 안전하게 인계하려면 아래의 사용자 승인과 인계문 절차를 이용한다. 이미 실행 중이거나 끝난 작업은 바꿀 수 없다.
+
+작업 목록·상세와 `aoz task show`는 대기 중에는 다음에 적용할 CLI/API·모델·Effort를, 그 밖에는 해당 실행의 기록을 우선 표시한다. 상세와 `task show`에서는 재개가 대기 중이면 이전 실행도 따로 볼 수 있다. `task show`의 `executionSource`는 `next`(다음 실행), `last`(현재/최근 실행), `none`(실행 기록 없음)이다. `effortState`는 `configured`(실행 옵션에 지정), `model`(예: Antigravity의 `gemini-4-neon-xhigh`처럼 모델 ID에 포함), `auto`(기본값에 맡김), `unsupported`(미지원), `unknown`(미확인)을 구분한다. 기본값에 맡겼거나 이전 기록을 확인할 수 없으면 구체적인 강도를 추측하지 않는다.
 
 ### 다른 AI로 바꿔 시작하기
 
