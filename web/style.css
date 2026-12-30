@@ -63,6 +63,8 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .bar { height: 6px; border-radius: 3px; background: var(--sunk); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; margin: .25rem 0; } .bar i { display: block; height: 100%; background: var(--teal); border-radius: 3px; } .bar .warm, .bar .warn { background: var(--warm); } .bar .bad { background: var(--bad); }
 
 .thread { max-width: 48rem; margin: 0 auto; padding: 1.25rem 1rem 1.5rem; display: grid; gap: 1.25rem; } .thread > * { min-width: 0; }
+.chat .thread > .chat-time-divider { display: flex; align-items: center; gap: .65rem; margin-block: -.35rem; color: var(--soft); font-size: .85rem; text-align: center; overflow-wrap: anywhere; overflow-anchor: none; }
+.chat-time-divider::before, .chat-time-divider::after { content: ''; flex: 1; min-inline-size: .5rem; border-block-start: 1px solid var(--line); }
 .msg { display: flex; gap: .75rem; align-items: flex-start; } .said { min-width: 0; flex: 1; } .msg footer { font-size: .78rem; color: var(--soft); margin-top: .25rem; }
 .msg.user { flex-direction: column; align-items: flex-end; gap: 0; } .bubble { max-width: 85%; padding: .6rem .9rem; border-radius: 12px 12px 3px 12px; background: var(--tint); white-space: pre-wrap; overflow-wrap: anywhere; }
 .did { display: grid; gap: .2rem; margin-top: .5rem; padding-left: .75rem; border-left: 3px solid var(--teal); font-size: .88rem; color: var(--soft); overflow-wrap: anywhere; }

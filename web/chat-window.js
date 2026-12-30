@@ -15,8 +15,10 @@ function canRemoveThrough(s, id) {
   }
   const selection = window.getSelection();
   if (selection?.rangeCount && !selection.isCollapsed) {
-    for (let el = last; el?.hasAttribute('data-message-id'); el = el.previousElementSibling) {
-      if (selection.getRangeAt(0).intersectsNode(el)) return false;
+    // The first retained row also loses its divider when its predecessor is evicted.
+    const next = last.nextElementSibling, range = selection.getRangeAt(0);
+    for (let el = next?.matches('.chat-time-divider') ? next : last; el?.matches('[data-message-id], .chat-time-divider'); el = el.previousElementSibling) {
+      if (range.intersectsNode(el)) return false;
     }
   }
   return true;

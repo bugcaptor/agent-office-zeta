@@ -1,6 +1,7 @@
 import { Component } from 'preact';
 import { useMemo } from 'preact/hooks';
 import { api, attempt, Bar, canSwitch, duration, faceOf, go, holdLimit, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
+import { chatDivider } from '/chat-divider.js';
 import { PAGE } from '/chat-history.js';
 import { LiveReply } from '/chat-live.js';
 import { ChatModel } from '/chat-model.js';
@@ -32,9 +33,18 @@ const Message = memoRows(({ m, lead, worker, pid }) => {
     ${m.meta.kind === 'message' ? html`<${Markdown} text=${m.body} plain />` : html`<pre>${m.body}</pre>`}</details>`;
 }, (a, b) => a.m === b.m && a.pid === b.pid && sameFace(a.lead, b.lead) && sameFace(a.worker, b.worker));
 
-const Rows = memoRows(({ messages, lead, workers, pid }) => {
-  return messages.map((m) => html`<${Message} key=${m.id} m=${m} lead=${m.role === 'assistant' ? lead : undefined} worker=${workers.get(m.meta.taskId)} pid=${pid} />`);
-}, (a, b) => a.pid === b.pid && a.messages === b.messages && sameFace(a.lead, b.lead) && (a.workers === b.workers ||
+function TimeDivider({ divider }) {
+  return html`<div class="chat-time-divider">${divider.dateTime
+    ? html`<time datetime=${divider.dateTime}>${divider.label}</time>` : html`<bdi>${divider.label}</bdi>`}</div>`;
+}
+
+const Rows = memoRows(({ messages, divide, lead, workers, pid }) => {
+  return messages.flatMap((m, i) => {
+    const divider = divide(messages[i - 1]?.created_at, m.created_at);
+    const row = html`<${Message} key=${m.id} m=${m} lead=${m.role === 'assistant' ? lead : undefined} worker=${workers.get(m.meta.taskId)} pid=${pid} />`;
+    return divider ? [html`<${TimeDivider} key=${`divider:${m.id}`} divider=${divider} />`, row] : [row];
+  });
+}, (a, b) => a.pid === b.pid && a.messages === b.messages && a.divide === b.divide && sameFace(a.lead, b.lead) && (a.workers === b.workers ||
   (a.workers.size === b.workers.size && [...a.workers].every(([id, face]) => sameFace(face, b.workers.get(id))))));
 
 function useTodayCost(pid) {
@@ -105,7 +115,9 @@ export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {
     return new Map(view.tasks.filter((t) => t.character_id).map((t) => [t.id, faces.get(t.character_id)]));
   }, [view.tasks, state.characters]);
   const { history, paging, scroller, onScroll, loadPage, latest } = useChatWindow(pid, view, historyRequest, refresh);
-  const messages = history.shown;
+  const messages = history.shown, locale = document.documentElement.lang || navigator.language;
+  const divide = useMemo(() => chatDivider(locale), [locale]);
+  const liveDivider = talking && !history.newer && divide(messages.at(-1)?.created_at, run.startedAt);
   return html`<main class="chat">
     <header class="top"><button class="ghost only-small" aria-label="프로젝트 목록" onClick=${() => go('/')}><${Icon} name="back" /></button>
       <button class="face" title=${project.solo ? '캐릭터' : '총괄 캐릭터'} aria-label=${project.solo ? '캐릭터 보기' : '총괄 캐릭터 고르기'} onClick=${() => go(!project.solo ? `/p/${pid}/character` : lead ? `/characters/${lead.id}` : '/characters')}><${Portrait} who=${lead} /></button><div class="who"><h1>${project.name}</h1><small>${[project.solo ? '' : lead?.name, lead?.role].filter(Boolean).join(', ') || LABEL[project.backend]}</small></div>
@@ -116,7 +128,8 @@ export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {
         ${messages.length === 0 && html`<div class="empty"><${Portrait} who=${lead} size="large" /><p>${project.solo ? '무엇이든 이야기해 보세요. 이 대화는 계속 이어지고, 오래 지킬 것은 스스로 기억합니다.' : '무엇을 할지 말해 보세요. 폴더에서 할 일은 작업으로 나눠 맡깁니다.'}</p>
           ${!project.solo && view.folders.length === 0 && html`<p class="dim">아직 연결한 폴더가 없습니다. 설정에서 폴더를 고르면 그 안에서 일할 수 있습니다.</p>`}
           ${!lead && !project.solo && html`<button onClick=${() => go(`/p/${pid}/character`)}>총괄 캐릭터 고르기</button>`}</div>`}
-        <${Rows} messages=${messages} lead=${lead} workers=${workers} pid=${pid} />
+        <${Rows} messages=${messages} divide=${divide} lead=${lead} workers=${workers} pid=${pid} />
+        ${liveDivider && html`<${TimeDivider} divider=${liveDivider} />`}
         <${LiveReply} pid=${pid} run=${talking ? run : null} lead=${lead} hidden=${history.newer} refresh=${refresh} />
         ${history.newer && html`<nav class="buttons center" aria-label="새 대화">
           <button class="quiet" type="button" disabled=${paging} onClick=${() => loadPage('after')}>↓ 다음 대화 ${PAGE}개 더 보기</button>
