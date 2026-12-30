@@ -265,9 +265,12 @@ export class Device {
       if (image) this.emit(spec.runId, run, { t: 'image', data: image });
       else if (!run.stopped) r.error ??= `그림 파일을 만들지 않았습니다: ${clip(r.text.trim(), 300)}`;
     }
-    const failure = run.stopped ? '중단됨' : r.error ?? (r.done ? undefined : clip(stderr.trim() || `CLI가 코드 ${code}로 끝났습니다`, 1000));
-    const blocked = !failure && !!r.permissionDenials?.length;
-    const error = blocked ? `도구 권한 거부 (복구 확인 안 됨): ${[...new Set(r.permissionDenials!.map((d) => d.tool))].join(', ')}` : failure;
+    const failure = r.error ?? (r.done ? undefined : clip(stderr.trim() || `CLI가 코드 ${code}로 끝났습니다`, 1000));
+    const denied = r.permissionDenials ?? [];
+    // 실패 결과에 거부가 같이 왔을 때도 세션 오류로 간주해 같은 지시를 자동 재실행하지 않는다.
+    const blocked = !run.stopped && denied.length > 0;
+    const error = run.stopped ? '중단됨' : blocked
+      ? `도구 권한 거부 (복구 확인 안 됨): ${[...new Set(denied.map((d) => d.tool))].join(', ')}${failure ? ` — ${failure}` : ''}` : failure;
     if (error && !run.stopped) log(`run ${spec.runId} ${cli} 실패:`, error);
     this.end(spec.runId, run, { t: 'end', ok: !error, text: r.text, error, ...(blocked ? { blocked } : {}), ...(r.permissionDenials ? { permissionDenials: r.permissionDenials } : {}) });
   }

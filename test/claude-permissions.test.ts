@@ -130,7 +130,12 @@ function fakeClaude(bin: string): void {
         const child = spawnSync(process.execPath, ['-e', 'require("node:fs").writeFileSync(process.argv[1], "ran")', tag + '-node.txt']);
         assert.equal(child.status, 0);
       });
-      emit({ type: 'result', subtype: 'success', is_error: false, result: '처리했습니다', permission_denials });
+      if (prompt.includes('DENIAL_WITH_ERROR') && opt('--resume')) {
+        emit({ type: 'result', subtype: 'error_during_execution', is_error: true,
+          errors: ['No conversation found with session ID: ' + session], permission_denials });
+      } else {
+        emit({ type: 'result', subtype: 'success', is_error: false, result: '처리했습니다', permission_denials });
+      }
     }
   `);
   if (process.platform === 'win32') writeFileSync(join(bin, 'claude.cmd'), `@echo off\r\n"${process.execPath}" "${cli}" %*\r\n`);
@@ -234,6 +239,13 @@ test('Claude task start/send: 기존 full은 auto, 명시한 full은 bypass, rea
     assert.deepEqual(r.permissionDenials, ['Write', 'Bash']);
     assert.deepEqual(r.permissionDenialDetails, details);
   }
+  const eSession = store.task(e.id)!.native_id;
+  const deniedWithError = await send(e.id, 'POLICY_DENIAL DENIAL_WITH_ERROR');
+  status(deniedWithError, 'full', 'bypassPermissions', 'blocked');
+  assert.deepEqual(deniedWithError.permissionDenialDetails, details);
+  assert.match(deniedWithError.error, /권한 거부.*No conversation found/);
+  assert.equal(store.task(e.id)!.native_id, eSession);
+  assert.equal(store.one<{ n: number }>('SELECT count(*) AS n FROM runs WHERE task_id=?', e.id)?.n, 3, '거부가 확인되면 자동으로 같은 지시를 다시 실행하지 않는다');
   const disabled = await start('full', 'POLICY_DISABLED');
   status(disabled, 'full', 'auto', 'blocked');
   assert.deepEqual(disabled.permissionDenialDetails, [{ tool: 'Bash', category: 'tool_disabled' }]);
