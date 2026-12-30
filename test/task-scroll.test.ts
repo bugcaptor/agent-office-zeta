@@ -234,7 +234,7 @@ for (const [width, height, native] of [[1440, 900, true], [390, 844, false]] as 
     await backlink(); await wait(`!!document.querySelector('.tasks a[href$="/tasks/${added}"]')`, '새 작업'); await same(row, '새 작업이 위에 생긴 목록');
     const moved = f.addTask(pid, '목록을 보는 중 맡긴 작업'); f.changed(moved);
     await wait(`!!document.querySelector('.tasks a[href$="/tasks/${moved}"]')`, '새 작업 하나 더'); await same(row, '보고 있는 목록');
-    const listNow = await js(top);
+    const listNow = await js(top), listRow = await js(`rowAt()`);
 
     // 기록이 늘고(400줄 상한으로 위가 잘림) 상태가 바뀌어도 읽던 자리 유지
     await open(f.running); await scrollTo(4000);
@@ -248,6 +248,10 @@ for (const [width, height, native] of [[1440, 900, true], [390, 844, false]] as 
     f.log(f.running, 6); f.store.update('tasks', { id: f.running }, { status: 'done', result: '끝' }); f.changed(f.running);
     await open(f.running); await same(reading, '떠난 사이 기록이 늘고 끝난 작업');
     await wait(`!document.querySelector('.log .waiting')`, '완료 상태');
+    // 완료된 행이 그룹을 옮겨 scrollTop이 달라져도 읽던 행은 그대로다.
+    await backlink(); await same(listRow, '완료 상태 갱신 뒤 목록');
+    const listAfterFinish = await js(top);
+    await open(f.running); await same(reading, '목록 복귀 뒤 상세');
     // 사람이 다시 움직이면 새 자리를 따른다.
     await scrollTo(2500); f.changed(f.running); await sleep(350); await near(2500, '갱신 뒤 새 자리');
     await scrollTo(0); f.log(f.running, 3); f.changed(f.running); await sleep(350); await near(0, '맨 위는 맨 위에 머묾');
@@ -261,10 +265,10 @@ for (const [width, height, native] of [[1440, 900, true], [390, 844, false]] as 
 
     if (width < 500) {
       // 패널을 닫으면 display: none이 되어 스크롤 위치가 사라진다.
-      await backlink(); await near(listNow, '닫기 전 목록');
+      await backlink(); await near(listAfterFinish, '닫기 전 목록');
       await js(`document.querySelector('.tabs [aria-label="닫기"]').click()`); await wait(`!${pane}.clientHeight`, '패널 닫힘'); await settled();
       await js(`document.querySelector('.chat .top [aria-label="작업과 설정"]').click()`); await wait(`${pane}.clientHeight > 0`, '패널 다시 열기');
-      await near(listNow, '다시 연 목록');
+      await near(listAfterFinish, '다시 연 목록');
       await open(f.running); await wait(detail(f.running), '상세');
     }
 
@@ -273,10 +277,10 @@ for (const [width, height, native] of [[1440, 900, true], [390, 844, false]] as 
     await go(`/p/${other}/tasks`); await wait(`document.querySelector('.chat h1')?.textContent === '둘째 프로젝트' && ${list}`, '둘째 프로젝트'); await near(0, '둘째 프로젝트 목록은 맨 위');
     const otherTop = await scrollTo(1211);
     await open(f.ids[other][20]); await near(0, '둘째 프로젝트 상세'); await scrollTo(900);
-    await go(`/p/${pid}/tasks`); await wait(`document.querySelector('.chat h1')?.textContent === '첫 프로젝트' && ${list}`, '첫 프로젝트'); await near(listNow, '첫 프로젝트 목록');
+    await go(`/p/${pid}/tasks`); await wait(`document.querySelector('.chat h1')?.textContent === '첫 프로젝트' && ${list}`, '첫 프로젝트'); await near(listAfterFinish, '첫 프로젝트 목록');
     await go(`/p/${other}/tasks`); await wait(`document.querySelector('.chat h1')?.textContent === '둘째 프로젝트' && ${list}`, '둘째 프로젝트'); await near(otherTop, '둘째 프로젝트 목록');
     // CLI/API로 바뀐 대기 순서가 SSE로 목록에 반영돼도 읽던 이력의 자리는 유지한다.
-    await go(`/p/${pid}/tasks`); await wait(`document.querySelector('.chat h1')?.textContent === '첫 프로젝트' && ${list}`, '대기열 있는 프로젝트'); await near(listNow, '대기 순서 확인 전 위치');
+    await go(`/p/${pid}/tasks`); await wait(`document.querySelector('.chat h1')?.textContent === '첫 프로젝트' && ${list}`, '대기열 있는 프로젝트'); await near(listAfterFinish, '대기 순서 확인 전 위치');
     const historyRow = await js(`rowAt()`);
     const q1 = f.addTask(pid, '먼저 맡긴 작업', 'queued'), q2 = f.addTask(pid, '나중 작업', 'queued');
     f.changed(q2);

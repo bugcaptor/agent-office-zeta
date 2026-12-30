@@ -36,9 +36,12 @@ function HoldNote({ task: t }) {
 }
 
 function TaskList({ pid, view, state }) {
-  const now = useNow(60_000);
-  return html`<${Pane} id=${`${pid}/tasks`}>${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${view.tasks.map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id}><${Link} to=${`/p/${pid}/tasks/${t.id}`} class=${t.status === 'done' || t.status === 'stopped' ? 'task-muted' : undefined}><${Portrait} who=${who} /><div><b>${t.title}</b>
-    <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${taskPhase(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 · 작업 #${t.id}</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small>
+  const now = useNow(60_000), pending = [], ended = [];
+  // 이미 노출 범위가 정해진 목록을 두 그룹으로만 나눈다. 권한·통합 대기(blocked)는 종료가 아니다.
+  for (const t of view.tasks) (['done', 'failed', 'expired', 'stopped'].includes(t.status) ? ended : pending).push(t);
+  const divider = pending.length ? ended[0]?.id : undefined;
+  return html`<${Pane} id=${`${pid}/tasks`}>${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${[...pending, ...ended].map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id} class=${t.id === divider ? 'task-divider' : undefined}><${Link} to=${`/p/${pid}/tasks/${t.id}`} class=${t.status === 'done' || t.status === 'stopped' ? 'task-muted' : undefined}><${Portrait} who=${who} /><div><b>${t.title}</b>
+    <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${t.status === 'expired' ? '만료' : taskPhase(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 · 작업 #${t.id}</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small>
     ${t.worktree && (!worktreeBlocking(t) || t.worktree.branch) && html`<small>${!worktreeBlocking(t) && `Git worktree · ${worktreeStatus(t.worktree)}${t.worktree.branch ? ' · ' : ''}`}${t.worktree.branch && html`<code>${t.worktree.branch}</code>`}</small>`}</div><//></li>`; })}</ul>`}<//>`;
 }
 

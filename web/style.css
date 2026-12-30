@@ -160,6 +160,8 @@ fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 1re
 .lead { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1rem; align-items: start; } .lead h2 { overflow-wrap: anywhere; } .lead select.bare { width: auto; max-width: 100%; margin-top: .4rem; font-size: max(.88rem, var(--edit-font-min, 0px)); padding: .2rem .4rem; min-height: 0; }
 .picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.25rem, 1fr)); gap: .8rem; } .picks button { display: grid; gap: .3rem; padding: 0; border: 0; background: none; white-space: normal; font-size: .85rem; line-height: 1.3; justify-items: center; align-content: start; overflow-wrap: anywhere; } .picks [aria-pressed=true] .portrait { box-shadow: 0 0 0 3px var(--tie); } .picks [aria-pressed=true] span { font-weight: 700; }
 .list.tasks a { align-items: center; gap: .75rem; } .list.tasks a > div { min-width: 0; }
+.list.tasks > .task-divider { border-top: 0; padding-top: .4rem; }
+.list.tasks > .task-divider::before { content: ''; display: block; margin: 0 1rem .4rem; border-top: 1px solid color-mix(in srgb, var(--line) 65%, var(--soft)); }
 .list .task-meta, .task-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem .5rem; overflow-wrap: anywhere; }
 .task-meta > span { min-width: 0; }
 .task-model { overflow-wrap: anywhere; }
