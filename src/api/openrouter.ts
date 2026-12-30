@@ -81,7 +81,7 @@ function mergeReasoning(all: any[], parts: any[]): void {
   }
 }
 
-async function request(body: any, signal: AbortSignal, onText: (d: string) => void): Promise<{ message: Message; usage: any; finish: string }> {
+async function request(body: any, signal: AbortSignal, onText: (d: string) => void, onModel?: (id: string) => void): Promise<{ message: Message; usage: any; finish: string }> {
   let res: Response;
   for (let attempt = 0; ; attempt++) {
     res = await fetch(`${base()}/chat/completions`, { method: 'POST', headers: headers(), body: JSON.stringify({ ...body, stream: true }), signal });
@@ -95,7 +95,7 @@ async function request(body: any, signal: AbortSignal, onText: (d: string) => vo
   }
   const message: Message = { role: 'assistant', content: '' };
   const calls: any[] = [], reasoning: any[] = [];
-  let usage: any = null, finish = '', buffer = '';
+  let usage: any = null, finish = '', buffer = '', model: string | undefined;
   const decoder = new TextDecoder();
   for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
     buffer += decoder.decode(chunk, { stream: true });
@@ -106,6 +106,7 @@ async function request(body: any, signal: AbortSignal, onText: (d: string) => vo
       if (!line.startsWith('data:') || line === 'data: [DONE]') continue;
       const j = JSON.parse(line.slice(5));
       if (j.error) throw new Error(`OpenRouter: ${j.error.message}`);
+      if (onModel && typeof j.model === 'string' && j.model && j.model !== model) onModel(model = j.model);
       if (j.usage) usage = j.usage;
       const c = j.choices?.[0];
       if (!c) continue;
@@ -152,7 +153,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
       const { message, usage, finish } = await request({
         model: spec.model, session_id: session, messages: withCacheMarks(spec.model, messages, ttl),
         ...(folder ? { tools: toolsFor(folder.access) } : {}), ...(spec.effort ? { reasoning: { effort: spec.effort } } : {}),
-      }, signal, (delta) => emit({ t: 'text', delta })).catch((e) => {
+      }, signal, (delta) => emit({ t: 'text', delta }), spec.mode === 'chat' ? (model) => emit({ t: 'model', model }) : undefined).catch((e) => {
         emit({ t: 'usage-part', at: Date.now(), model: spec.model, tokens: null });
         throw e;
       });

@@ -53,6 +53,21 @@ test('agy: 단계별 사용량을 더한다', () => {
   assert.deepEqual([usage(r.events).tokens.input, usage(r.events).tokens.cacheRead, usage(r.events).context], [15, 190, 108]);
 });
 
+test('대화 어댑터: 실제 모델만 따로 알리고 Pi 모델 전환은 중복 없이 보고한다', () => {
+  const models = (cli: CliId, lines: object[], mode: RunSpec['mode'] = 'chat') =>
+    parse(cli, lines, spec({ backend: cli, model: '설정값', mode })).events.filter((e) => e.t === 'model').map((e) => e.model);
+  assert.deepEqual(models('codex', [{ type: 'thread.started', thread_id: 'th' }]), []);
+  assert.deepEqual(models('codex', [{ type: 'thread.started', thread_id: 'th', model: 'gpt-6.2-sol' }]), ['gpt-6.2-sol']);
+  assert.deepEqual(models('agy', [{ event: 'init', conversation_id: 'c', model: 'gemini-4-neon-high' }]), ['gemini-4-neon-high']);
+  assert.deepEqual(models('claude', [{ type: 'system', subtype: 'init', session_id: 'c', model: 'claude-sonnet-5-6' },
+    { type: 'assistant', parent_tool_use_id: 'worker', message: { model: 'worker-only' } },
+    { type: 'assistant', message: { model: 'claude-haiku-5-5' } }]), ['claude-haiku-5-5']);
+  const pi = (type: string, model: string) => ({ type, message: { role: 'assistant', provider: 'openai', model } });
+  const lines = [pi('message_start', 'first'), pi('message_end', 'first'), pi('message_start', 'second')];
+  assert.deepEqual(models('pi', lines), ['openai/first', 'openai/second']);
+  assert.deepEqual(models('pi', lines, 'work'), []);
+});
+
 test('대화 실행에는 도구를 주지 않고, 읽기 폴더에서는 쓰기를 주지 않는다', () => {
   const args = (cli: CliId, o: Partial<RunSpec>, access: 'read' | 'work' | 'full' = 'work'): string => ADAPTERS[cli].launch(spec(o), { access, systemFile: null, newSession: 'n' }).args.join(' ');
   assert.match(args('claude', {}), /--tools( |$)/);

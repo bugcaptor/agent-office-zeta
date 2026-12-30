@@ -3,6 +3,7 @@ import { useMemo } from 'preact/hooks';
 import { api, attempt, Bar, canSwitch, duration, faceOf, go, holdLimit, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
 import { PAGE } from '/chat-history.js';
 import { LiveReply } from '/chat-live.js';
+import { ChatModel } from '/chat-model.js';
 import { useChatWindow } from '/chat-window.js';
 import { dailyCostText, localDay } from '/daily-cost.js';
 import { MediaScope } from '/media.js';
@@ -65,7 +66,7 @@ function Gauge({ status, project }) {
   if (!s) return html`<div class="gauge"><div class="row"><small>다음 말부터 새 대화로 엽니다${status.summary ? '. 요약과 최근 대화를 이어받습니다' : ''}</small>${cost}</div></div>`;
   const left = s.warmUntil - now, whole = Math.max(1, s.warmUntil - s.lastUsedAt);
   const warm = left > 0 ? `캐시 ${duration(left)} 남음` : s.next.fresh ? '캐시가 식어 새로 엽니다' : '캐시가 남아 있을 수 있음';
-  return html`<div class="gauge" title=${`${LABEL[s.backend]} ${s.model ?? ''}\n이 대화 ${s.turns}턴\n다음 말: ${s.next.reason}${s.summarized ? '\n요약해 둠' : ''}`}>
+  return html`<div class="gauge" title=${`이 대화 ${s.turns}턴\n다음 말: ${s.next.reason}${s.summarized ? '\n요약해 둠' : ''}`}>
     <div class="row"><span>문맥 ${tokens(s.tokens)} / ${tokens(s.maxContext)} <span aria-hidden="true">·</span> ${cost}</span><span class=${left > 0 ? 'warmth' : 'dim'}>${running ? '대화를 정리하는 중' : warm}</span></div>
     <${Bar} value=${(left / whole) * 100} tone="warm" /></div>`;
 }
@@ -123,11 +124,11 @@ export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {
         ${!project.solo && html`<${TaskSummary} pid=${pid} tasks=${view.tasks} devices=${state.devices} />`}
       <//>
     </div>
-    <${Composer} pid=${pid} running=${talking} offline=${status.waitingForDevice} />
+    <${Composer} pid=${pid} running=${talking} offline=${status.waitingForDevice} project=${project} execution=${status.orchestrator} />
   </main>`;
 }
 
-function Composer({ pid, running, offline }) {
+function Composer({ pid, running, offline, project, execution }) {
   const key = `draft:${pid}`, box = useRef(null), picker = useRef(null), composing = useRef(false);
   const [text, set] = useState(''), [busy, setBusy] = useState(false);
   useEffect(() => { set(localStorage.getItem(key) ?? ''); }, [pid]);
@@ -167,6 +168,7 @@ function Composer({ pid, running, offline }) {
   };
   return html`<form class="composer" onSubmit=${(e) => { e.preventDefault(); send(); }}>
     ${offline && html`<p class="dim">대화를 맡은 기기가 꺼져 있습니다. 보낸 말은 다시 연결되면 전달됩니다.</p>`}
+    <${ChatModel} project=${project} execution=${execution} />
     <div class="inputbox"><textarea ref=${box} rows="1" aria-label="메시지" placeholder="메시지 입력" value=${text} onInput=${(e) => change(e.target.value)}
       onCompositionStart=${() => { composing.current = true; }} onCompositionEnd=${() => { composing.current = false; }}
       onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.isComposing && e.keyCode !== 229 && usingMouse()) { e.preventDefault(); send(); } }} />

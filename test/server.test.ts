@@ -198,7 +198,7 @@ test('OpenRouter: 도구를 돌리고, 이어 가고, 키를 화면에 돌려주
     if (body.tools && last.role === 'user') {
       out({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'write_file', arguments: '{"path":"ou' } }] } }] });
       out({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 't.txt","content":"hi"}' } }] }, finish_reason: 'tool_calls' }] });
-    } else out({ choices: [{ delta: { content: `답: ${text.slice(-20)}` }, finish_reason: 'stop' }] });
+    } else out({ model: 'anthropic/routed-x', choices: [{ delta: { content: `답: ${text.slice(-20)}` }, finish_reason: 'stop' }] });
     out({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105, cost: 0.001, prompt_tokens_details: { cached_tokens: 60, cache_write_tokens: 10 } } });
     res.end('data: [DONE]\n\n');
   });
@@ -218,7 +218,7 @@ test('OpenRouter: 도구를 돌리고, 이어 가고, 키를 화면에 돌려주
   const start = await dirs({ start: true });
   assert.deepEqual([start.recent, start.path], [[f.path], dirname(f.path)], '마지막에 등록한 폴더의 옆에서 시작한다');
   assert.ok(!(await dirs({ path: dir })).dirs.includes('.hidden') && (await dirs({ path: dir, hidden: true })).dirs.includes('.hidden'));
-  const { id: pid } = await api('POST', '/projects', { name: 'or', backend: 'openrouter', model: 'anthropic/x', work_model: 'anthropic/x' });
+  const { id: pid } = await api('POST', '/projects', { name: 'or', backend: 'openrouter', model: 'anthropic/x', effort: 'medium', work_model: 'anthropic/x' });
   await api('PUT', `/projects/${pid}/folders`, { folders: [{ device_id: self.id, folder_id: f.id, label: 'box' }] });
   const { id: t } = await api('POST', `/projects/${pid}/tasks`, { folder: 'box', instructions: '파일을 써라' });
   await waitFor(async () => (await api('GET', `/tasks/${t}`)).task.status === 'done', '작업');
@@ -232,6 +232,9 @@ test('OpenRouter: 도구를 돌리고, 이어 가고, 키를 화면에 돌려주
   assert.deepEqual(chat.messages.map((m: any) => m.role), ['system', 'user', 'assistant', 'user']);
   assert.equal(chat.messages.at(-1).content[0].cache_control.ttl, '1h');
   assert.equal(chat.session_id, seen.at(-2).session_id);
+  assert.deepEqual(chat.reasoning, { effort: 'medium' });
+  const { status: { orchestrator } } = await api('POST', `/projects/${pid}/chat-view`, {});
+  assert.deepEqual([orchestrator.backend, orchestrator.model, orchestrator.effort, orchestrator.reported.id], ['openrouter', 'anthropic/x', 'medium', 'anthropic/routed-x']);
   const since = Date.now() - 60_000;
   assert.deepEqual(await api('GET', `/projects/${pid}/today-cost?since=${since}`), { costUsd: 0.004, incomplete: false });
   const { id: another } = await api('POST', '/projects', { name: '빈 프로젝트' });

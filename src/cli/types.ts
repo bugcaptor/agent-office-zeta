@@ -45,6 +45,8 @@ export interface LimitWindow { name: string; usedPercent: number; resetsAt: numb
 
 export type RunEvent =
   | { t: 'session'; id: string; model?: string; permissionMode?: string; cliVersion?: string; cliCwd?: string }
+  /** CLI/제공자가 보고한 모델 ID. 실행 옵션으로 넘긴 이름과는 다를 수 있다. */
+  | { t: 'model'; model: string }
   | { t: 'permission'; folderAccess: Access; requestedPermissionMode: ClaudePermissionMode; executable: string; launcher: 'cmd' | 'direct'; launchCwd: string }
   | { t: 'text'; delta: string }
   | { t: 'tool'; name: string; detail: string }

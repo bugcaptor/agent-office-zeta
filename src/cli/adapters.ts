@@ -33,7 +33,7 @@ const claude: Adapter = {
     return { args, stdin: inline(spec), permissionMode: permissions.permissionMode };
   },
   parser(spec, _newSession, access) {
-    let text = '', final: string | null = null, error: string | undefined, done = false, context = 0, model: string | undefined;
+    let text = '', final: string | null = null, error: string | undefined, done = false, context = 0, model: string | undefined, chatModel: string | undefined;
     let permissionDenials: PermissionDenial[] = [];
     const denials = spec.mode === 'work' ? new ClaudeDenials(effectiveAccess(access) === 'read') : null;
     return {
@@ -43,7 +43,7 @@ const claude: Adapter = {
         // 하위 에이전트가 낸 줄은 문맥 크기나 본문이 아니다.
         const main = !m.parent_tool_use_id;
         if (m.type === 'system' && m.subtype === 'init' && main) {
-          model = m.model;
+          model = chatModel = m.model;
           out.push({ t: 'session', id: m.session_id, model,
             ...(typeof m.permissionMode === 'string' ? { permissionMode: clip(m.permissionMode, 40) } : {}),
             ...(typeof m.claude_code_version === 'string' ? { cliVersion: clip(m.claude_code_version, 80) } : {}),
@@ -54,6 +54,8 @@ const claude: Adapter = {
         } else if (m.type === 'stream_event' && main && m.event?.type === 'message_start' && text && !text.endsWith('\n\n')) {
           text += '\n\n'; out.push({ t: 'text', delta: '\n\n' });
         } else if (m.type === 'assistant' && main) {
+          const reported = m.message?.model;
+          if (spec.mode === 'chat' && typeof reported === 'string' && reported && reported !== chatModel && reported !== '<synthetic>') out.push({ t: 'model', model: chatModel = reported });
           const u = m.message?.usage;
           if (u) context = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
           for (const b of m.message?.content ?? []) if (b.type === 'tool_use') out.push({ t: 'tool', name: b.name, detail: toolDetail(b.input) });
@@ -102,8 +104,10 @@ const codex: Adapter = {
     return {
       line(m) {
         const out: RunEvent[] = [];
-        if (m.type === 'thread.started') out.push({ t: 'session', id: m.thread_id, model: spec.model });
-        else if (m.type === 'item.completed' && m.item?.type === 'agent_message') {
+        if (m.type === 'thread.started') {
+          out.push({ t: 'session', id: m.thread_id, model: spec.model });
+          if (spec.mode === 'chat' && typeof m.model === 'string' && m.model) out.push({ t: 'model', model: m.model });
+        } else if (m.type === 'item.completed' && m.item?.type === 'agent_message') {
           last = m.item.text; const delta = (text ? '\n\n' : '') + last; text += delta; out.push({ t: 'text', delta });
         } else if (m.type === 'item.started' && m.item && !['agent_message', 'reasoning', 'tool_call'].includes(m.item.type)) {
           out.push({ t: 'tool', name: m.item.type, detail: clip(m.item.command ?? m.item.query ?? m.item.tool ?? '', 200) });
@@ -139,18 +143,21 @@ const pi: Adapter = {
     return { args, stdin: spec.mode === 'work' ? inline(spec) : spec.prompt };
   },
   parser(spec, newSession) {
-    let text = '', last = '', error: string | undefined, done = false, context = 0, cost = 0, model: string | undefined, named = false, measured = false;
+    let text = '', last = '', error: string | undefined, done = false, context = 0, cost = 0, model: string | undefined, chatModel: string | undefined, named = false, measured = false;
     const sum = noTokens();
     return {
       line(m) {
         const out: RunEvent[] = [];
         if (!named) { named = true; out.push({ t: 'session', id: spec.session ?? newSession }); }
+        const a = m.message;
+        const reported = a?.role === 'assistant' && typeof a.provider === 'string' && a.provider && typeof a.model === 'string' && a.model ? `${a.provider}/${a.model}` : undefined;
+        if (spec.mode === 'chat' && reported && reported !== chatModel && (m.type === 'message_start' || m.type === 'message_end')) out.push({ t: 'model', model: chatModel = reported });
         if (m.type === 'message_update' && m.assistantMessageEvent?.type === 'text_delta') {
           text += m.assistantMessageEvent.delta; out.push({ t: 'text', delta: m.assistantMessageEvent.delta });
         } else if (m.type === 'tool_execution_start') out.push({ t: 'tool', name: m.toolName, detail: toolDetail(m.args) });
-        else if (m.type === 'message_end' && m.message?.role === 'assistant') {
-          const a = m.message, u = a.usage ?? {};
-          model = `${a.provider}/${a.model}`;
+        else if (m.type === 'message_end' && a?.role === 'assistant') {
+          const u = a.usage ?? {};
+          model = reported ?? model;
           const tokens = { input: u.input ?? 0, cacheRead: u.cacheRead ?? 0, output: u.output ?? 0,
             cacheWrite1h: u.cacheWrite1h ?? 0, cacheWrite5m: (u.cacheWrite ?? 0) - (u.cacheWrite1h ?? 0) };
           sum.input += tokens.input; sum.cacheRead += tokens.cacheRead; sum.output += tokens.output;
@@ -195,8 +202,10 @@ const agy: Adapter = {
     return {
       line(m) {
         const out: RunEvent[] = [];
-        if (m.event === 'init') out.push({ t: 'session', id: m.conversation_id, model: spec.model });
-        else if (m.event === 'step_update') {
+        if (m.event === 'init') {
+          out.push({ t: 'session', id: m.conversation_id, model: spec.model });
+          if (spec.mode === 'chat' && typeof m.model === 'string' && m.model) out.push({ t: 'model', model: m.model });
+        } else if (m.event === 'step_update') {
           const s = m.step_update ?? {};
           if (s.step_type === 'agent_response') {
             if (s.text_delta) { last += s.text_delta; text += s.text_delta; out.push({ t: 'text', delta: s.text_delta }); }

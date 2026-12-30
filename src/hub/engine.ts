@@ -33,6 +33,7 @@ export type BusEvent =
   | { type: 'project'; id: string }
   /** at: 이 조각이 시작하는 위치. 화면이 놓친 조각을 알아차린다. */
   | { type: 'delta'; projectId: string; runId: string; at: number; text: string }
+  | { type: 'chat-model'; projectId: string; runId: string; reported: ReportedModel }
   | { type: 'task'; projectId: string; id: number }
   | { type: 'usage'; projectId: string }
   | { type: 'devices' }
@@ -48,6 +49,8 @@ const START: Chain = { depth: 0, hops: 0, person: false };
 export type Caller = { kind: 'cli' } | { kind: 'project'; project: Project; chain: Chain } | { kind: 'task'; task: Task; chain: Chain };
 
 interface Live { seq: number; text: string }
+interface ReportedModel { id: string; seq: number }
+interface Orchestrator { backend: BackendId; model: string | null; effort?: string | null; reported?: ReportedModel }
 
 /** 프로젝트 대화와 작업을 돌린다. 진행 상태는 모두 DB에 있어 허브가 재시작해도 이어진다. */
 export class Engine {
@@ -221,7 +224,8 @@ export class Engine {
 
   private launch(p: Project, session: Session | null, kind: RunKind, prompt: string, system: string | undefined, meta: any): void {
     this.begin({
-      row: { project_id: p.id, task_id: null, kind, backend: p.backend, model: p.model, device_id: p.device_id, idle_ms: session ? Date.now() - session.last_used_at : null, native_id: session?.native_id ?? null, meta },
+      row: { project_id: p.id, task_id: null, kind, backend: p.backend, model: p.model, device_id: p.device_id, idle_ms: session ? Date.now() - session.last_used_at : null, native_id: session?.native_id ?? null,
+        meta: { ...meta, chatLaunch: { model: p.model, effort: p.effort } } },
       spec: { backend: p.backend, model: p.model ?? undefined, effort: p.effort ?? undefined, mode: 'chat', projectId: p.id, session: session?.native_id, system, prompt },
     });
     this.emit({ type: 'project', id: p.id });
@@ -263,9 +267,14 @@ export class Engine {
       if (e.t === 'permission') {
         const { folderAccess, requestedPermissionMode, executable, launcher, launchCwd } = e;
         this.store.update('runs', { id: runId }, { meta: { ...run.meta, folderAccess, requestedPermissionMode, executable, launcher, launchCwd }, seq });
-      } else if (e.t === 'session') this.store.update('runs', { id: runId }, { native_id: e.id, model: e.model ?? run.model, seq,
-        ...(e.permissionMode || e.cliVersion || e.cliCwd ? { meta: { ...run.meta, permissionMode: e.permissionMode, cliVersion: e.cliVersion, cliCwd: e.cliCwd } } : {}) });
-      else if (e.t === 'usage-part') {
+      } else if (e.t === 'session') {
+        this.store.update('runs', { id: runId }, { native_id: e.id, model: e.model ?? run.model, seq,
+          ...(e.permissionMode || e.cliVersion || e.cliCwd ? { meta: { ...run.meta, permissionMode: e.permissionMode, cliVersion: e.cliVersion, cliCwd: e.cliCwd } } : {}) });
+        this.reportChatModel(run, seq, e.model, run.backend === 'claude');
+      } else if (e.t === 'model') {
+        this.reportChatModel(run, seq, e.model, true);
+        return;
+      } else if (e.t === 'usage-part') {
         this.store.tx(() => {
           this.store.insert('usage_parts', { run_id: runId, seq, at: this.usageTime(run, e.at), cost_usd: usageCost(e.model ?? run.model, e.tokens, e.costUsd ?? null) });
           this.store.update('runs', { id: runId }, { seq });
@@ -274,6 +283,8 @@ export class Engine {
         return;
       } else if (e.t === 'usage') {
         this.store.tx(() => this.account(run, e, seq));
+        // 새 모델 이벤트는 사용량 집계에 쓰이는 이름보다 우선한다. 오래된 기기는 집계에서만 알려 주기도 한다.
+        if (!run.meta.chatModel) this.reportChatModel(run, seq, e.model, run.backend === 'pi' || run.backend === 'claude');
         this.emit({ type: 'usage', projectId: run.project_id });
       } else if (e.t === 'tool') {
         if (run.task_id !== null) { this.flushTaskText(run.task_id, live); this.logTask(run.task_id, 'tool', `${e.name} ${e.detail}`.trim()); }
@@ -285,6 +296,25 @@ export class Engine {
       log(`run ${runId} 이벤트 처리 실패:`, err);
       if (e.t === 'end') this.store.update('runs', { id: runId }, { status: 'failed', ended_at: Date.now(), error: errorText(err) });
     }
+  }
+
+  private reportChatModel(run: RunRow, seq: number, value: unknown, explicit: boolean): void {
+    if (run.task_id !== null || run.kind === 'task' || run.kind === 'image' || typeof value !== 'string' || !value.trim()) return;
+    const id = value.trim(), previous = run.meta.chatModel as ReportedModel | undefined;
+    if ((previous && (seq <= previous.seq || id === previous.id)) || (!explicit && id === this.chatLaunch(run).model)) return;
+    const reported = { id, seq }, current = this.store.runRow(run.id)!;
+    // 모델 보고만으로는 RAM에만 있는 대화 조각의 재전송 위치를 넘기지 않는다.
+    this.store.update('runs', { id: run.id }, { meta: { ...current.meta, chatModel: reported } });
+    this.emit({ type: 'chat-model', projectId: run.project_id, runId: run.id, reported });
+  }
+
+  private chatLaunch(run: RunRow): Pick<Orchestrator, 'model' | 'effort'> {
+    return run.meta.chatLaunch ?? { model: run.meta.seen ? run.meta.seen.model ?? null : run.model };
+  }
+
+  private orchestrator(run: RunRow): Orchestrator {
+    const launch = this.chatLaunch(run);
+    return { backend: run.backend, ...launch, reported: run.meta.chatModel ?? (run.model && run.model !== launch.model ? { id: run.model, seq: run.seq } : undefined) };
   }
 
   private async ack(run: RunRow): Promise<void> { await this.devices.call(run.device_id, 'run.ack', { runId: run.id }).catch(() => {}); }
@@ -363,7 +393,8 @@ export class Engine {
     this.store.insert('sessions', {
       project_id: run.project_id, native_id: run.native_id, backend: run.backend, model: run.model, device_id: run.device_id,
       opened_at: old?.opened_at ?? Date.now(), last_used_at: Date.now(), context_tokens: run.context, open_tokens: old?.open_tokens ?? run.context,
-      turns: (old?.turns ?? 0) + 1, ttl: run.meta.ttl ?? old?.ttl ?? null, last_message_id: lastMessage, seen: run.meta.seen ?? old?.seen,
+      turns: (old?.turns ?? 0) + 1, ttl: run.meta.ttl ?? old?.ttl ?? null, last_message_id: lastMessage,
+      seen: { ...(run.meta.seen ?? old?.seen), orchestrator: this.orchestrator(run) },
     }, 'INSERT OR REPLACE');
   }
 
@@ -389,7 +420,8 @@ export class Engine {
     if (!s) return;
     const reply = parseReply(e.ok ? e.text : '');
     if (e.ok) {
-      this.store.update('sessions', { project_id: run.project_id }, { last_used_at: Date.now(), context_tokens: run.context });
+      this.store.update('sessions', { project_id: run.project_id }, { last_used_at: Date.now(), context_tokens: run.context,
+        seen: { ...s.seen, orchestrator: this.orchestrator(run) } });
       this.keepMemory(run.project_id, reply);
     }
     if (reply.summary) this.failedCompacts.delete(run.project_id);
@@ -736,10 +768,13 @@ export class Engine {
 
   /** 화면에 보일 대화 상태 */
   status(p: Project): unknown {
-    const s = this.store.session(p.id), run = this.conversationRun(p.id);
-    const base = { running: run ? { id: run.id, kind: run.kind, startedAt: run.started_at, text: run.kind === 'compact' ? '' : this.liveText(run.id) } : null, waitingForDevice: !this.devices.online(p.device_id), summary: this.store.summary(p.id) };
+    const s = this.store.session(p.id), run = this.conversationRun(p.id), usable = this.usable(p, s);
+    const orchestrator = run ? { ...this.orchestrator(run), runId: run.id } : usable ? s.seen.orchestrator ?? {
+      backend: s.backend, model: p.model, reported: s.model && s.model !== p.model ? { id: s.model, seq: 0 } : undefined,
+    } : null;
+    const base = { orchestrator, running: run ? { id: run.id, kind: run.kind, startedAt: run.started_at, text: run.kind === 'compact' ? '' : this.liveText(run.id) } : null, waitingForDevice: !this.devices.online(p.device_id), summary: this.store.summary(p.id) };
     if (!s) return { ...base, session: null };
-    const st = this.state(p, s), next = this.usable(p, s) ? decide(st) : { fresh: true, reason: '백엔드나 모델이 바뀜' };
+    const st = this.state(p, s), next = usable ? decide(st) : { fresh: true, reason: '백엔드나 모델이 바뀜' };
     return { ...base, session: { backend: s.backend, model: s.model, turns: s.turns, openedAt: s.opened_at, lastUsedAt: s.last_used_at, tokens: s.context_tokens, openTokens: s.open_tokens, maxContext: st.maxContext,
       warmUntil: s.last_used_at + st.cache.sureMs, hitChance: hitChance(st.cache, st.idleMs), summarized: st.summarized, next } };
   }

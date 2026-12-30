@@ -77,6 +77,14 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .task-summary-item.held > small { max-width: 60%; }
 @container task-summary (max-width: 24rem) { .task-summary-item > small { display: none; } .task-summary-item.held { flex-wrap: wrap; } .task-summary-item.held > small { display: block; max-width: 100%; white-space: normal; } }
 .composer { padding: .5rem 1rem .9rem; } .composer > * { max-width: 46rem; margin: 0 auto; } .composer > p { padding-bottom: .4rem; }
+.chat-model { position: relative; font-size: .8rem; color: var(--soft); }
+.chat-model summary { display: flex; align-items: baseline; gap: .3rem; min-height: 24px; padding: .1rem .35rem .2rem; white-space: nowrap; }
+.chat-model summary::-webkit-details-marker { display: none; }
+.chat-model summary::after { content: ''; width: .35rem; height: .35rem; border: solid currentColor; border-width: 0 1px 1px 0; rotate: 45deg; align-self: center; flex: none; }
+.chat-model[open] summary::after { rotate: 225deg; }
+.chat-model-name { color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
+.chat-model-source { margin-inline-start: auto; font-size: .75rem; }
+.chat-model-details { position: absolute; z-index: 3; bottom: 100%; inset-inline-end: 0; width: max-content; max-width: 100%; padding: .45rem .65rem; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); overflow-wrap: anywhere; }
 .inputbox { display: flex; align-items: flex-end; gap: .25rem; padding: .35rem; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); } .inputbox:focus-within { border-color: var(--tie); } .inputbox textarea { border: 0; background: none; resize: none; outline: none; padding: .4rem .6rem; font-size: max(1rem, var(--edit-font-min, 0px)); max-height: 240px; } .round { width: 2.4rem; min-height: 2.4rem; padding: 0; border-radius: 10px; flex: none; }
 
 .md { overflow-wrap: anywhere; } .md > * + * { margin-top: .7rem; } .md ul, .md ol { padding-left: 1.4rem; list-style: disc; } .md ol { list-style: decimal; } .md li + li { margin-top: .2rem; } .md h1, .md h2, .md h3 { font-size: 1.02rem; margin-top: 1rem; }
