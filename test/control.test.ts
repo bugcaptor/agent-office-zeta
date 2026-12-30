@@ -12,7 +12,7 @@ import { Control, guide, OPS } from '../src/hub/control.ts';
 import { Devices } from '../src/hub/devices.ts';
 import { Engine } from '../src/hub/engine.ts';
 import { opening } from '../src/hub/prompt.ts';
-import { Store, type Message } from '../src/hub/store.ts';
+import { Store, type Message, type Task } from '../src/hub/store.ts';
 
 function setup() {
   const store = new Store(':memory:'), dev = new FakeDevice(), devices = new Devices(store, dev as any), engine = new Engine(store, devices);
@@ -203,6 +203,26 @@ test('대기는 배정 기기, 나머지는 마지막 실행 기기를 우선한
       const r = control.taskRun(tid);
       assert.deepEqual(control.taskDevice(store.task(tid)!, r?.device_id, r?.meta?.deviceName), machine);
     }
+  } finally { store.close(); }
+});
+
+test('프로젝트 작업 목록은 최신 50개 밖의 진행·대기 작업도 포함한다', () => {
+  const { store, control } = setup();
+  try {
+    const task = (status: Task['status'], project_id = 'p') => store.insert('tasks', { project_id, device_id: 'worker', folder_id: 'f', label: 'repo', title: status, backend: 'claude', status, created_at: 1, updated_at: 100 });
+    const past = task('failed'), running = task('running'), queued = task('queued');
+    task('running', '다른 프로젝트');
+    const recent = Array.from({ length: 50 }, () => task('done')).reverse();
+    for (const [id, task_id, status, started_at] of [['prev', running, 'done', 5], ['now', running, 'running', 10], ['waiting', queued, 'done', 20]] as const) {
+      store.insert('runs', { id, project_id: 'p', task_id, kind: 'task', backend: 'claude', status, device_id: 'worker', started_at });
+    }
+    const view = control.projectTasks('p');
+    assert.deepEqual(view.map((t) => t.id), [...recent, queued, running]);
+    assert.deepEqual(view.slice(-2).map((t) => [t.status, t.startedAt]), [['queued', null], ['running', 10]]);
+    assert.ok(!view.some((t) => t.id === past));
+    store.update('tasks', { id: running }, { status: 'done' });
+    store.update('tasks', { id: queued }, { status: 'stopped' });
+    assert.deepEqual(control.projectTasks('p').map((t) => t.id), recent);
   } finally { store.close(); }
 });
 

@@ -139,6 +139,11 @@ export const Icon = ({ name }) => html`<svg class="icon" viewBox="0 0 24 24" ari
 /** who: 캐릭터. 없거나 사진이 없으면 기본 이미지 */
 export const Portrait = ({ who, size = '' }) => html`<img class=${'portrait ' + size} src=${who?.avatar ? `/api/characters/${who.id}/avatar?v=${who.avatar}` : '/default-avatar.jpg'} alt="" />`;
 export const faceOf = (state, x) => state.characters.find((c) => c.id === x?.character_id);
+export function taskDeviceName(task, devices) {
+  const target = task.executionDevice;
+  const registered = target && devices.find((d) => d.id === target.id)?.name;
+  return target?.nameAtRun || (typeof registered === 'string' ? registered.trim() : '');
+}
 
 export function Dialog({ title, onClose, children }) {
   const ref = useRef(null);

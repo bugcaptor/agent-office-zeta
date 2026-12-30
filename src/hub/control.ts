@@ -177,11 +177,18 @@ export class Control {
   }
   projectTasks(pid: string) {
     type Row = Pick<Task, 'id' | 'project_id' | 'device_id' | 'folder_id' | 'label' | 'title' | 'backend' | 'model' | 'effort' | 'status' | 'character_id' | 'created_at' | 'updated_at'>;
-    return this.p.store.all<Row & { run_device_id: string | null; run_device_name: string | null }>(`
+    // 최근 50개보다 오래된 작업도 실행 중이거나 대기 중이면 작업 탭과 요약에서 빠지지 않는다.
+    return this.p.store.all<Row & { run_device_id: string | null; run_device_name: string | null; startedAt: number | null }>(`
+      WITH shown AS (
+        SELECT id FROM (SELECT id FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 50)
+        UNION SELECT id FROM tasks WHERE project_id=? AND status IN ('running','queued')
+      )
       SELECT t.id,t.project_id,t.device_id,t.folder_id,t.label,t.title,t.backend,t.model,t.effort,t.status,t.character_id,t.created_at,t.updated_at,
-        r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name
-      FROM tasks t LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY started_at DESC, rowid DESC LIMIT 1)
-      WHERE t.project_id=? ORDER BY t.id DESC LIMIT 50`, pid)
+        r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name,
+        CASE WHEN t.status='running' AND r.status='running' THEN r.started_at END AS startedAt
+      FROM shown JOIN tasks t ON t.id=shown.id
+      LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY started_at DESC, rowid DESC LIMIT 1)
+      ORDER BY t.id DESC`, pid, pid)
       .map(({ run_device_id, run_device_name, ...t }) => ({ ...t, executionDevice: this.taskDevice(t, run_device_id, run_device_name) }));
   }
   taskRun(tid: number): Pick<RunRow, 'id' | 'device_id' | 'status' | 'error' | 'meta'> | null {

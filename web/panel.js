@@ -1,4 +1,4 @@
-import { ACCESS, api, attempt, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, html, Icon, LABEL, Link, Markdown, money, Portrait, STATUS, toast, tokens, useBusy, useData, useEffect, useRef, useState, when } from '/lib.js';
+import { ACCESS, api, attempt, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, html, Icon, LABEL, Link, Markdown, money, Portrait, STATUS, taskDeviceName, toast, tokens, useBusy, useData, useEffect, useRef, useState, when } from '/lib.js';
 import { LeadTab } from '/character.js';
 import { MediaScope } from '/media.js';
 
@@ -13,9 +13,7 @@ export function Panel({ pid, tab, taskId, view, state, onClose }) {
 }
 
 function TaskMachine({ task, devices }) {
-  const target = task.executionDevice;
-  const registered = target && devices.find((d) => d.id === target.id)?.name;
-  const name = target?.nameAtRun || (typeof registered === 'string' && registered.trim()) || '기기 확인 불가';
+  const name = taskDeviceName(task, devices) || '기기 확인 불가';
   return html`<span class="task-machine" title=${name}><${Icon} name="device" /><span>${name}</span></span>`;
 }
 

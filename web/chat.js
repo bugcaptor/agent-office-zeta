@@ -1,4 +1,4 @@
-import { api, attempt, Bar, duration, faceOf, go, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, toast, tokens, useBus, useData, useEffect, useLayoutEffect, useNow, useRef, useState, visible, when } from '/lib.js';
+import { api, attempt, Bar, duration, faceOf, go, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useBus, useData, useEffect, useLayoutEffect, useNow, useRef, useState, visible, when } from '/lib.js';
 import { dailyCostText, localDay } from '/daily-cost.js';
 import { MediaScope } from '/media.js';
 import { MAX_MEDIA, MEDIA_ACCEPT } from '/media-source.js';
@@ -55,6 +55,25 @@ function Gauge({ status, project }) {
     <${Bar} value=${(left / whole) * 100} tone="warm" /></div>`;
 }
 
+function TaskSummary({ pid, tasks, devices }) {
+  const running = tasks.filter((t) => t.status === 'running'), queued = tasks.filter((t) => t.status === 'queued').length;
+  if (!running.length && !queued) return null;
+  const shown = running.slice(0, 2), extra = running.length - shown.length;
+  const counts = `진행 중 ${running.length} · 대기 ${queued}`, url = `/p/${pid}/tasks`;
+  return html`<nav class="task-summary" aria-label="현재 프로젝트 작업">
+    <${Link} class="task-summary-count" to=${url} aria-label=${`${counts}${extra ? ` · 실행 작업 ${extra}개 더 있음` : ''}. 작업 탭 열기`}>${counts}${extra > 0 && html`<small>+${extra}개</small>`}<//>
+    ${shown.length > 0 && html`<${RunningTasks} tasks=${shown} devices=${devices} url=${url} />`}
+  </nav>`;
+}
+
+function RunningTasks({ tasks, devices, url }) {
+  const now = useNow(30_000);
+  return html`<ul>${tasks.map((t) => {
+    const meta = [taskDeviceName(t, devices), t.startedAt != null && `${duration(now - t.startedAt)} 경과`].filter(Boolean).join(' · ');
+    return html`<li key=${t.id}><${Link} class="task-summary-item" to=${`${url}/${t.id}`}><i class="dot running" aria-hidden="true" /><span title=${t.title}>${t.title}</span>${meta && html`<small>${meta}</small>`}<//></li>`;
+  })}</ul>`;
+}
+
 export function Chat({ pid, view, state, reload, onPanel }) {
   const { project, status } = view, lead = faceOf(state, project);
   const worker = (m) => m.meta.kind === 'task' && faceOf(state, view.tasks.find((t) => t.id === m.meta.taskId));
@@ -109,6 +128,7 @@ export function Chat({ pid, view, state, reload, onPanel }) {
           ${!lead && !project.solo && html`<button onClick=${() => go(`/p/${pid}/character`)}>총괄 캐릭터 고르기</button>`}</div>`}
         ${messages.map((m) => html`<${Message} key=${m.id} m=${m} lead=${lead} worker=${worker(m)} pid=${pid} />`)}
         ${talking && html`<article class="msg"><${Portrait} who=${lead} size="small" /><div class="said">${text ? html`<${Markdown} text=${text} previews=${false} />` : html`<p class="waiting">답을 준비하고 있습니다</p>`}</div></article>`}
+        ${!project.solo && html`<${TaskSummary} pid=${pid} tasks=${view.tasks} devices=${state.devices} />`}
       <//>
     </div>
     <${Composer} pid=${pid} running=${talking} offline=${status.waitingForDevice} onSend=${() => { stick.current = true; }} />
