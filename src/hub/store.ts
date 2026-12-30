@@ -26,7 +26,7 @@ export interface Session {
   ttl: '5m' | '1h' | null; last_message_id: number; seen: any;
 }
 export interface Summary { project_id: string; body: string; through_id: number; created_at: number }
-export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'stopped';
+export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'blocked' | 'stopped';
 export interface Task {
   id: number; project_id: string; device_id: string; folder_id: string; label: string; title: string;
   backend: BackendId; model: string | null; effort: string | null; status: TaskStatus; native_id: string | null;

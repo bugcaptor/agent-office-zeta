@@ -5,8 +5,8 @@ import { homedir, platform } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { ADAPTERS } from '../cli/adapters.ts';
 import { track } from '../cli/orphans.ts';
-import { capture, childEnv, eachLine, kill, launch, which } from '../cli/process.ts';
-import { API_IDS, CLI_IDS, isApi, type Access, type BackendId, type RunEvent, type RunSpec } from '../cli/types.ts';
+import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
+import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, type Access, type BackendId, type RunEvent, type RunSpec } from '../cli/types.ts';
 import { listModels, runApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { LoadMeter } from './load.ts';
@@ -43,7 +43,7 @@ export class Device {
     let saved: any = {};
     try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { /* 처음 실행 */ }
     this.identity = { id: saved.id ?? id('dev'), name: saved.name ?? machineName() };
-    this.folders = saved.folders ?? [];
+    this.folders = (saved.folders ?? []).map((f: Folder) => ({ ...f, access: effectiveAccess(f.access) }));
     this.recent = saved.recent ?? this.folders.map((f) => f.path).reverse();
     if (!saved.id) this.save();
   }
@@ -90,9 +90,9 @@ export class Device {
   }
 
   addFolder(p: { path: string; name?: string; access?: Access }): Folder {
-    const path = this.realDir(p.path);
+    const access = folderAccess(p.access) ?? 'work', path = this.realDir(p.path);
     if (this.folders.some((f) => f.path === path)) throw new HttpError(409, '이미 등록된 폴더입니다');
-    const folder: Folder = { id: id('dir'), path, name: clip((p.name || basename(path) || path).trim(), 60, ''), access: accessOf(p.access) };
+    const folder: Folder = { id: id('dir'), path, name: clip((p.name || basename(path) || path).trim(), 60, ''), access };
     this.folders.push(folder);
     this.recent = [path, ...this.recent.filter((r) => r !== path)].slice(0, 8);
     this.save(); this.onChange();
@@ -100,9 +100,9 @@ export class Device {
   }
 
   updateFolder(p: { id: string; name?: string; access?: Access }): Folder {
-    const f = this.folder(p.id);
+    const f = this.folder(p.id), access = folderAccess(p.access);
     if (p.name?.trim()) f.name = clip(p.name.trim(), 60, '');
-    if (p.access) f.access = accessOf(p.access);
+    if (access !== undefined) f.access = access;
     this.save(); this.onChange();
     return f;
   }
@@ -219,9 +219,13 @@ export class Device {
       mkdirSync(dirname(systemFile), { recursive: true });
       writeFileSync(systemFile, spec.system, { mode: 0o600 });
     }
-    const { args, stdin } = adapter.launch(spec, { access: drawing ? 'work' : folder?.access ?? 'read', systemFile, newSession });
-    const parser = adapter.parser(spec, newSession);
+    // 기기의 등록값이 권한의 기준이다. 세션을 재개할 때도 그 시점의 값을 새로 적용한다.
+    const access = drawing ? 'work' : effectiveAccess(folder?.access);
+    const { args, stdin, permissionMode } = adapter.launch(spec, { access, systemFile, newSession });
+    const parser = adapter.parser(spec, newSession, access);
     const before = Date.now(), child = launch(file, args, cwd, childEnv({ AOZ_RUN: spec.runId }));
+    if (permissionMode !== undefined && spec.mode === 'work') this.emit(spec.runId, run, { t: 'permission', folderAccess: access, requestedPermissionMode: permissionMode,
+      executable: file, launcher: usesCmdLauncher(file) ? 'cmd' : 'direct', launchCwd: cwd });
     track(child, spec.runId, before);
     run.abort.signal.addEventListener('abort', () => { kill(child); setTimeout(() => kill(child, true), 5000).unref(); }, { once: true });
     let stderr = '';
@@ -253,9 +257,11 @@ export class Device {
       if (image) this.emit(spec.runId, run, { t: 'image', data: image });
       else if (!run.stopped) r.error ??= `그림 파일을 만들지 않았습니다: ${clip(r.text.trim(), 300)}`;
     }
-    const error = run.stopped ? '중단됨' : r.error ?? (r.done ? undefined : clip(stderr.trim() || `CLI가 코드 ${code}로 끝났습니다`, 1000));
+    const failure = run.stopped ? '중단됨' : r.error ?? (r.done ? undefined : clip(stderr.trim() || `CLI가 코드 ${code}로 끝났습니다`, 1000));
+    const blocked = !failure && !!r.permissionDenials?.length;
+    const error = blocked ? `도구 권한 거부 (복구 확인 안 됨): ${[...new Set(r.permissionDenials!.map((d) => d.tool))].join(', ')}` : failure;
     if (error && !run.stopped) log(`run ${spec.runId} ${cli} 실패:`, error);
-    this.end(spec.runId, run, { t: 'end', ok: !error, text: r.text, error });
+    this.end(spec.runId, run, { t: 'end', ok: !error, text: r.text, error, ...(blocked ? { blocked } : {}), ...(r.permissionDenials ? { permissionDenials: r.permissionDenials } : {}) });
   }
 
   stop(runId: string): null {
@@ -300,7 +306,10 @@ function readImage(file: string): string | null {
 }
 const isDir = (p: string): boolean => { try { return statSync(p).isDirectory(); } catch { return false; } };
 const safeName = (s: string): string => s.replace(/[^\w-]/g, '_');
-const accessOf = (a: unknown): Access => (a === 'read' || a === 'full' ? a : 'work');
+function folderAccess(v: unknown): Access | undefined {
+  if (v === undefined || isAccess(v)) return v;
+  throw new HttpError(400, 'access는 read, work, full 중 하나입니다');
+}
 export function backendId(v: unknown): BackendId {
   if (![...CLI_IDS, ...API_IDS].includes(v as BackendId)) throw new HttpError(400, `지원하지 않는 백엔드: ${v}`);
   return v as BackendId;

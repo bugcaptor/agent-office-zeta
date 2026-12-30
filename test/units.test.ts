@@ -33,7 +33,7 @@ import { noTokens } from '../src/cli/types.ts';
 
 const spec = (o: Partial<RunSpec> = {}): RunSpec => ({ runId: 'r', backend: 'claude', mode: 'chat', prompt: '안녕', ...o });
 const parse = (cli: CliId, lines: object[], s = spec()): { events: RunEvent[]; text: string; error?: string } => {
-  const p = ADAPTERS[cli].parser(s, 'new'), events = lines.flatMap((l) => p.line(l));
+  const p = ADAPTERS[cli].parser(s, 'new', 'work'), events = lines.flatMap((l) => p.line(l));
   return { events, ...p.result() };
 };
 const usage = (events: RunEvent[]): any => events.find((e) => e.t === 'usage');

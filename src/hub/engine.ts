@@ -233,7 +233,11 @@ export class Engine {
         if (run.kind === 'chat' || run.kind === 'event') this.emit({ type: 'delta', projectId: run.project_id, runId, at: live.text.length - e.delta.length, text: e.delta });
         return;
       }
-      if (e.t === 'session') this.store.update('runs', { id: runId }, { native_id: e.id, model: e.model ?? run.model, seq });
+      if (e.t === 'permission') {
+        const { folderAccess, requestedPermissionMode, executable, launcher, launchCwd } = e;
+        this.store.update('runs', { id: runId }, { meta: { ...run.meta, folderAccess, requestedPermissionMode, executable, launcher, launchCwd }, seq });
+      } else if (e.t === 'session') this.store.update('runs', { id: runId }, { native_id: e.id, model: e.model ?? run.model, seq,
+        ...(e.permissionMode || e.cliVersion || e.cliCwd ? { meta: { ...run.meta, permissionMode: e.permissionMode, cliVersion: e.cliVersion, cliCwd: e.cliCwd } } : {}) });
       else if (e.t === 'usage-part') {
         this.store.tx(() => {
           this.store.insert('usage_parts', { run_id: runId, seq, at: this.usageTime(run, e.at), cost_usd: usageCost(e.model ?? run.model, e.tokens, e.costUsd ?? null) });
@@ -284,7 +288,9 @@ export class Engine {
   }
 
   private finish(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
-    this.store.update('runs', { id: run.id }, { status: e.ok ? 'done' : 'failed', ended_at: Date.now(), error: e.error, seq: live.seq });
+    if (e.permissionDenials?.length) run.meta = { ...run.meta, permissionDenials: e.permissionDenials };
+    this.store.update('runs', { id: run.id }, { status: e.ok ? 'done' : 'failed', ended_at: Date.now(), error: e.error, seq: live.seq,
+      ...(e.permissionDenials?.length ? { meta: run.meta } : {}) });
     if (run.task_id !== null) this.finishTask(run, live, e);
     else if (run.kind === 'compact') this.finishCompact(run, e);
     else if (run.kind !== 'image') this.finishTurn(run, live, e);
@@ -536,7 +542,7 @@ export class Engine {
     const t = this.store.task(run.task_id!)!;
     this.flushTaskText(t.id, live);
     if (e.error) this.logTask(t.id, 'error', e.error);
-    const why = e.ok ? null : this.brokenSession(run, e.error);
+    const why = e.ok || e.blocked ? null : this.brokenSession(run, e.error);
     // 이어 온 세션이 막혔으면 앞에서 한 일을 넘겨 새 세션에서 같은 지시를 한 번 더 한다. 넘긴 것까지 더해 한도를 넘었으면 줄여서 한 번 더 한다.
     if (why && run.meta.given && (!run.meta.fresh || (why === 'overflow' && run.meta.earlier > SMALL_BYTES))) {
       this.logTask(t.id, 'note', '이 세션으로는 더 이어 갈 수 없어, 앞에서 한 일을 넘기고 새 세션에서 계속합니다.');
@@ -545,7 +551,7 @@ export class Engine {
       this.store.update('tasks', { id: t.id }, { status: 'queued', native_id: null, next_prompt: t.next_prompt ? `${run.meta.given}\n\n${t.next_prompt}` : run.meta.given, updated_at: Date.now() });
       return;
     }
-    const stopped = e.error === '중단됨', status = e.ok ? 'done' : stopped ? 'stopped' : 'failed', reply = parseReply(e.text), result = reply.body || e.error || '';
+    const stopped = e.error === '중단됨', status = e.ok ? 'done' : stopped ? 'stopped' : e.blocked ? 'blocked' : 'failed', reply = parseReply(e.text), result = reply.body || e.error || '';
     this.store.update('tasks', { id: t.id }, { status: t.next_prompt ? 'queued' : status, native_id: why ? null : run.native_id ?? t.native_id, model: t.model ?? run.model, result, updated_at: Date.now() });
     const chain: Chain = run.meta.chain ?? START, report = (note = ''): void => this.reportTask(run, e, status, result + note, chain);
     if (e.ok && reply.actions.length + reply.errors.length) void this.actTask(t.id, reply.actions, reply.errors, chain).then((note) => { if (note !== null) report(note); }).catch((err) => log('작업 명령 처리 실패:', err));

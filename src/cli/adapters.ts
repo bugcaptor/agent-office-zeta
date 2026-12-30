@@ -1,5 +1,6 @@
 import { clip } from '../util.ts';
-import { hasTokenCounts, noTokens, type Adapter, type CliId, type LimitWindow, type RunEvent, type RunSpec } from './types.ts';
+import { ClaudeDenials, claudePermissions } from './claude-permissions.ts';
+import { effectiveAccess, hasTokenCounts, noTokens, type Adapter, type CliId, type LimitWindow, type PermissionDenial, type RunEvent, type RunSpec } from './types.ts';
 
 const CHAT_ONLY = '이 대화에서는 도구를 쓰지 않는다. 답은 글과 aoz 블록으로만 한다.';
 
@@ -25,21 +26,29 @@ const claude: Adapter = {
     if (spec.mode === 'chat') {
       args.push('--setting-sources', '', '--strict-mcp-config', '--tools', '');
       if (systemFile) args.push('--system-prompt-file', systemFile);
-    } else if (access === 'read') {
-      const tools = 'Read,Grep,Glob,WebSearch,WebFetch';
-      args.push('--tools', tools, '--allowedTools', tools, '--permission-mode', 'dontAsk');
-    } else if (access === 'full') args.push('--permission-mode', 'bypassPermissions');
-    else args.push('--permission-mode', 'auto', '--permission-prompts', 'none');
-    return { args, stdin: spec.mode === 'work' ? inline(spec) : spec.prompt };
+      return { args, stdin: spec.prompt };
+    }
+    const permissions = claudePermissions(effectiveAccess(access));
+    args.push(...permissions.args);
+    return { args, stdin: inline(spec), permissionMode: permissions.permissionMode };
   },
-  parser() {
+  parser(spec, _newSession, access) {
     let text = '', final: string | null = null, error: string | undefined, done = false, context = 0, model: string | undefined;
+    let permissionDenials: PermissionDenial[] = [];
+    const denials = spec.mode === 'work' ? new ClaudeDenials(effectiveAccess(access) === 'read') : null;
     return {
       line(m) {
         const out: RunEvent[] = [];
+        denials?.observe(m);
         // 하위 에이전트가 낸 줄은 문맥 크기나 본문이 아니다.
         const main = !m.parent_tool_use_id;
-        if (m.type === 'system' && m.subtype === 'init') { model = m.model; out.push({ t: 'session', id: m.session_id, model }); }
+        if (m.type === 'system' && m.subtype === 'init' && main) {
+          model = m.model;
+          out.push({ t: 'session', id: m.session_id, model,
+            ...(typeof m.permissionMode === 'string' ? { permissionMode: clip(m.permissionMode, 40) } : {}),
+            ...(typeof m.claude_code_version === 'string' ? { cliVersion: clip(m.claude_code_version, 80) } : {}),
+            ...(typeof m.cwd === 'string' ? { cliCwd: clip(m.cwd, 2000) } : {}) });
+        }
         else if (m.type === 'stream_event' && main && m.event?.type === 'content_block_delta' && m.event.delta?.type === 'text_delta') {
           text += m.event.delta.text; out.push({ t: 'text', delta: m.event.delta.text });
         } else if (m.type === 'stream_event' && main && m.event?.type === 'message_start' && text && !text.endsWith('\n\n')) {
@@ -54,6 +63,7 @@ const claude: Adapter = {
           if (windows.length) out.push({ t: 'limits', windows });
         } else if (m.type === 'result') {
           done = true;
+          permissionDenials = denials?.unresolved(m.permission_denials) ?? [];
           const u = m.usage ?? {};
           const c = u.cache_creation ?? {};
           const w1h = c.ephemeral_1h_input_tokens ?? 0;
@@ -68,7 +78,7 @@ const claude: Adapter = {
         }
         return out;
       },
-      result: () => ({ text: final || text.trim(), error, done }),
+      result: () => ({ text: final || text.trim(), error, done, ...(permissionDenials.length ? { permissionDenials } : {}) }),
     };
   },
 };

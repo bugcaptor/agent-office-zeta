@@ -1,13 +1,14 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { portraitPrompt } from '../../web/prompt.js';
+import { isAccess, type PermissionDenial } from '../cli/types.ts';
 import { backendId, type Device, type Folder } from '../device/device.ts';
 import type { HubLink } from '../device/link.ts';
 import { clip, dataDir, errorText, HttpError, id, VERSION } from '../util.ts';
 import { Characters, pickFace } from './characters.ts';
 import type { Devices, DeviceView } from './devices.ts';
 import { IMAGE_BACKENDS, type Caller, type Engine } from './engine.ts';
-import type { Character, Message, Project, Store, Task } from './store.ts';
+import type { Character, Message, Project, RunRow, Store, Task } from './store.ts';
 
 export interface Parts { store: Store; device: Device; devices: Devices; engine: Engine; link: HubLink }
 /** 접속 주소는 HTTP 서버가 안다. */
@@ -174,9 +175,18 @@ export class Control {
   taskView(t: Task): object {
     return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, character: this.p.store.character(t.character_id)?.name, backend: t.backend, model: t.model, updated: new Date(t.updated_at).toISOString() };
   }
+  taskRun(tid: number): Pick<RunRow, 'id' | 'status' | 'error' | 'meta'> | null {
+    return this.p.store.one('SELECT id,status,error,meta FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', tid);
+  }
+  taskPermissions(run: ReturnType<Control['taskRun']>): object {
+    const { folderAccess, requestedPermissionMode, permissionMode, permissionDenials, executable, launcher, launchCwd, cliVersion, cliCwd } = run?.meta ?? {};
+    const details = permissionDenials as PermissionDenial[] | undefined;
+    return { folderAccess, requestedPermissionMode, permissionMode, permissionDenials: details && [...new Set(details.map((d) => d.tool))],
+      permissionDenialDetails: details, ...(executable ? { claudeLaunch: { executable, launcher, launchCwd, cliVersion, cliCwd } } : {}) };
+  }
   async taskResult(tid: number, wait: unknown, timeout: unknown): Promise<unknown> {
-    const done = !wait || await this.wait(() => !['queued', 'running'].includes(this.task(tid).status), timeout), t = this.task(tid);
-    return { ...this.taskView(t), done: done && !['queued', 'running'].includes(t.status), result: t.result, usage: this.p.store.one(`SELECT ${SUMS} FROM runs WHERE task_id=?`, tid) };
+    const done = !wait || await this.wait(() => !['queued', 'running'].includes(this.task(tid).status), timeout), t = this.task(tid), run = this.taskRun(tid);
+    return { ...this.taskView(t), ...this.taskPermissions(run), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, usage: this.taskUsage(tid) };
   }
 
   // ── 캐릭터
@@ -361,7 +371,7 @@ export const OPS: Record<string, Op> = {
   'limits': { open: true, doc: '각 AI의 구독 한도', args: { force: { doc: '새로 읽는다', type: 'boolean' } }, run: (c, a) => c.limits(!!a.force) },
 };
 function access(v: unknown): unknown {
-  if (v !== undefined && !['read', 'work', 'full'].includes(String(v))) throw new HttpError(400, 'access는 read, work, full 중 하나입니다');
+  if (v !== undefined && !isAccess(v)) throw new HttpError(400, 'access는 read, work, full 중 하나입니다');
   return v;
 }
 

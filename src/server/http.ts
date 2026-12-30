@@ -448,8 +448,8 @@ export class HttpHub {
     // 작업
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
-      const t = task(tid), run = store.one<{ id: string }>(`SELECT id FROM runs WHERE task_id=? AND status='running'`, t.id);
-      return { task: t, live: run ? engine.liveText(run.id) : '', log: store.all('SELECT * FROM (SELECT * FROM task_log WHERE task_id=? ORDER BY id DESC LIMIT 400) ORDER BY id', t.id),
+      const t = task(tid), run = c.taskRun(t.id);
+      return { task: { ...t, ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all('SELECT * FROM (SELECT * FROM task_log WHERE task_id=? ORDER BY id DESC LIMIT 400) ORDER BY id', t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });

@@ -49,9 +49,11 @@ export function cmdArg(arg: string): string {
   return quoted.replace(META, '^$1').replace(META, '^$1');
 }
 
+export const usesCmdLauncher = (file: string): boolean => WINDOWS && ['.cmd', '.bat'].includes(extname(file).toLowerCase());
+
 export function launch(file: string, args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv): ChildProcess {
   const stdio: ['pipe', 'pipe', 'pipe'] = ['pipe', 'pipe', 'pipe'];
-  if (WINDOWS && ['.cmd', '.bat'].includes(extname(file).toLowerCase())) {
+  if (usesCmdLauncher(file)) {
     const line = [file.replace(META, '^$1'), ...args.map(cmdArg)].join(' ');
     return spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', `"${line}"`], { cwd, env, stdio, windowsVerbatimArguments: true, windowsHide: true });
   }

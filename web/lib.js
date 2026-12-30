@@ -119,7 +119,7 @@ export function visible(t) {
 }
 
 export const LABEL = { claude: 'Claude Code', codex: 'Codex', pi: 'Pi', agy: 'Antigravity', openrouter: 'OpenRouter API' };
-export const STATUS = { queued: '대기', running: '진행 중', done: '완료', failed: '실패', stopped: '중단' };
+export const STATUS = { queued: '대기', running: '진행 중', done: '완료', failed: '실패', blocked: '권한에 막힘', stopped: '중단' };
 export const ACCESS = { read: '읽기만', work: '읽고 고치기', full: '제한 없음' };
 export const EFFORTS = {
   claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['minimal', 'low', 'medium', 'high', 'xhigh'], pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],

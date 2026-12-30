@@ -104,6 +104,10 @@ aoz project update "게임" --character "하루"
 
 Pi에는 샌드박스가 없어 "읽고 고치기"에서도 명령을 제한 없이 실행한다.
 
+Claude 작업은 새로 열거나 이어 갈 때마다 실행 기기에 등록된 폴더 권한을 적용한다. `read`에서는 `Read`, `Grep`, `Glob`만 제공한다. `work`는 기존 `auto` 모드를 요청한다. `.claude/settings.json`, `.claude/settings.local.json` 등의 규칙은 Claude에 맡기며, AOZ가 별도 명령 허용 규칙을 추가하거나 승인 요청을 자동 수락하지 않는다. `full`은 `bypassPermissions`를 요청하지만 Claude가 관리 정책으로 차단한 경우 이를 우회하지 않는다.
+
+`aoz task show <번호>`의 `requestedPermissionMode`는 실행에 넘긴 모드, `permissionMode`는 Claude가 시작할 때 보고한 모드다. `claudeLaunch`에는 실행 파일·실행 방식·작업 디렉터리·CLI가 보고한 버전이 나온다. `status: "blocked"`는 복구가 확인되지 않은 도구 거부를 뜻한다. Claude가 구조화된 거부 사유를 보내면 `permissionDenialDetails`에 표시한다. `done`은 기다림이 끝났는지, `ok`는 작업 상태가 `done`인지 나타낸다.
+
 ## 명령과 데이터
 
 `aoz status`, `aoz tailnet on|off`, `aoz lan on|off|code`, `aoz pair`, `aoz unlink`, `aoz uninstall`. 전체는 `aoz --help`.

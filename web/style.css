@@ -51,7 +51,7 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .stored summary { padding: .5rem 1rem; color: var(--soft); font-size: .88rem; }
 .side > footer { padding: .5rem; border-top: 1px solid var(--line); } .side > footer a { display: flex; align-items: center; gap: .6rem; padding: .5rem .6rem; border-radius: 8px; color: inherit; text-decoration: none; } .side > footer small { margin-left: auto; }
 
-.dot { display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; background: var(--soft); flex: none; margin-right: .45rem; } .dot.done { background: var(--teal); } .dot.failed { background: var(--bad); } .dot.running { background: var(--warm); animation: pulse 1.6s ease-in-out infinite; } .dot.queued { background: none; box-shadow: inset 0 0 0 2px var(--soft); }
+.dot { display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; background: var(--soft); flex: none; margin-right: .45rem; } .dot.done { background: var(--teal); } .dot.failed, .dot.blocked { background: var(--bad); } .dot.running { background: var(--warm); animation: pulse 1.6s ease-in-out infinite; } .dot.queued { background: none; box-shadow: inset 0 0 0 2px var(--soft); }
 @keyframes pulse { 50% { opacity: .35; } }
 
 .project { display: grid; grid-template-columns: minmax(0, 1fr) 24rem; min-height: 0; } .chat, .page, .panel { display: flex; flex-direction: column; min-height: 0; min-width: 0; }

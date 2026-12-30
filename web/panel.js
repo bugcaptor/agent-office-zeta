@@ -26,6 +26,7 @@ function TaskView({ pid, id, state }) {
   const send = (e) => { e.preventDefault(); run(() => api('POST', `/tasks/${id}/send`, { text })).then((ok) => ok && set('')); };
   return html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
     <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim"><i class=${'dot ' + t.status} />${STATUS[t.status]}, ${t.label}, ${LABEL[t.backend]} ${t.model ?? ''}</p>
+      ${t.requestedPermissionMode && html`<p class="dim">Claude 권한: ${t.permissionMode ?? '확인되지 않음'}${t.permissionMode !== t.requestedPermissionMode ? ` (요청: ${t.requestedPermissionMode})` : ''}</p>`}
       ${u.runs > 0 && html`<p class="dim">토큰 ${tokens(u.input + u.cache_read + u.cache_write)} 읽음 (캐시 ${hitRate(u)}%), ${tokens(u.output)} 씀, ${u.unpriced ? '비용 알 수 없음' : `약 ${money(u.cost)}`}</p>`}
       ${state.characters.length > 0 && html`<select class="bare" aria-label="이 작업의 얼굴" value=${t.character_id ?? ''} onChange=${(e) => attempt(() => api('PATCH', `/tasks/${id}`, { character_id: e.target.value || null }))}><option value="">얼굴 없음</option>${state.characters.map((c) => html`<option value=${c.id}>${c.name}</option>`)}</select>`}</div></div>
     <ol class="log">${log.map((l) => html`<li key=${l.id} class=${l.kind}>${l.kind === 'text' ? html`<${Markdown} text=${l.body} />` : l.kind === 'tool' ? html`<code>${l.body}</code>` : html`<p>${l.body}</p>`}</li>`)}

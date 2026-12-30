@@ -73,7 +73,27 @@ CLI가 데몬과 함께 죽어도 CLI가 띄운 셸 명령은 남고, 그때는 
 
 대화 중 지침·폴더·기억이 밖에서 바뀌면 앞부분을 고치지 않고 다음 턴에 **바뀐 것만** 덧붙인다(Hermes의 frozen snapshot + 변경 알림).
 
-`claude`는 `--setting-sources "" --strict-mcp-config --tools ""`로 불러 앞부분을 1천 토큰 안팎으로 만든다. 작업 세션은 사용자의 CLI 설정을 그대로 쓴다.
+`claude` 대화는 `--setting-sources "" --strict-mcp-config --tools ""`로 불러 앞부분을 1천 토큰 안팎으로 만든다. 작업 세션은 SDK가 아니라 기기에서 CLI를 띄운다. 허브는 폴더 ID만 보내며 기기는 시작과 `--resume` 모두 현재 폴더 권한을 다시 읽는다.
+
+- `full`은 `bypassPermissions`를 요청하고, `work`는 기존 `auto`와 `--permission-prompts none`을 유지한다. 두 모드는 `user,project,local` 설정을 읽어 Claude의 허용/거부 규칙과 워크스페이스 신뢰를 따른다. `work`에서 AOZ는 셸 전체나 `node *` 같은 새 규칙을 넣지 않으며, Claude의 자동 판단이나 설정 규칙이 허용하지 않은 승인 대기 호출은 통과시키지 않는다.
+- `read`는 `dontAsk`와 `Read,Grep,Glob` 도구 목록을 함께 적용한다. 로컬·프로젝트 설정, MCP, 스킬, 사용자·프로젝트 훅, 슬래시 명령 등 별도 실행 통로는 끈다. 관리자 설정과 관리 훅은 Claude에 맡기고 덮어쓰지 않는다. 이는 Claude 도구의 제약이지 OS 차원의 샌드박스는 아니다. 이 모드의 제한 플래그를 지원하지 않는 CLI에서는 작업을 실패시키며 제한을 풀어 다시 시도하지 않는다.
+- Claude의 `result.permission_denials`는 성공 결과에도 붙을 수 있다. 명시적인 도구 거부는 `tool_result_meta`에서도 확인한다. 예를 들어 전체 도구 거부는 `target_unavailable`과 비활성화 오류를 보내지만 `permission_denials`는 비어 있을 수 있다. 같은 도구와 같은 입력이 이후 성공한 경우만 복구로 본다. 해결되지 않은 권한 거부나 `read`에서 목록 밖 도구 호출이 있으면 작업은 `blocked`다.
+- 현재 기기는 프롬프트를 stdin에 한 번 쓰고 닫으며 Claude에는 `--permission-prompts none`을 준다. 웹 승인 채널은 아직 구현하지 않았다.
+
+**Windows 검증:** 패치가 있는 체크아웃에서 `node --test test/claude-permissions.test.ts`를 실행하면 실제 데몬/사용자 설정 없이 `.cmd` 경로를 검증한다. 실기기에서 재현할 때는 Windows 실행 기기의 `where.exe claude`, `where.exe node`, `claude --version`과 허브의 `aoz device list`를 대조한다. Windows 데몬이 읽는 `device.json`은 `%USERPROFILE%\.agent-office-zeta` 아래(또는 `AOZ_HOME`)에 있다. 허브가 아니라 해당 기기의 폴더 ID·경로·`access`를 확인한다.
+
+실제 CLI 검증은 운영 서비스 대신 임시 작업 폴더, 별도 `AOZ_HOME`/Claude 프로필, 미사용 포트에서 `node bin/aoz.mjs serve --port <포트>`로 시작한다. `aoz task start`와 `aoz task send`에서 각각 임시 파일 쓰기와 `node` 실행을 시켜, `full`은 파일과 실행 결과가 있는지, `read`는 읽기만 가능하고 파일이 생기지 않는지 확인한다. `aoz task show`에서 요청 모드와 `system/init`의 보고 모드를 비교하고, `claudeLaunch`에서 실제 선택된 실행 파일과 `cmd`/직접 실행, 시작 경로와 보고 경로·버전을 확인한다. 비대화형 `claude -p --permission-mode bypassPermissions`에서도 재현된다면 인터랙티브 성공만으로 AOZ의 인자 문제라고 볼 수 없다. `permissionDenialDetails`를 함께 보고, 폴더의 `.claude/settings.json`, `.claude/settings.local.json`, 실행 계정의 Claude 설정과 Windows 관리 정책(예: `C:\Program Files\ClaudeCode\managed-settings.json`)을 확인하되 임의로 수정하지 않는다.
+
+### Claude 웹 승인 채널 검토
+
+설치된 Claude Code 2.1.358(macOS)과 로컬 모의 모델 서버로 `-p --verbose --input-format stream-json --output-format stream-json --permission-prompts host --permission-prompt-tool stdio`를 확인했다. 별도 프로토콜 검증에 사용한 `acceptEdits` 모드에서 아직 허용되지 않은 `Bash` 호출은 `control_request` / `can_use_tool`로 왔다. 같은 `request_id`에 `control_response`를 보내면 일회 승인(`behavior: "allow"`, `updatedInput`은 받은 `input` 그대로) 또는 거절(`behavior: "deny"`)이 적용됐다. 재개에서도 요청은 새로 왔다. 중단은 `control_cancel_request`를 보냈고, `result`를 받은 뒤에도 stdin을 닫기 전에는 프로세스가 살아 있었다. 먼저 stdin을 닫으면 `AbortError: Stream closed`로 거부됐고, `--permission-prompts none`을 그대로 두면 요청 자체가 오지 않았다.
+
+- **기기:** Claude 작업당 지금처럼 한 프로세스와 한 턴을 유지하되, 승인 기능이 켜진 경우에만 프롬프트를 줄 단위 JSON(`type: "user"`)으로 보낸다. 프롬프트와 제어 응답은 각각 UTF-8 JSON 한 줄이다. 승인 대기 중 stdin을 열어 두고, 최종 `result`를 받으면 대기 건을 정리한 뒤 stdin을 닫고 종료를 확인한다. 출력 프레임 크기, 쓰기 지연, 종료 대기에 상한을 둔다.
+- **요청 수명:** 허브의 승인 ID와 CLI의 `request_id`를 기기·실행 ID·프로세스 인스턴스에 묶어 일회 응답만 받는다. `tool_use_id`는 호출 추적용이지 응답 키가 아니다. 만료에는 CLI에 명시적 거절을 보내고, `control_cancel_request`·작업 중단·연결 끊김·프로세스 종료에서는 대기를 무효화한다. 늦거나 중복된 응답은 무시한다. 승인 자체는 저장하거나 다른 프로세스에 재생하지 않는다. 재개할 때는 현재 폴더 권한을 다시 읽는다.
+- **권한:** `full`에서 정상 허용된 Bash·SVG 쓰기는 콜백 없이 실행됐다. 실제로 `ask`가 온 경우에만, 명시된 정책이 허용하는 일반 요청을 승인 대상으로 삼는다. `work`는 기존 `auto` 정책과 규칙을 유지하고, 승인 기능을 명시적으로 켠 경우에만 허용 범위 안의 추가 `ask`를 사용자에게 보여 주는 방안을 고려한다. `read`는 승인 채널을 열지 않는다. 거부 규칙·보안 차단·분류가 불명확한 요청은 우회하지 않으며, `permission_suggestions`에 따라 설정을 바꾸거나 승인하면서 입력을 바꾸지 않는다.
+- **웹은 별도 변경:** 기존 기기 WebSocket의 실행 이벤트와 RPC를 재사용할 수 있지만, 요청을 보낸 기기가 해당 실행을 소유하는지 확인해야 한다. 승인 HTTP 경로에는 사람이 승인했음을 검증할 수 있는 별도 인증이 필요하다. 현재 로컬 API의 `x-aoz`와 Origin 검사만으로는 브라우저 사용자와 기기에서 도는 프로세스를 구분할 수 없다. 승인 화면은 파일·명령의 검토 가능한 범위만 인증된 사용자에게 표시하고, 원본 도구 입력을 일반 SSE나 작업 로그에 흘리지 않는다.
+
+이 채널이 고칠 수 있는 경우는 Claude가 호스트에게 물을 수 있는데 답변 경로가 없어서 거절된 경우뿐이다. 실측에서 명령별 거부 규칙은 `permission_denials`를 반환했지만 `can_use_tool`은 보내지 않았고, 도구 전체 거부는 `target_unavailable`로 나타나 `permission_denials`가 비어 있었다. 따라서 Windows에서는 실제 `system/init` 모드와 거부 사유에 더해 호스트 승인 설정에서 해당 호출의 `can_use_tool`이 나오는지 확인해야 한다. macOS의 검증만으로 Windows의 SVG 쓰기 거부가 해결된다고 볼 수 없다.
 
 ### 실측 (2026-12-30, 이 저장소를 만들며 확인)
 

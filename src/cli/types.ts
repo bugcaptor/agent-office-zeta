@@ -5,6 +5,11 @@ export type ApiId = (typeof API_IDS)[number];
 export type BackendId = CliId | ApiId;
 export const isApi = (b: BackendId): b is ApiId => (API_IDS as readonly string[]).includes(b);
 export type Access = 'read' | 'work' | 'full';
+export const isAccess = (v: unknown): v is Access => v === 'read' || v === 'work' || v === 'full';
+/** 저장된 값이 없거나 이 버전이 모르면 읽기보다 넓게 허용하지 않는다. */
+export const effectiveAccess = (v: unknown): Access => isAccess(v) ? v : 'read';
+export type ClaudePermissionMode = 'bypassPermissions' | 'auto' | 'dontAsk';
+export interface PermissionDenial { tool: string; category?: string; source?: string; reason?: string; refusedBy?: string }
 
 export interface RunSpec {
   runId: string;
@@ -35,7 +40,8 @@ export interface Tokens {
 export interface LimitWindow { name: string; usedPercent: number; resetsAt: number | null }
 
 export type RunEvent =
-  | { t: 'session'; id: string; model?: string }
+  | { t: 'session'; id: string; model?: string; permissionMode?: string; cliVersion?: string; cliCwd?: string }
+  | { t: 'permission'; folderAccess: Access; requestedPermissionMode: ClaudePermissionMode; executable: string; launcher: 'cmd' | 'direct'; launchCwd: string }
   | { t: 'text'; delta: string }
   | { t: 'tool'; name: string; detail: string }
   | { t: 'limits'; windows: LimitWindow[] }
@@ -59,23 +65,23 @@ export type RunEvent =
     }
   /** base64로 담은 그림 파일 */
   | { t: 'image'; data: string }
-  | { t: 'end'; ok: boolean; text: string; error?: string };
+  | { t: 'end'; ok: boolean; text: string; error?: string; blocked?: boolean; permissionDenials?: PermissionDenial[] };
 
 export const noTokens = (): Tokens => ({ input: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 0 });
 export const hasTokenCounts = (usage: Record<string, unknown> | undefined, ...keys: string[]): boolean => keys.some((key) => Number.isFinite(usage?.[key]));
 
-export interface Launch { args: string[]; stdin: string; env?: Record<string, string> }
+export interface Launch { args: string[]; stdin: string; env?: Record<string, string>; permissionMode?: ClaudePermissionMode }
 
 /** 한 번의 실행에서 나온 stdout 줄을 이벤트로 바꾼다. */
 export interface Parser {
   line(json: any): RunEvent[];
   /** 프로세스가 끝난 뒤 한 번. 끝 이벤트를 만들 결과. */
-  result(): { text: string; error?: string; done: boolean };
+  result(): { text: string; error?: string; done: boolean; permissionDenials?: PermissionDenial[] };
 }
 
 export interface Adapter {
   id: CliId;
   label: string;
   launch(spec: RunSpec, ctx: { access: Access; systemFile: string | null; newSession: string }): Launch;
-  parser(spec: RunSpec, newSession: string): Parser;
+  parser(spec: RunSpec, newSession: string, access: Access): Parser;
 }

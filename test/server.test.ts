@@ -15,7 +15,7 @@ mkdirSync(bin);
 /** 받은 말을 되돌려주는 가짜 claude. 새로 온 말에 "느리게"가 있으면 멈출 때까지 돈다. */
 const FAKE = `const a=process.argv.slice(2);if(a.includes('--version')){console.log('9.9.9');process.exit()}
 let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const id=a[a.indexOf('--resume')+1&&a.includes('--resume')?a.indexOf('--resume')+1:a.indexOf('--session-id')+1];
-const o=x=>console.log(JSON.stringify(x));o({type:'system',subtype:'init',session_id:id,model:'claude-haiku-5-5'});
+const o=x=>console.log(JSON.stringify(x));o({type:'system',subtype:'init',session_id:id,model:'claude-haiku-5-5',permissionMode:a.includes('--permission-mode')?a[a.indexOf('--permission-mode')+1]:undefined});
 const fin=()=>o({type:'result',subtype:'success',result:(a.includes('--resume')?'이어서 ':'처음 ')+(/<person message="#\\d+">\\n([^]*?)\\n<\\/person>/g.exec(s)?.[1]??s.slice(0,40)),session_id:id,total_cost_usd:0.01,usage:{input_tokens:3,cache_read_input_tokens:100,output_tokens:5}});
 if(s.replace(/<not_delivered_earlier>[^]*<\\/not_delivered_earlier>/,'').includes('느리게'))setTimeout(()=>process.exit(1),90000);else fin()});`;
 writeFileSync(join(bin, 'fake.cjs'), FAKE);
@@ -60,6 +60,8 @@ test('데몬 두 대: 페어링, 원격 작업, 끊김과 재접속, 멈추기',
 
   const { id: t1 } = await hub('POST', `/projects/${pid}/tasks`, { folder: 'repo', title: '빠름', instructions: '작업 하나' });
   await waitFor(async () => (await hub('GET', `/tasks/${t1}`)).task.status === 'done', '작업 완료');
+  const { task: applied } = await hub('GET', `/tasks/${t1}`);
+  assert.deepEqual([applied.folderAccess, applied.requestedPermissionMode, applied.permissionMode], ['work', 'auto', 'auto']);
   const view = await waitFor(async () => { const v = await hub('GET', `/projects/${pid}`); return v.messages.some((m: any) => m.role === 'assistant') && v; }, '결과 전달');
   assert.equal(view.messages[0].meta.taskId, t1);
 
