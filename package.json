@@ -1,6 +1,6 @@
 {
   "name": "agent-office-zeta",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "AI CLI를 백엔드로 쓰는 프로젝트 오케스트레이터 데몬",
   "private": true,
   "license": "MIT",
