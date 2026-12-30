@@ -430,7 +430,23 @@ export class HttpHub {
     on('PUT', '/projects/:id/folders', async (req, [pid]) => { this.project(pid); c.setFolders(pid, (await json(req)).folders); });
 
     // 대화
-    on('GET', '/projects/:id/messages', (_r, [pid], q) => c.messages(pid, Number(q.get('before')) || undefined));
+    const cursor = (value: unknown): number | undefined => {
+      if (value == null) return;
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 0) throw new HttpError(400, '대화 위치가 올바르지 않습니다');
+      return n;
+    };
+    // 상태와 최신 메시지를 같은 시점에 읽는다. 요청 본문에는 UI가 상태를 확인할 메시지 ID만 있다.
+    on('POST', '/projects/:id/chat-view', async (req, [pid]) => {
+      const b = await json(req), p = this.project(pid), after = cursor(b.after);
+      return { project: p, folders: store.folders(pid), status: engine.status(p), tasks: c.projectTasks(pid),
+        history: c.chatPage(pid, undefined, after), states: Array.isArray(b.watch) ? c.chatStates(pid, b.watch) : [] };
+    });
+    on('GET', '/projects/:id/messages', (_r, [pid], q) => {
+      if (q.get('page') !== '1') return c.messages(pid, Number(q.get('before')) || undefined);
+      this.project(pid);
+      return c.chatPage(pid, cursor(q.get('before')), cursor(q.get('after')), true);
+    });
     on('POST', '/projects/:id/messages', async (req, [pid]) => { this.project(pid); return { id: engine.say(pid, String((await json(req)).text ?? '')) }; });
     on('POST', '/projects/:id/media', (req, [pid], q) => {
       this.project(pid);

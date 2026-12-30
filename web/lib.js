@@ -39,22 +39,31 @@ export function useBus(fn) {
 }
 
 /** 서버 값을 읽고, `match`가 참인 변화가 오면 다시 읽는다. 늦게 온 옛 응답은 버린다. */
-export function useData(path, match = () => false, delay = 120) {
+export function useData(path, match = () => false, delay = 120, request = (p) => api('GET', p)) {
   const [state, set] = useState({ path: null, data: null, error: null });
-  const turn = useRef(0), timer = useRef(null);
-  const load = useCallback(async () => {
+  const turn = useRef(0), timer = useRef(null), read = useRef(request), active = useRef(0), queued = useRef(false);
+  read.current = request;
+  const load = useCallback(async function load() {
     if (!path) return;
-    const n = ++turn.current;
-    try { const data = await api('GET', path); if (n === turn.current) set({ path, data, error: null }); }
+    const n = active.current = ++turn.current;
+    try { const data = await read.current(path); if (n === turn.current) set({ path, data, error: null }); }
     catch (e) { if (n === turn.current) set((s) => ({ path, data: s.path === path ? s.data : null, error: e.message, status: e.status })); }
-  }, [path]);
-  useEffect(() => { load(); return () => { turn.current++; clearTimeout(timer.current); timer.current = null; }; }, [load]);
-  useBus((e) => {
-    if (e.type !== 'open' && !match(e)) return;
+    finally {
+      if (active.current === n) {
+        active.current = 0;
+        if (queued.current) { queued.current = false; refreshAfterRender(); }
+      }
+    }
+  }, [path, delay]);
+  // Give the accepted response a chance to commit (including any new cursor) before the trailing request.
+  const refreshAfterRender = () => {
     if (timer.current) return;
-    timer.current = setTimeout(() => { timer.current = null; load(); }, delay);
-  });
-  return { data: state.path === path ? state.data : null, error: state.path === path ? state.error : null, status: state.path === path ? state.status : undefined, reload: load };
+    timer.current = setTimeout(() => { timer.current = null; if (active.current) queued.current = true; else load(); }, delay);
+  };
+  useEffect(() => { load(); return () => { turn.current++; active.current = 0; queued.current = false; clearTimeout(timer.current); timer.current = null; }; }, [load]);
+  const refresh = useCallback(refreshAfterRender, [load, delay]);
+  useBus((e) => { if (e.type === 'open' || match(e)) refresh(); });
+  return { data: state.path === path ? state.data : null, error: state.path === path ? state.error : null, status: state.path === path ? state.status : undefined, reload: load, refresh };
 }
 
 // ── 주소

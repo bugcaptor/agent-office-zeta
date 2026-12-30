@@ -141,6 +141,19 @@ export class Control {
   messages(pid: string, before = Number.MAX_SAFE_INTEGER, limit = 60): Message[] {
     return this.p.store.all<Message>('SELECT * FROM messages WHERE project_id=? AND id<? ORDER BY id DESC LIMIT ?', pid, before, limit).reverse();
   }
+  chatPage(pid: string, before?: number, after?: number, forward = false) {
+    const size = 50, store = this.p.store;
+    const list = after === undefined ? this.messages(pid, before, size + 1) : store.all<Message>(
+      `SELECT * FROM messages WHERE project_id=? AND id>? ORDER BY id ${forward ? 'ASC' : 'DESC'} LIMIT ?`, pid, after, size + 1);
+    const more = list.length > size;
+    return { messages: after === undefined ? list.slice(-size) : forward ? list.slice(0, size) : list.slice(0, size).reverse(), more };
+  }
+  chatStates(pid: string, watch: unknown[]) {
+    // 입력 본문을 재전송하지 않고, 아직 전달 결과가 바뀔 수 있는 행만 확인한다.
+    return this.p.store.all<Pick<Message, 'id' | 'state'>>(
+      `SELECT m.id, m.state FROM json_each(?) w JOIN messages m ON m.id=w.value
+       WHERE w.type='integer' AND m.project_id=? AND m.role='user'`, JSON.stringify(watch), pid);
+  }
   freshSession(pid: string): void {
     if (this.p.engine.conversationRun(pid)) throw new HttpError(409, '답변 중에는 새로 열 수 없습니다');
     this.p.store.run('DELETE FROM sessions WHERE project_id=?', pid);

@@ -1,4 +1,4 @@
-import { Dialog, faceOf, go, html, Icon, Link, Portrait, render, Toasts, useBus, useData, useEffect, useRoute, useState } from '/lib.js';
+import { api, Dialog, faceOf, go, html, Icon, Link, Portrait, render, Toasts, useBus, useData, useEffect, useRef, useRoute, useState } from '/lib.js';
 import { Chat } from '/chat.js';
 import { Panel } from '/panel.js';
 import { Machines, Quota } from '/bars.js';
@@ -46,11 +46,13 @@ function Sidebar({ state, section, current }) {
 const Create = ({ state, onClose }) => html`<${Dialog} title="새 프로젝트" onClose=${onClose}><${ProjectForm} self=${state.devices.find((d) => d.self)} devices=${state.devices} state=${state} onDone=${onClose} /><//>`;
 
 function ProjectView({ pid, tab, sub, state }) {
-  const { data: view, error, reload } = useData(`/projects/${pid}`, (e) => (e.type === 'project' && e.id === pid) || (e.type === 'task' && e.projectId === pid));
+  const history = useRef({});
+  const { data: view, error, refresh } = useData(`/projects/${pid}/chat-view`, (e) => (e.type === 'project' && e.id === pid) || (e.type === 'task' && e.projectId === pid),
+    120, (path) => api('POST', path, history.current));
   // 좁은 화면에서는 주소에 탭이 있을 때만 옆 패널이 대화를 덮는다.
   useEffect(() => { document.title = view ? `${view.project.name} - Zeta` : 'Agent Office Zeta'; return () => { document.title = 'Agent Office Zeta'; }; }, [view?.project.name]);
   if (!view) return html`<main class="page"><div class="empty"><p>${error ?? '불러오는 중'}</p></div></main>`;
-  return html`<div class=${'project' + (tab ? ' open' : '')}><${Chat} pid=${pid} view=${view} state=${state} reload=${reload} onPanel=${() => go(`/p/${pid}/${view.project.solo ? 'memory' : 'tasks'}`)} />
+  return html`<div class=${'project' + (tab ? ' open' : '')}><${Chat} pid=${pid} view=${view} state=${state} historyRequest=${history} refresh=${refresh} onPanel=${() => go(`/p/${pid}/${view.project.solo ? 'memory' : 'tasks'}`)} />
     <${Panel} pid=${pid} tab=${tab ?? (view.project.solo ? 'memory' : 'tasks')} taskId=${tab === 'tasks' ? sub : undefined} view=${view} state=${state} onClose=${() => go(`/p/${pid}`)} /></div>`;
 }
 
