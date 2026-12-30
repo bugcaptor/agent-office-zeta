@@ -276,6 +276,38 @@ test('넘겨받은 기록까지 더해 한도를 넘으면 줄여서 한 번 더
   assert.equal(store.task(tid)!.status, 'failed');
 });
 
+test('프로젝트와 단독 대화의 기본 시스템 지침과 요약에 같은 장기 기억 기준을 싣는다', () => {
+  for (const solo of [0, 1]) {
+    const { dev, engine, pid } = setup({ solo });
+    engine.say(pid, '안녕');
+    const system = dev.last.system!;
+    assert.match(system, /<memory>\n\(empty\)\n<\/memory>/, '기억 노트가 없어도 지침은 실린다');
+    const guide = system.match(/^Long-term memory: .+$/m)?.[0];
+    assert.ok(guide);
+    assert.match(guide, /save only lasting user preferences, recurring work principles, and corrections that prevent the same mistakes/);
+    assert.match(guide, /Do not save individual feature specs, implementation approaches or decisions, anything you can look up in code, repositories or docs, or temporary work status/);
+    assert.match(guide, /explicit requests to remember other things, but never save secrets or recreate a note the person deleted as unnecessary/);
+    assert.doesNotMatch(system, /decisions with their reason|stable facts/);
+    dev.answer('네');
+    engine.compact(pid);
+    assert.ok(dev.last.session && dev.last.prompt.includes(guide), '같은 세션에서 요약할 때도 새 기준을 알린다');
+    assert.match(dev.last.prompt, /If anything qualifies, put memory\.save/);
+    assert.doesNotMatch(dev.last.prompt, /beyond the next few days/);
+  }
+});
+
+test('열려 있던 세션에도 다음 대화 턴에서 장기 기억 기준 변경을 알린다', () => {
+  const { store, dev, engine, pid } = setup();
+  engine.say(pid, '안녕'); dev.answer('네');
+  const { native_id, seen } = store.session(pid)!;
+  store.update('sessions', { project_id: pid }, { seen: { ...seen, settings: seen.settings.replace(/^Long-term memory: .+\n/m, '') } });
+  engine.say(pid, '계속');
+  assert.equal(dev.last.session, native_id);
+  assert.match(dev.last.prompt, /<changed_since_you_last_saw>\nproject settings are now:[^]*Long-term memory:/);
+  dev.answer('네'); engine.say(pid, '그다음');
+  assert.doesNotMatch(dev.last.prompt, /Long-term memory:/, '바뀐 지침을 되풀이하지 않는다');
+});
+
 test('요약하며 옮기다 거절된 기억은 다음 턴에 내용까지 알린다', () => {
   const { store, dev, engine, pid, messages } = setup(), note = (key: string, n: number) => JSON.stringify({ do: 'memory.save', key, type: 'rule', description: 'd', body: key + '가'.repeat(n) });
   engine.say(pid, 'a'); dev.answer('```aoz\n' + note('옛규칙', 1300) + '\n' + note('둘째규칙', 1000) + '\n```');
@@ -288,6 +320,7 @@ test('요약하며 옮기다 거절된 기억은 다음 턴에 내용까지 알�
   store.run('DELETE FROM sessions'); // 새 세션으로 열려도 내용이 남아 있다
   engine.say(pid, 'b');
   assert.ok(dev.last.prompt.includes('NOT saved') && dev.last.prompt.includes('큰규칙' + '가'.repeat(1500)));
+  assert.match(dev.last.prompt, /Retry only notes that still qualify under the long-term memory policy/);
   assert.ok(!dev.last.prompt.includes('새규칙 was refused'));
   dev.answer('네'); engine.say(pid, 'c');
   assert.ok(!dev.last.prompt.includes('NOT saved'));

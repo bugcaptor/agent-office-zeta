@@ -482,7 +482,7 @@ export class Engine {
     const lost = [...again.flatMap((a) => { const why = attempt(a); return why === null ? [] : [`${brief(a)} was refused: ${why}\n${clip(JSON.stringify(a), 6_000)}`]; }), ...errors, ...(errors.length && /`{3}\s*aoz/i.test(body) ? [clip(body, 6_000)] : [])];
     if (!lost.length) return;
     log(`요약 중 기억을 저장하지 못함 ${pid}: ${lost.length}건`);
-    this.store.addMessage({ project_id: pid, role: 'event', state: 3, meta: { kind: 'error' }, body: `While the conversation was being summarized, these notes were NOT saved to memory, even if the summary says they were. Save what still matters again, shorter or after merging or forgetting old notes.\n\n${lost.join('\n\n')}` });
+    this.store.addMessage({ project_id: pid, role: 'event', state: 3, meta: { kind: 'error' }, body: `While the conversation was being summarized, these notes were NOT saved to memory, even if the summary says they were. Retry only notes that still qualify under the long-term memory policy, shorter or after merging or forgetting old notes.\n\n${lost.join('\n\n')}` });
   }
 
   // ── 명령
