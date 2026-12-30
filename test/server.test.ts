@@ -43,7 +43,9 @@ test('데몬 두 대: 페어링, 원격 작업, 끊김과 재접속, 멈추기',
   const [A, B] = [17790 + (process.pid % 1000), 18790 + (process.pid % 1000)], hub = client(A), dev = client(B);
   daemon('hub', A);
   let remote = daemon('dev', B);
-  await waitFor(() => hub('GET', '/state'), '허브'); await waitFor(() => dev('GET', '/state'), '기기');
+  const hubState = await waitFor(() => hub('GET', '/state'), '허브'), devState = await waitFor(() => dev('GET', '/state'), '기기');
+  await hub('POST', `/devices/${hubState.devices[0].id}/call`, { method: 'device.rename', params: { name: 'hub-pc' } });
+  await dev('POST', `/devices/${devState.devices[0].id}/call`, { method: 'device.rename', params: { name: 'laptop-a' } });
 
   const { code } = await hub('POST', '/pair-code');
   await assert.rejects(dev('POST', '/link', { url: `http://127.0.0.1:${A}`, code: code === '00000000' ? '1' : '00000000' }), /403/);
@@ -58,12 +60,21 @@ test('데몬 두 대: 페어링, 원격 작업, 끊김과 재접속, 멈추기',
   const { id: pid } = await hub('POST', '/projects', { name: '원격', backend: 'claude' });
   await hub('PUT', `/projects/${pid}/folders`, { folders: [{ device_id: d.id, folder_id: folder.id, label: 'repo' }] });
 
+  const assigned = { id: d.id, nameAtRun: null }, executed = { id: d.id, nameAtRun: 'laptop-a' };
+  const checkTaskMachine = async (tid: number, status: string, machine: { id: string; nameAtRun: string | null } = executed) => {
+    const list = (await hub('GET', `/projects/${pid}`)).tasks.find((t: any) => t.id === tid);
+    const { task } = await hub('GET', `/tasks/${tid}`);
+    assert.deepEqual([list.status, list.executionDevice], [status, machine]);
+    assert.deepEqual([task.status, task.executionDevice], [status, machine]);
+  };
   const { id: t1 } = await hub('POST', `/projects/${pid}/tasks`, { folder: 'repo', title: '빠름', instructions: '작업 하나' });
   await waitFor(async () => (await hub('GET', `/tasks/${t1}`)).task.status === 'done', '작업 완료');
   const { task: applied } = await hub('GET', `/tasks/${t1}`);
   assert.deepEqual([applied.folderAccess, applied.requestedPermissionMode, applied.permissionMode], ['work', 'auto', 'auto']);
   const view = await waitFor(async () => { const v = await hub('GET', `/projects/${pid}`); return v.messages.some((m: any) => m.role === 'assistant') && v; }, '결과 전달');
   assert.equal(view.messages[0].meta.taskId, t1);
+  assert.equal(view.project.device_id, hubState.devices[0].id);
+  await checkTaskMachine(t1, 'done');
 
   await hub('POST', `/projects/${pid}/messages`, { text: '두 번째' });
   await waitFor(async () => (await hub('GET', `/projects/${pid}`)).messages.some((m: any) => m.body === '이어서 두 번째'), '이어진 대화');
@@ -72,8 +83,10 @@ test('데몬 두 대: 페어링, 원격 작업, 끊김과 재접속, 멈추기',
 
   const { id: t2 } = await hub('POST', `/projects/${pid}/tasks`, { folder: 'repo', instructions: '느리게' });
   await waitFor(async () => (await hub('GET', `/tasks/${t2}`)).task.native_id === null && (await hub('GET', `/tasks/${t2}`)).task.status === 'running', '실행');
+  await checkTaskMachine(t2, 'running');
   await hub('POST', `/tasks/${t2}/stop`);
   await waitFor(async () => (await hub('GET', `/tasks/${t2}`)).task.status === 'stopped', '중단');
+  await checkTaskMachine(t2, 'stopped');
 
   const { id: t3 } = await hub('POST', `/projects/${pid}/tasks`, { folder: 'repo', instructions: '느리게 다시' });
   await waitFor(async () => (await hub('GET', `/tasks/${t3}`)).task.status === 'running', '실행');
@@ -88,11 +101,14 @@ test('데몬 두 대: 페어링, 원격 작업, 끊김과 재접속, 멈추기',
   remote.kill('SIGKILL');
   await waitFor(async () => !(await hub('GET', '/state')).devices.find((x: any) => x.id === d.id).online, '끊김');
   const { id: t4 } = await hub('POST', `/projects/${pid}/tasks`, { folder: 'repo', instructions: '나중에' });
-  assert.equal((await hub('GET', `/tasks/${t4}`)).task.status, 'queued');
+  await checkTaskMachine(t3, 'running');
+  await checkTaskMachine(t4, 'queued', assigned);
+  assert.equal((await hub('GET', '/state')).devices.find((x: any) => x.id === assigned.id).name, 'laptop-a', '오프라인 배정 기기의 이름도 남는다');
   if (!WINDOWS) process.kill(orphan.pid, 0); // 아직 돌고 있다
   remote = daemon('dev', B);
   await waitFor(async () => (await hub('GET', `/tasks/${t3}`)).task.status === 'failed', '끊긴 작업 정리');
   await waitFor(async () => (await hub('GET', `/tasks/${t4}`)).task.status === 'done', '기다리던 작업');
+  await checkTaskMachine(t3, 'failed');
   const lives = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   assert.deepEqual([lives(orphan.pid), lives(own.pid!)], [false, true]);
   assert.deepEqual(readdirSync(kids).filter((f) => f.endsWith('.json')), []);
@@ -134,8 +150,12 @@ test('데몬 두 대: 페어링, 원격 작업, 끊김과 재접속, 멈추기',
   await hub('POST', '/setup', { done: true });
   assert.equal((await hub('GET', '/state')).setup, true);
 
+  await hub('POST', `/devices/${d.id}/call`, { method: 'device.rename', params: { name: 'laptop-b' } });
+  await waitFor(async () => (await hub('GET', '/state')).devices.some((x: any) => x.id === d.id && x.name === 'laptop-b'), '기기 이름 변경');
+  await checkTaskMachine(t1, 'done');
   await hub('DELETE', `/devices/${d.id}`);
   await waitFor(async () => (await dev('GET', '/state')).link.state === 'off', '허브가 뺀 기기');
+  await checkTaskMachine(t1, 'done');
 });
 
 test('OpenRouter: 도구를 돌리고, 이어 가고, 키를 화면에 돌려주지 않는다', { timeout: 30_000 }, async () => {

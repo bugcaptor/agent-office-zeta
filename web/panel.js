@@ -11,10 +11,17 @@ export function Panel({ pid, tab, taskId, view, state, onClose }) {
       : taskId ? html`<${TaskView} key=${taskId} pid=${pid} id=${taskId} state=${state} />` : html`<${TaskList} pid=${pid} view=${view} state=${state} />`}</div></aside>`;
 }
 
+function TaskMachine({ task, devices }) {
+  const target = task.executionDevice;
+  const registered = target && devices.find((d) => d.id === target.id)?.name;
+  const name = target?.nameAtRun || (typeof registered === 'string' && registered.trim()) || '기기 확인 불가';
+  return html`<span class="task-machine" title=${name}><${Icon} name="device" /><span>${name}</span></span>`;
+}
+
 function TaskList({ pid, view, state }) {
   if (!view.tasks.length) return html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>`;
   return html`<ul class="list tasks">${view.tasks.map((t) => { const who = faceOf(state, t); return html`<li key=${t.id}><${Link} to=${`/p/${pid}/tasks/${t.id}`}><${Portrait} who=${who} /><div><b>${t.title}</b>
-    <small><i class=${'dot ' + t.status} />${who ? `${who.name}, ` : ''}${STATUS[t.status]} ${when(t.updated_at)}</small><small>${t.label}, ${LABEL[t.backend]}</small></div><//></li>`; })}</ul>`;
+    <small><i class=${'dot ' + t.status} />${who ? `${who.name}, ` : ''}${STATUS[t.status]} ${when(t.updated_at)}</small><small class="task-meta"><span>${t.label}, ${LABEL[t.backend]}</span><${TaskMachine} task=${t} devices=${state.devices} /></small></div><//></li>`; })}</ul>`;
 }
 
 function TaskView({ pid, id, state }) {
@@ -25,7 +32,7 @@ function TaskView({ pid, id, state }) {
   const { task: t, log, usage: u } = data, active = t.status === 'running' || t.status === 'queued';
   const send = (e) => { e.preventDefault(); run(() => api('POST', `/tasks/${id}/send`, { text })).then((ok) => ok && set('')); };
   return html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
-    <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim"><i class=${'dot ' + t.status} />${STATUS[t.status]}, ${t.label}, ${LABEL[t.backend]} ${t.model ?? ''}</p>
+    <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim task-meta"><span><i class=${'dot ' + t.status} />${STATUS[t.status]}, ${t.label}, ${LABEL[t.backend]} ${t.model ?? ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
       ${t.requestedPermissionMode && html`<p class="dim">Claude 권한: ${t.permissionMode ?? '확인되지 않음'}${t.permissionMode !== t.requestedPermissionMode ? ` (요청: ${t.requestedPermissionMode})` : ''}</p>`}
       ${u.runs > 0 && html`<p class="dim">토큰 ${tokens(u.input + u.cache_read + u.cache_write)} 읽음 (캐시 ${hitRate(u)}%), ${tokens(u.output)} 씀, ${u.unpriced ? '비용 알 수 없음' : `약 ${money(u.cost)}`}</p>`}
       ${state.characters.length > 0 && html`<select class="bare" aria-label="이 작업의 얼굴" value=${t.character_id ?? ''} onChange=${(e) => attempt(() => api('PATCH', `/tasks/${id}`, { character_id: e.target.value || null }))}><option value="">얼굴 없음</option>${state.characters.map((c) => html`<option value=${c.id}>${c.name}</option>`)}</select>`}</div></div>

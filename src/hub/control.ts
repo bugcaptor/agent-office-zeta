@@ -175,8 +175,21 @@ export class Control {
   taskView(t: Task): object {
     return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, character: this.p.store.character(t.character_id)?.name, backend: t.backend, model: t.model, updated: new Date(t.updated_at).toISOString() };
   }
-  taskRun(tid: number): Pick<RunRow, 'id' | 'status' | 'error' | 'meta'> | null {
-    return this.p.store.one('SELECT id,status,error,meta FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', tid);
+  projectTasks(pid: string) {
+    type Row = Pick<Task, 'id' | 'project_id' | 'device_id' | 'folder_id' | 'label' | 'title' | 'backend' | 'model' | 'effort' | 'status' | 'character_id' | 'created_at' | 'updated_at'>;
+    return this.p.store.all<Row & { run_device_id: string | null; run_device_name: string | null }>(`
+      SELECT t.id,t.project_id,t.device_id,t.folder_id,t.label,t.title,t.backend,t.model,t.effort,t.status,t.character_id,t.created_at,t.updated_at,
+        r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name
+      FROM tasks t LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY started_at DESC, rowid DESC LIMIT 1)
+      WHERE t.project_id=? ORDER BY t.id DESC LIMIT 50`, pid)
+      .map(({ run_device_id, run_device_name, ...t }) => ({ ...t, executionDevice: this.taskDevice(t, run_device_id, run_device_name) }));
+  }
+  taskRun(tid: number): Pick<RunRow, 'id' | 'device_id' | 'status' | 'error' | 'meta'> | null {
+    return this.p.store.one('SELECT id,device_id,status,error,meta FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', tid);
+  }
+  taskDevice(t: Pick<Task, 'device_id' | 'status'>, runDeviceId: string | null | undefined, runDeviceName: unknown) {
+    // 대기 중에는 다음 배정, 그 밖에는 마지막 실행의 기기를 표시한다. 폴더를 다시 연결해도 이 값은 바뀌지 않는다.
+    return t.status === 'queued' || !runDeviceId ? { id: t.device_id, nameAtRun: null } : { id: runDeviceId, nameAtRun: optional(runDeviceName) };
   }
   taskPermissions(run: ReturnType<Control['taskRun']>): object {
     const { folderAccess, requestedPermissionMode, permissionMode, permissionDenials, executable, launcher, launchCwd, cliVersion, cliCwd } = run?.meta ?? {};

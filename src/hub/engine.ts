@@ -524,13 +524,13 @@ export class Engine {
   private pump(pid: string): void {
     for (const t of this.store.all<Task>(`SELECT * FROM tasks WHERE project_id=? AND status='queued' ORDER BY id`, pid)) {
       if (!this.devices.online(t.device_id)) continue;
-      const access = this.devices.get(t.device_id)?.folders.find((f) => f.id === t.folder_id)?.access;
+      const device = this.devices.get(t.device_id), access = device?.folders.find((f) => f.id === t.folder_id)?.access;
       if (access !== 'read' && this.store.one(`SELECT 1 FROM tasks WHERE status='running' AND device_id=? AND folder_id=?`, t.device_id, t.folder_id)) continue;
       this.store.update('tasks', { id: t.id }, { status: 'running', next_prompt: null, updated_at: Date.now() });
       const last = t.native_id ? null : this.store.one<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', t.id);
       const before = last ? earlierWork(this.store, t.id, t.next_prompt!, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES) : '';
       this.begin({
-        row: { project_id: pid, task_id: t.id, kind: 'task', backend: t.backend, model: t.model, device_id: t.device_id, native_id: t.native_id, meta: { chain: this.chains.get(t.id), given: t.next_prompt, fresh: !t.native_id, earlier: bytes(before) } },
+        row: { project_id: pid, task_id: t.id, kind: 'task', backend: t.backend, model: t.model, device_id: t.device_id, native_id: t.native_id, meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: t.next_prompt, fresh: !t.native_id, earlier: bytes(before) } },
         spec: { backend: t.backend, model: t.model ?? undefined, effort: t.effort ?? undefined, mode: 'work', folderId: t.folder_id, session: t.native_id ?? undefined, system: WORKER_PREFACE, prompt: t.native_id ? t.next_prompt! : `Task: ${t.title}\n\n${before}${t.next_prompt}` },
       });
       this.chains.delete(t.id);

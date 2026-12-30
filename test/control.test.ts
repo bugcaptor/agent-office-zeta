@@ -184,12 +184,34 @@ test('작업마다 프로젝트 안에서 겹치지 않는 얼굴을 붙인다',
   void dev; void engine; await settle();
 });
 
+test('대기는 배정 기기, 나머지는 마지막 실행 기기를 우선한다', () => {
+  const { store, control } = setup(), pid = 'p';
+  try {
+    const task = (status: string) => store.insert('tasks', { project_id: pid, device_id: 'assigned', folder_id: 'f', label: 'repo', title: status, backend: 'claude', status, created_at: 1, updated_at: 1 });
+    const run = (tid: number, id: string, device_id: string, meta = {}) => store.insert('runs', { id, project_id: pid, task_id: tid, kind: 'task', backend: 'claude', status: 'done', device_id, started_at: 2, meta });
+    const queued = task('queued'), blocked = task('blocked'), failed = task('failed'), stopped = task('stopped');
+    run(queued, 'previous', 'elsewhere', { deviceName: '지난 이름' });
+    run(blocked, 'first', 'elsewhere', { deviceName: '이전 실행' });
+    run(blocked, 'second', 'worker', { deviceName: '실행 당시 이름' });
+    run(failed, 'legacy', 'removed');
+    const expected = new Map([
+      [queued, { id: 'assigned', nameAtRun: null }], [blocked, { id: 'worker', nameAtRun: '실행 당시 이름' }],
+      [failed, { id: 'removed', nameAtRun: null }], [stopped, { id: 'assigned', nameAtRun: null }],
+    ]);
+    assert.deepEqual(new Map(control.projectTasks(pid).map((t) => [t.id, t.executionDevice])), expected);
+    for (const [tid, machine] of expected) {
+      const r = control.taskRun(tid);
+      assert.deepEqual(control.taskDevice(store.task(tid)!, r?.device_id, r?.meta?.deviceName), machine);
+    }
+  } finally { store.close(); }
+});
+
 test('프로젝트마다 따로 두던 캐릭터를 함께 쓰는 목록으로 옮긴다', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aoz-v1-')), file = join(dir, 'aoz.db'), old = new DatabaseSync(file);
   old.exec(`CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, character TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', look TEXT NOT NULL DEFAULT '', avatar TEXT, created_at INTEGER NOT NULL);
-    CREATE TABLE tasks(id INTEGER PRIMARY KEY, project_id TEXT); CREATE TABLE runs(id TEXT, project_id TEXT, kind TEXT, ended_at INTEGER);
+    CREATE TABLE tasks(id INTEGER PRIMARY KEY, project_id TEXT); CREATE TABLE runs(id TEXT, project_id TEXT, kind TEXT, ended_at INTEGER, task_id INTEGER, started_at INTEGER);
     INSERT INTO projects VALUES('p1','게임','하루','개발자','안경','v1',1),('p2','빈 것','','','',NULL,2),('p3','사진만','','','','v3',3);
-    INSERT INTO tasks VALUES(7,'p1'); INSERT INTO runs VALUES('r1','p1','image',2),('r2','p1','chat',3); PRAGMA user_version=1;`);
+    INSERT INTO tasks VALUES(7,'p1'); INSERT INTO runs VALUES('r1','p1','image',2,NULL,1),('r2','p1','chat',3,NULL,2); PRAGMA user_version=1;`);
   old.close();
   mkdirSync(join(dir, 'projects/p1/drafts'), { recursive: true }); mkdirSync(join(dir, 'projects/p1/memory'));
   for (const [f, body] of [['avatar', '사진'], ['character.json', '{}'], ['drafts/r1.img', '시안']]) writeFileSync(join(dir, 'projects/p1', f), body);

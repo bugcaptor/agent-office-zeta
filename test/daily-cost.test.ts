@@ -93,13 +93,13 @@ test('이전 대화와 작업의 누적 사용량 중 오늘 재개한 실행의
 test('v4의 사용량 기록은 유지한 채 새 스키마로 연다', () => {
   const db = join(home, 'daily-migration.db');
   const old = new Store(db);
-  old.db.exec('DROP TABLE usage_parts; DROP INDEX runs_project_end; ALTER TABLE runs DROP COLUMN usage_at; PRAGMA user_version=4;');
+  old.db.exec('DROP TABLE usage_parts; DROP INDEX runs_project_end; DROP INDEX runs_task_started; ALTER TABLE runs DROP COLUMN usage_at; PRAGMA user_version=4;');
   insertRun(old, 'old', { input: 100, cost_usd: 0.01 });
   old.close();
   const upgraded = new Store(db);
   try {
     assert.deepEqual(projectDailyCost(upgraded, 'p', day, day + 10), { costUsd: 0.01, incomplete: false });
-    assert.equal(upgraded.one<{ user_version: number }>('PRAGMA user_version')?.user_version, 5);
+    assert.equal(upgraded.one<{ user_version: number }>('PRAGMA user_version')?.user_version, 6);
   } finally { upgraded.close(); }
 });
 

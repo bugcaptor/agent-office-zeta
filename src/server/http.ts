@@ -397,8 +397,7 @@ export class HttpHub {
     on('POST', '/projects', async (req) => c.createProject(await json(req)));
     on('GET', '/projects/:id', (_r, [pid]) => {
       const p = this.project(pid);
-      return { project: p, folders: store.folders(pid), status: engine.status(p), messages: c.messages(pid),
-        tasks: store.all<Task>('SELECT id,project_id,device_id,folder_id,label,title,backend,model,effort,status,character_id,created_at,updated_at FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 50', pid) };
+      return { project: p, folders: store.folders(pid), status: engine.status(p), messages: c.messages(pid), tasks: c.projectTasks(pid) };
     });
     on('PATCH', '/projects/:id', async (req, [pid]) => c.updateProject(this.project(pid), await json(req)));
     on('DELETE', '/projects/:id', (_r, [pid]) => c.deleteProject(this.project(pid)));
@@ -449,7 +448,7 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id);
-      return { task: { ...t, ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all('SELECT * FROM (SELECT * FROM task_log WHERE task_id=? ORDER BY id DESC LIMIT 400) ORDER BY id', t.id),
+      return { task: { ...t, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all('SELECT * FROM (SELECT * FROM task_log WHERE task_id=? ORDER BY id DESC LIMIT 400) ORDER BY id', t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });

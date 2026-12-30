@@ -95,6 +95,7 @@ export class Store {
     if (user_version === 1 || user_version === 2) this.tx(() => { this.db.exec(BROWSERS); this.db.exec('PRAGMA user_version=3'); });
     if (user_version >= 1 && user_version <= 3) this.tx(() => { this.db.exec('ALTER TABLE projects ADD COLUMN solo INTEGER NOT NULL DEFAULT 0'); this.db.exec('PRAGMA user_version=4'); });
     if (user_version <= 4) this.tx(() => { this.db.exec(DAILY_USAGE); this.db.exec('PRAGMA user_version=5'); });
+    if (user_version <= 5) this.tx(() => { this.db.exec('CREATE INDEX runs_task_started ON runs(task_id, started_at)'); this.db.exec('PRAGMA user_version=6'); });
   }
 
   /** 1 → 2: 프로젝트마다 따로 두던 캐릭터를 함께 쓰는 목록으로 옮기고 총괄로 세운다. */
