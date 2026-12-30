@@ -1,0 +1,55 @@
+import { api, Confirm, Field, html, useBusy, useData, useState } from '/lib.js';
+
+const STATUS = {
+  requested: '요청됨', serial: '기존 방식으로 실행', waiting: '대기 중', preparing: '준비 중', running: '작업 중',
+  ready: '통합 준비됨', dirty: '커밋되지 않은 변경 있음', failed: '실패', stopped: '중단',
+  integrating: '통합 중', conflict: '통합 충돌', integrated: '통합됨',
+};
+export const worktreeStatus = (w) => STATUS[w.status] ?? w.status;
+const onOff = (value) => value ? '켜짐' : '꺼짐';
+const source = (value) => value === 'project' ? '프로젝트 설정' : '전역 설정';
+
+export function WorktreePolicy({ pid }) {
+  const path = pid ? `/projects/${pid}/worktree` : '/worktree';
+  const { data, error, reload } = useData(path, (e) => e.type === 'worktree-policy' && (!e.projectId || e.projectId === pid));
+  const [edits, setEdits] = useState({}), [busy, run] = useBusy();
+  const wrap = (body) => pid ? html`<fieldset><legend>Git worktree</legend>${body}</fieldset>` : html`<div class="stack">${body}</div>`;
+  if (!data) return wrap(html`<p class=${error ? 'bad-text' : 'dim'}>${error ?? '불러오는 중'}</p>`);
+  const values = pid ? data.override ?? { enabled: null, max: null } : data.global;
+  const form = { ...values, ...edits };
+  const patch = Object.fromEntries(Object.entries(edits).filter(([key, val]) => val !== values[key]));
+  const change = (key, value) => setEdits((prev) => ({ ...prev, [key]: value }));
+  const save = () => run(async () => {
+    await api('PUT', path, patch);
+    await reload();
+    setEdits({});
+  }, '정책을 저장했습니다');
+  return wrap(html`
+    <p class="dim">독립 작업을 요청하면 조건을 만족할 때만 별도 Git worktree에서 실행합니다. 원래 브랜치에는 자동으로 통합하지 않습니다.</p>
+    <div class="two">
+      <${Field} label="worktree 사용"><select disabled=${busy} value=${form.enabled === null ? 'inherit' : form.enabled ? 'on' : 'off'} onChange=${(e) => change('enabled', e.target.value === 'inherit' ? null : e.target.value === 'on')}>
+        ${pid && html`<option value="inherit">전역 설정 따르기 (${onOff(data.global.enabled)})</option>`}
+        <option value="on">켜기</option><option value="off">끄기</option>
+      </select><//>
+      <${Field} label="동시 실행 상한"><select disabled=${busy} value=${form.max ?? 'inherit'} onChange=${(e) => change('max', e.target.value === 'inherit' ? null : Number(e.target.value))}>
+        ${pid && html`<option value="inherit">전역 설정 따르기 (${data.global.max}개)</option>`}
+        ${Array.from({ length: data.maxLimit }, (_, i) => html`<option value=${i + 1}>${i + 1}개</option>`)}
+      </select><//>
+    </div>
+    <p class="dim">현재 적용: ${onOff(data.effective.enabled)} (${source(data.source.enabled)}) · 최대 ${data.effective.max}개 (${source(data.source.max)})</p>
+    ${Object.keys(patch).length > 0 && html`<div class="buttons"><button type="button" class="primary" disabled=${busy} onClick=${save}>정책 저장</button><button type="button" class="quiet" disabled=${busy} onClick=${() => setEdits({})}>되돌리기</button></div>`}`);
+}
+
+export function TaskWorktree({ id, worktree: w, reload }) {
+  const [busy, run] = useBusy();
+  const integrate = async () => { await run(() => api('POST', `/tasks/${id}/integrate`, { head: w.head })); await reload(); };
+  const facts = [
+    ['저장소', w.repo], ['worktree 경로', w.path], ['작업 브랜치', w.branch], ['기준 브랜치', w.baseBranch], ['기준 커밋', w.base],
+    ['확인한 커밋', w.head], ['통합 커밋', w.integratedHead !== w.head ? w.integratedHead : null], ['바뀐 경로', w.changedPaths?.join(', ')], ['작업 범위', w.paths?.join(', ')], ['선행 작업', w.dependsOn?.map((tid) => `#${tid}`).join(', ')],
+  ].filter(([, value]) => value);
+  return html`<section class="stack" data-row="worktree"><h3>Git worktree · ${worktreeStatus(w)}</h3>
+    ${w.reason && html`<p class="dim">${w.reason}</p>`}
+    ${facts.length > 0 && html`<dl class="facts">${facts.map(([label, value]) => html`<dt>${label}</dt><dd><code>${value}</code></dd>`)}</dl>`}
+    ${w.canIntegrate && html`<div class="buttons"><${Confirm} key=${w.head} type="button" disabled=${busy} label="원래 브랜치에 통합" again="통합 확인" onConfirm=${integrate} /></div>`}
+  </section>`;
+}

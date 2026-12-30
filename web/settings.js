@@ -1,6 +1,7 @@
 import { api, attempt, Confirm, copy, Field, go, html, Icon, toast, useBusy, useData, useState } from '/lib.js';
 import { FallbackSettings } from '/fallback.js';
 import { Lan } from '/lan.js';
+import { WorktreePolicy } from '/worktree.js';
 
 const TAILSCALE = {
   missing: 'Tailscale이 설치되어 있지 않습니다. tailscale.com에서 설치하고 로그인한 뒤 다시 확인하세요.',
@@ -62,6 +63,7 @@ export function Settings({ state }) {
           ${linking ? html`<${LinkForm} onDone=${() => setLinking(false)} />` : html`<button onClick=${() => setLinking(true)}>허브에 연결</button>`}`}</section>
       <section><h2>구독 사용량과 작업</h2><${Holding} /></section>
       <section><h2>대체 AI 서비스</h2><${FallbackSettings} state=${state} /></section>
+      <section><h2>Git worktree</h2><${WorktreePolicy} /></section>
       <section><h2>AI에게 관리 맡기기</h2><p class="dim">Claude Code나 Codex 같은 에이전트가 명령으로 프로젝트, 세션, 캐릭터, 폴더, 기기를 관리할 수 있습니다. 아래 글을 복사해 할 일을 덧붙이세요.</p>
         <pre class="command">${ask}</pre><button onClick=${() => copy(ask)}>복사</button></section>
       <section><h2>이 데몬</h2><dl class="facts"><dt>버전</dt><dd>${state.version}</dd><dt>데이터 폴더</dt><dd><code>${state.dataDir}</code></dd></dl><button onClick=${() => go('/setup')}>처음 설정 다시 보기</button></section>

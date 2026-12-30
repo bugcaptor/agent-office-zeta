@@ -104,6 +104,7 @@ export class Control {
   deleteProject(p: Project): void {
     const { store } = this.p, pid = p.id;
     if (store.one(`SELECT 1 FROM runs WHERE project_id=? AND status='running'`, pid)) throw new HttpError(409, '진행 중인 일을 먼저 멈추세요');
+    this.p.engine.worktrees.preventDelete(pid);
     store.tx(() => {
       store.run('DELETE FROM task_log WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)', pid);
       for (const t of ['project_folders', 'messages', 'sessions', 'summaries', 'tasks']) store.run(`DELETE FROM ${t} WHERE project_id=?`, pid);
@@ -208,7 +209,11 @@ export class Control {
   taskView(t: Task, last = lastTaskExecution(this.taskRun(t.id))): object {
     const requested = this.requested(t, this.p.engine.fallback.requested(t.id)) ?? undefined;
     const { source: executionSource, backend, model, effort, effortState } = taskDisplay(t, last);
-    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, updated: new Date(t.updated_at).toISOString() };
+    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskWorktree(t.id), updated: new Date(t.updated_at).toISOString() };
+  }
+  taskWorktree(tid: number) {
+    const worktree = this.p.engine.worktrees.view(tid);
+    return worktree ? { worktree } : {};
   }
   queueView(pid: string) {
     return this.p.engine.taskQueue.list(pid).map(({ id, device_id, folder_id, label, title, queuePosition }) => ({ id, deviceId: device_id, folderId: folder_id, folder: label, title, queuePosition, waiting: this.waiting({ id, status: 'queued' })?.for }));
@@ -231,7 +236,7 @@ export class Control {
       ORDER BY t.id DESC`, pid, pid)
       .map(({ run_device_id, run_device_name, origin, runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported, ...t }) => {
         const hold = this.hold(t), last = lastTaskExecution({ runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported });
-        return { ...t, hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
+        return { ...t, ...this.taskWorktree(t.id), hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
       });
     const queued = new Map(list.filter((t) => t.status === 'queued').map((t) => [t.id, t]));
     return [...this.p.engine.taskQueue.list(pid).map(({ id, queuePosition }) => ({ ...queued.get(id)!, queuePosition })),
@@ -254,6 +259,12 @@ export class Control {
     const done = !wait || await this.wait(() => !['queued', 'running'].includes(this.task(tid).status), timeout), t = this.task(tid), run = this.taskRun(tid);
     const lastExecution = lastTaskExecution(run);
     return { ...this.taskView(t, lastExecution), ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
+  }
+
+  async integrateTask(t: Task, head: unknown, projectId?: string) {
+    if (projectId !== undefined && t.project_id !== projectId) throw new HttpError(403, '자기 프로젝트의 작업만 통합할 수 있습니다');
+    await this.p.engine.integrateWorktree(t, head);
+    return this.taskView(this.task(t.id));
   }
 
   private switches(tid: number): object[] | undefined {
@@ -373,6 +384,37 @@ const linked = (c: Control, p: Project): any[] => c.p.store.folders(p.id).map((f
 const projectView = (c: Control, p: Project): object => ({ id: p.id, name: p.name, archived: !!p.archived, character: c.p.store.character(p.character_id)?.name, device: c.p.devices.get(p.device_id)?.name, backend: p.backend, model: p.model, effort: p.effort, work_backend: p.work_backend, work_model: p.work_model, work_effort: p.work_effort,
   max_context: p.max_context, folders: c.p.engine.folderViews(p.id).map(({ label, device, path, access, online, note }) => ({ label, device, path, access, online, note })) });
 
+const worktreeScope = { project: { ...project, required: false }, scope: { doc: 'global(허브 전체) 또는 project(프로젝트). 범위와 프로젝트를 모두 생략하면 CLI는 허브 전체, 프로젝트 대화는 자기 프로젝트' } };
+function worktreeProject(c: Control, { scope, project: ref }: { scope?: unknown; project?: unknown }, by: Caller): string | undefined {
+  if (scope === 'global') {
+    if (ref !== undefined) throw new HttpError(400, '전역 정책에는 프로젝트를 지정하지 않습니다');
+    return;
+  }
+  if (scope !== undefined && scope !== 'project') throw new HttpError(400, 'scope는 global 또는 project입니다');
+  if (ref !== undefined) return c.project(ref).id;
+  if (by.kind === 'project') return by.project.id;
+  if (scope === 'project') throw new HttpError(400, '--project가 필요합니다');
+}
+function worktreePolicyPatch({ enabled, max }: { enabled?: unknown; max?: unknown }) {
+  if (enabled === undefined && max === undefined) throw new HttpError(400, 'enabled 또는 max를 지정하세요');
+  return {
+    ...(enabled === undefined ? {} : { enabled: enabled === 'on' ? true : enabled === 'off' ? false : enabled === 'inherit' ? null : enabled }),
+    ...(max === undefined ? {} : { max: max === 'inherit' ? null : typeof max === 'string' && /^\d+$/.test(max) ? Number(max) : max }),
+  };
+}
+function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: unknown }): Parameters<Engine['startTask']>[1] {
+  const { depends_on, dependsOn = depends_on, paths, ...rest } = a;
+  return {
+    ...rest,
+    ...(paths === undefined ? {} : { paths: typeof paths === 'string' ? paths.split(',').map((v) => v.trim()) : paths }),
+    ...(dependsOn === undefined ? {} : { dependsOn: typeof dependsOn === 'string' ? dependsOn.split(',').map((v) => {
+      const id = Number(v);
+      if (!/^\d+$/.test(v.trim()) || !Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'dependsOn은 쉼표로 나눈 작업 번호입니다');
+      return id;
+    }) : dependsOn }),
+  };
+}
+
 export const OPS: Record<string, Op> = {
   'status': { open: true, doc: '버전, 주소, 기기, 프로젝트를 한눈에', run: async (c) => ({ version: VERSION, tailnet: await c.gate.access(), lan: c.gate.lan(), urls: c.gate.urls(), hub: c.p.link.status(), devices: await c.run('device list', {}), projects: await c.run('project list', {}) }) },
 
@@ -405,8 +447,9 @@ export const OPS: Record<string, Op> = {
 
   'task list': { open: true, doc: '작업 목록 (최근 30개)', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.store.all<Task>('SELECT * FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 30', c.project(a.project).id) : c.p.store.all<Task>('SELECT * FROM tasks ORDER BY id DESC LIMIT 30')).map((t) => c.taskView(t)) },
   'task show': { open: true, doc: '작업 상태와 결과', args: { task: { doc: '작업 번호', type: 'number', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.taskResult(c.task(a.task).id, a.wait, a.timeout) },
-  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' } },
-    run: (c, a) => c.taskResult(c.p.engine.startTask(c.project(a.project).id, a), a.wait, a.timeout) },
+  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, paths: { doc: '작업할 저장소 상대 경로 (쉼표로 구분 또는 JSON 배열)' }, depends_on: { doc: '먼저 마칠 작업 번호 (쉼표로 구분 또는 JSON의 dependsOn 배열)' } },
+    run: (c, a) => c.taskResult(c.p.engine.startTask(c.project(a.project).id, taskStartArgs(a)), a.wait, a.timeout) },
+  'task integrate': { person: true, doc: '검토한 Git worktree 커밋을 원래 브랜치에 통합한다', args: { task: { doc: '작업 번호', type: 'number', required: true }, head: { doc: 'task show에 나온 검토한 작업 커밋의 전체 해시', required: true } }, run: (c, a, by) => c.integrateTask(c.task(a.task), a.head, by.kind === 'project' ? by.project.id : undefined) },
   'task send': { doc: '같은 작업 세션에 이어서 시킨다', args: { task: { doc: '작업 번호', type: 'number', required: true }, text: { doc: '할 말. -이면 표준 입력', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => { c.p.engine.sendTask(c.task(a.task), a.text); return c.taskResult(a.task, a.wait, a.timeout); } },
   'task stop': { doc: '작업을 멈춘다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: (c, a) => c.p.engine.stopTask(c.task(a.task)) },
   'task queue': { doc: '대기 작업을 실행 검토 순서로 본다. 순번은 같은 프로젝트·기기·폴더 기준이다', args: { project: { doc: 'CLI에서는 프로젝트 이름이나 id. 프로젝트 대화에서는 인자를 생략한다' } }, run: (c, a, by) => {
@@ -462,6 +505,15 @@ export const OPS: Record<string, Op> = {
 
   'usage': { open: true, doc: '토큰과 API 단가 기준 추정 비용', args: { project: { ...project, required: false }, days: { doc: '최근 며칠 (기본 7)', type: 'number' } }, run: (c, a) => { const { recent: _, ...u } = c.usage(a.project ? c.project(a.project).id : null, a.days); return u; } },
   'limits': { open: true, doc: '각 AI의 구독 한도', args: { force: { doc: '새로 읽는다', type: 'boolean' } }, run: (c, a) => c.limits(!!a.force) },
+  'worktree policy': { open: true, doc: 'Git worktree 정책과 각 설정의 적용 출처를 본다', args: worktreeScope, run: (c, a, by) => {
+    const pid = worktreeProject(c, a, by);
+    return pid === undefined ? c.p.engine.worktrees.globalView() : c.p.engine.worktrees.projectView(pid);
+  } },
+  'worktree set': { person: true, doc: 'Git worktree 정책에서 준 값만 바꾼다', args: { ...worktreeScope, enabled: { doc: 'on(켜기), off(끄기), inherit(프로젝트만, 전역 따르기)' }, max: { doc: '동시 실행 상한 (1~8), 또는 inherit(프로젝트만, 전역 따르기)' } }, run: (c, a, by) => {
+    const pid = worktreeProject(c, a, by);
+    if (by.kind === 'project' && pid !== undefined && pid !== by.project.id) throw new HttpError(403, '다른 프로젝트의 정책은 바꿀 수 없습니다');
+    return c.p.engine.setWorktreePolicy(pid, worktreePolicyPatch(a));
+  } },
   'limits policy': { open: true, doc: '구독 사용량이 모자랄 때 작업을 세워 두는 설정', run: (c) => c.p.engine.quota.view() },
   'limits fallback': { open: true, doc: '구독이 모자랄 때 대신 맡길 AI와 허용 범위. 바꾸는 것은 사용자가 웹에서 승인 암호로 한다', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.engine.fallback.projectView(c.project(a.project).id) : c.p.engine.fallback.view()) },
   'limits set': { person: true, doc: '구독 사용량이 모자랄 때 작업을 세워 두는 설정을 바꾼다. 준 값만 바꾼다', args: { hold: { doc: 'on: 회복될 때까지 기다린다(기본). off: 바로 시작한다' }, reserve: { doc: '한도마다 남겨 둘 여유 (0~50%, 기본 5). 0이면 다 쓴 한도와 실측으로 어림한 필요량만 본다', type: 'number' } },

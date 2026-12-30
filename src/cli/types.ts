@@ -15,6 +15,30 @@ export const isClaudeFullPermissionMode = (v: unknown): v is ClaudeFullPermissio
 export type ClaudePermissionMode = ClaudeFullPermissionMode | 'dontAsk';
 export interface PermissionDenial { tool: string; category?: string; source?: string; reason?: string; refusedBy?: string }
 
+export interface WorktreeSpec {
+  /** Opaque task identity, allocated and persisted by the hub. */
+  key: string;
+  /** Canonical Git common-directory identity from device inspection. */
+  repo: string;
+  /** Expected repository-relative files or directory prefixes. */
+  paths: string[];
+}
+
+export interface WorktreeResult {
+  key: string;
+  repo: string;
+  /** A successful worker with no committed changes is empty, not integrated or complete. */
+  status: 'running' | 'ready' | 'dirty' | 'empty' | 'conflict' | 'error' | 'interrupted' | 'integrated';
+  branch?: string;
+  baseBranch?: string;
+  /** At most one owned checkout exists for a task. */
+  path?: string;
+  base?: string;
+  head?: string;
+  changedPaths?: string[];
+  reason?: string;
+}
+
 export interface RunSpec {
   runId: string;
   backend: BackendId;
@@ -24,6 +48,7 @@ export interface RunSpec {
   mode: 'chat' | 'work' | 'image';
   /** work에서만 쓴다. 등록된 폴더의 id. */
   folderId?: string;
+  worktree?: WorktreeSpec;
   /** chat에서만 쓴다. CLI가 돌 빈 디렉터리의 이름. */
   projectId?: string;
   /** 이어 갈 세션. 없으면 새로 연다. */
@@ -71,6 +96,7 @@ export type RunEvent =
     }
   /** base64로 담은 그림 파일 */
   | { t: 'image'; data: string }
+  | { t: 'worktree'; worktree: WorktreeResult }
   | { t: 'end'; ok: boolean; text: string; error?: string; blocked?: boolean; permissionDenials?: PermissionDenial[] };
 
 export const noTokens = (): Tokens => ({ input: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 0 });

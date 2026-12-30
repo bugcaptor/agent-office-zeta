@@ -178,7 +178,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
         try {
           const args = JSON.parse(call.function.arguments || '{}');
           emit({ t: 'tool', name: call.function.name, detail: clip(String(args.command ?? args.path ?? args.pattern ?? ''), 200) });
-          result = await useTool(call.function.name, args, folder.path, folder.access, signal, spec.runId);
+          result = await useTool(call.function.name, args, folder.path, folder.access, signal, spec.runId, !!spec.worktree);
         } catch (e) { result = `오류: ${errorText(e)}`; }
         messages.push({ role: 'tool', tool_call_id: call.id, content: result });
       }

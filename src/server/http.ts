@@ -499,15 +499,20 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id), lastExecution = lastTaskExecution(run);
-      return { task: { ...t, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
+      return { task: { ...t, ...c.taskWorktree(t.id), hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
     on('POST', '/tasks/:id/send', async (req, [tid]) => engine.sendTask(task(tid), String((await json(req)).text ?? '')));
     on('PATCH', '/tasks/:id', async (req, [tid]) => c.setTaskFace(task(tid), (await json(req)).character_id));
     on('POST', '/tasks/:id/run', async (req, [tid]) => { const { revision } = await json(req, 1024); return engine.runTask(task(tid), revision); });
-    // 실행 설정과 전환 허용은 사용자 제어 경로에서만 받는다.
+    // 실행 설정, 전환 허용, worktree 정책과 통합은 사용자 제어 경로에서만 받는다.
     const person = (req: IncomingMessage): void => { if (req.headers['x-aoz-run']) throw new HttpError(403, '작업 세션은 할 수 없습니다'); };
+    on('GET', '/worktree', () => engine.worktrees.globalView());
+    on('PUT', '/worktree', async (req) => { person(req); return engine.setWorktreePolicy(undefined, await json(req, 4096)); });
+    on('GET', '/projects/:id/worktree', (_r, [pid]) => { this.project(pid); return engine.worktrees.projectView(pid); });
+    on('PUT', '/projects/:id/worktree', async (req, [pid]) => { person(req); this.project(pid); return engine.setWorktreePolicy(pid, await json(req, 4096)); });
+    on('POST', '/tasks/:id/integrate', async (req, [tid]) => { person(req); return c.integrateTask(task(tid), (await json(req, 1024)).head); });
     on('GET', '/tasks/:id/execution', (_r, [tid], q) => engine.taskExecution.options(task(tid).id, q.get('backend') ?? undefined));
     on('POST', '/tasks/:id/execution', async (req, [tid]) => {
       person(req);

@@ -7,10 +7,11 @@ import { EFFORTS } from '../../web/backends.js';
 import { ADAPTERS } from '../cli/adapters.ts';
 import { track } from '../cli/orphans.ts';
 import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
-import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type RunEvent, type RunSpec, type WorkModel } from '../cli/types.ts';
+import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type RunEvent, type RunSpec, type WorkModel, type WorktreeResult, type WorktreeSpec } from '../cli/types.ts';
 import { listWorkModels, runApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { LoadMeter } from './load.ts';
+import { DeviceWorktrees, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
 import { clip, dataDir, errorText, HttpError, id, imageType, log, machineName, VERSION, writeAtomic } from '../util.ts';
 import type { DaemonUpdates, UpdateView } from '../update/daemon.ts';
@@ -20,7 +21,7 @@ export interface Folder extends FolderPermissions { id: string; name: string; pa
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
-export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; update?: UpdateView }
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; update?: UpdateView }
 
 const ROOT = resolve(import.meta.dirname, '../..');
 type Sink = (runId: string, seq: number, event: RunEvent) => void;
@@ -38,6 +39,8 @@ export class Device {
   private recent: string[];
   private backends: BackendInfo[] = [];
   private runs = new Map<string, Run>();
+  private worktrees = new DeviceWorktrees(dataDir);
+  private integrations = new Map<string, { folder: string; head: string; result: Promise<WorktreeResult> }>();
   private models = new Map<BackendId, { at: number; list: WorkModel[] }>();
   private piWindows = new Map<string, number>();
   onEvent: Sink = () => {};
@@ -67,7 +70,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, update: this.updates?.view };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, update: this.updates?.view };
   }
 
   async detect(): Promise<void> {
@@ -89,6 +92,11 @@ export class Device {
       case 'run.start': return this.start(p);
       case 'run.stop': return this.stop(p.runId);
       case 'run.ack': return this.ack(p.runId);
+      case 'worktree.inspect': {
+        const f = this.folder(p.folderId);
+        return this.worktrees.inspect(f.path, effectiveAccess(f.access) !== 'read');
+      }
+      case 'worktree.integrate': return this.integrateWorktree(p);
       case 'folders.add': return this.addFolder(p);
       case 'folders.update': return this.updateFolder(p);
       case 'folders.remove': return this.removeFolder(p.id);
@@ -101,6 +109,24 @@ export class Device {
       case 'device.refresh': await this.detect(); return this.info();
       default: throw new HttpError(400, `모르는 요청: ${method}`);
     }
+  }
+
+  private integrateWorktree(p: { folderId: string; worktree: WorktreeSpec; head: string }): Promise<WorktreeResult> {
+    validateWorktreeSpec(p.worktree);
+    const key = p.worktree.key, active = this.integrations.get(key);
+    // A lost RPC reply is not cancellation. A repeated approval joins the in-flight operation.
+    if (active) {
+      if (active.folder !== p.folderId || active.head !== p.head) throw new HttpError(409, 'Different integration already in progress');
+      return active.result;
+    }
+    const f = this.folder(p.folderId);
+    const authorize = () => {
+      if (effectiveAccess(this.folder(f.id).access) === 'read') throw new HttpError(403, 'Read-only folders cannot integrate worktrees');
+    };
+    authorize();
+    const result = this.worktrees.integrate(f.id, f.path, p.worktree, p.head, authorize).finally(() => this.integrations.delete(key));
+    this.integrations.set(key, { folder: f.id, head: p.head, result });
+    return result;
   }
 
   addFolder(p: FolderPermissions & { path: string; name?: string }): Folder {
@@ -204,8 +230,12 @@ export class Device {
     if (this.runs.has(spec.runId)) return null; // 재접속으로 두 번 온 요청
     const run: Run = { abort: new AbortController(), events: [], stopped: false, ended: false };
     const folder = spec.mode === 'work' ? this.folder(spec.folderId) : null;
+    if (spec.worktree !== undefined) {
+      validateWorktreeSpec(spec.worktree);
+      if (!folder || effectiveAccess(folder.access) === 'read') throw new HttpError(403, 'Worktrees require a writable work folder');
+    }
     this.runs.set(spec.runId, run);
-    void this.execute(spec, run, folder).catch((e) => this.end(spec.runId, run, { t: 'end', ok: false, text: '', error: errorText(e) }));
+    void this.execute(spec, run, folder);
     return null;
   }
 
@@ -220,10 +250,61 @@ export class Device {
   private end(runId: string, run: Run, event: RunEvent): void { this.emit(runId, run, event); }
 
   private async execute(spec: RunSpec, run: Run, folder: Folder | null): Promise<void> {
+    const worktree = spec.worktree;
+    let release: (() => void) | undefined, checkout: WorktreeCheckout | undefined, result: WorktreeResult | undefined;
+    let end: Extract<RunEvent, { t: 'end' }>;
+    try {
+      if (folder) {
+        if (worktree) {
+          const repo = await worktreeRepo(folder.path);
+          if (repo !== worktree.repo) throw new Error('The registered Git repository has changed');
+          release = this.worktrees.claim({ kind: 'worktree', path: folder.path, repo, key: worktree.key });
+          const folderId = folder.id;
+          const authorize = () => {
+            if (run.stopped) throw new Error('중단됨');
+            const current = this.folder(folderId);
+            if (effectiveAccess(current.access) === 'read') throw new Error('Read-only folders cannot use worktrees');
+            return current;
+          };
+          authorize();
+          checkout = await this.worktrees.open(folderId, folder.path, worktree, authorize);
+          this.emit(spec.runId, run, { t: 'worktree', worktree: checkout.running });
+          folder = { ...authorize(), path: checkout.path };
+          if (!checkout.resumed && spec.session) spec = { ...spec, session: undefined };
+        } else {
+          // A plain non-Git folder (possibly a parent of a repo) still holds a path lease.
+          const repo = await worktreeRepo(folder.path).catch(() => undefined);
+          release = this.worktrees.claim({ kind: 'direct', path: folder.path, repo });
+        }
+      }
+      if (run.stopped) throw new Error('중단됨');
+      end = await this.executeBackend(spec, run, folder);
+      if (checkout) {
+        if (end.ok && !run.stopped) {
+          try { result = await checkout.finish(() => { if (run.stopped) throw new Error('중단됨'); }); }
+          catch (e) { result = checkout.fail(errorText(e)); }
+        } else result = checkout.fail(end.error ?? 'The worker did not finish successfully');
+        if (run.stopped) end = { ...end, ok: false, error: '중단됨' };
+      }
+    } catch (e) {
+      const error = errorText(e);
+      if (worktree) result = checkout?.fail(error) ?? { key: worktree.key, repo: worktree.repo, status: 'error', reason: error };
+      end = { t: 'end', ok: false, text: '', error };
+    } finally { release?.(); }
+    if (result) this.emit(spec.runId, run, { t: 'worktree', worktree: result });
+    this.end(spec.runId, run, end);
+  }
+
+  private async executeBackend(spec: RunSpec, run: Run, folder: Folder | null): Promise<Extract<RunEvent, { t: 'end' }>> {
+    const current = () => {
+      if (!spec.worktree || !folder) return folder;
+      const registered = this.folder(folder.id);
+      if (effectiveAccess(registered.access) === 'read') throw new Error('Read-only folders cannot use worktrees');
+      return { ...registered, path: folder.path };
+    };
     if (isApi(backendId(spec.backend))) {
-      const r = await runApi(spec, folder, run.abort.signal, (e) => this.emit(spec.runId, run, e));
-      this.end(spec.runId, run, { t: 'end', ok: !r.error, text: r.text, error: run.stopped ? '중단됨' : r.error });
-      return;
+      const r = await runApi(spec, current(), run.abort.signal, (e) => this.emit(spec.runId, run, e));
+      return { t: 'end', ok: !run.stopped && !r.error, text: r.text, error: run.stopped ? '중단됨' : r.error };
     }
     const cli = spec.backend as Exclude<BackendId, 'openrouter'>;
     const adapter = ADAPTERS[cli];
@@ -231,6 +312,7 @@ export class Device {
     if (!file) throw new Error(`이 기기에 ${adapter.label}(${cli})가 설치되어 있지 않습니다`);
     if (cli === 'codex' && !spec.model) spec = { ...spec, model: await this.codexModel(spec.mode) };
     if (run.stopped) throw new Error('중단됨');
+    folder = current();
 
     const drawing = spec.mode === 'image';
     if (drawing) spec = { ...spec, prompt: `${spec.prompt.trim()}\n${IMAGE_CONTRACT}` };
@@ -247,7 +329,7 @@ export class Device {
     const access = drawing ? 'work' : effectiveAccess(folder?.access);
     const { args, stdin, permissionMode } = adapter.launch(spec, { access, claudePermissionMode: folder?.claudePermissionMode, systemFile, newSession });
     const parser = adapter.parser(spec, newSession, access);
-    const before = Date.now(), child = launch(file, args, cwd, childEnv({ AOZ_RUN: spec.runId }));
+    const before = Date.now(), child = launch(file, args, cwd, childEnv({ AOZ_RUN: spec.runId }, !!spec.worktree));
     if (permissionMode !== undefined && spec.mode === 'work') this.emit(spec.runId, run, { t: 'permission', folderAccess: access, requestedPermissionMode: permissionMode,
       executable: file, launcher: usesCmdLauncher(file) ? 'cmd' : 'direct', launchCwd: cwd });
     track(child, spec.runId, before);
@@ -288,7 +370,7 @@ export class Device {
     const error = run.stopped ? '중단됨' : blocked
       ? `도구 권한 거부 (복구 확인 안 됨): ${[...new Set(denied.map((d) => d.tool))].join(', ')}${failure ? ` — ${failure}` : ''}` : failure;
     if (error && !run.stopped) log(`run ${spec.runId} ${cli} 실패:`, error);
-    this.end(spec.runId, run, { t: 'end', ok: !error, text: r.text, error, ...(blocked ? { blocked } : {}), ...(r.permissionDenials ? { permissionDenials: r.permissionDenials } : {}) });
+    return { t: 'end', ok: !error, text: r.text, error, ...(blocked ? { blocked } : {}), ...(r.permissionDenials ? { permissionDenials: r.permissionDenials } : {}) };
   }
 
   stop(runId: string): null {
@@ -314,7 +396,7 @@ export class Device {
 
   /** 돌고 있는 실행의 번호 */
   active(): string[] { return [...this.runs].filter(([, r]) => !r.ended).map(([k]) => k); }
-  busy(): boolean { return [...this.runs.values()].some((r) => !r.ended); }
+  busy(): boolean { return this.integrations.size > 0 || [...this.runs.values()].some((r) => !r.ended); }
   stopAll(): void { for (const r of this.runs.values()) if (!r.ended) { r.stopped = true; r.abort.abort(); } }
 }
 

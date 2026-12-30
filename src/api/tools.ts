@@ -65,9 +65,9 @@ function search(root: string, a: any): string {
   return hits.join('\n') || '찾은 것이 없습니다';
 }
 
-function run(command: string, cwd: string, signal: AbortSignal, runId = ''): Promise<string> {
+function run(command: string, cwd: string, signal: AbortSignal, runId = '', worktree = false): Promise<string> {
   return new Promise((done, fail) => {
-    const before = Date.now(), child = spawn(command, { cwd, shell: true, env: childEnv({ AOZ_RUN: runId }), detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const before = Date.now(), child = spawn(command, { cwd, shell: true, env: childEnv({ AOZ_RUN: runId }, worktree), detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     if (runId) track(child, runId, before);
     let out = '';
     const add = (d: string): void => { out += d; if (out.length > MAX_OUTPUT * 4) out = out.slice(0, MAX_OUTPUT) + out.slice(-MAX_OUTPUT * 2); };
@@ -81,7 +81,7 @@ function run(command: string, cwd: string, signal: AbortSignal, runId = ''): Pro
   });
 }
 
-export async function useTool(name: string, args: any, root: string, access: Access, signal: AbortSignal, runId?: string): Promise<string> {
+export async function useTool(name: string, args: any, root: string, access: Access, signal: AbortSignal, runId?: string, worktree = false): Promise<string> {
   if (!toolsFor(access).some((t: any) => t.function.name === name)) throw new Error(`이 폴더의 권한(${access})으로는 쓸 수 없는 도구입니다: ${name}`);
   switch (name) {
     case 'read_file': {
@@ -99,6 +99,6 @@ export async function useTool(name: string, args: any, root: string, access: Acc
       writeFileSync(f, text.replace(args.old_text, () => args.new_text));
       return '고쳤습니다';
     }
-    default: return run(args.command, root, signal, runId);
+    default: return run(args.command, root, signal, runId, worktree);
   }
 }

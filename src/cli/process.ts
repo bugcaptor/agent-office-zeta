@@ -33,13 +33,16 @@ export function which(name: string): string | null {
 }
 
 /** 다른 에이전트 세션 안에서 데몬을 띄웠을 때 그 세션의 표시가 자식에게 새지 않게 한다. */
-export function childEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+export function childEnv(extra: Record<string, string> = {}, worktree = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: searchPath(), ...extra };
   for (const key of Object.keys(env)) {
     if (key === 'CLAUDECODE' || key === 'AI_AGENT' || (key.startsWith('CLAUDE_CODE_') && !(key in extra) && !KEEP.has(key))) delete env[key];
+    // A daemon started from `git` must not accidentally point a worker's Git at the original tree.
+    if (worktree && GIT_REDIRECT.test(key)) delete env[key];
   }
   return env;
 }
+const GIT_REDIRECT = /^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|QUARANTINE_PATH|PREFIX|NAMESPACE|SHALLOW_FILE|GRAFT_FILE|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/i;
 const KEEP = new Set(['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'CLAUDE_CODE_GIT_BASH_PATH']);
 
 const META = /([()\][%!^"`<>&|;, *?])/g;

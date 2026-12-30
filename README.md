@@ -175,6 +175,31 @@ aoz limits fallback --project "게임"    # 그 프로젝트에 적용되는 정
 
 **구독 사용량과 작업**의 기다리기를 끄면 세워 두지 않으므로 바꾸지도 않는다.
 
+## Git Worktree로 독립 작업 병렬 실행
+
+**설정 → Git worktree**에서 허브 기본값을 바꾸고, **프로젝트 → 설정 → Git worktree**에서 프로젝트별로 덮어쓸 수 있다. 전역 기본은 **꺼짐 / 최대 3개**(1~8개)다. 프로젝트는 두 설정을 각각 상속하거나 덮어쓴다. 화면과 `aoz worktree policy`에 적용된 값과 출처가 나온다. 변경은 다음 배정부터 적용되며 실행 중인 작업은 멈추지 않는다.
+
+```sh
+aoz worktree set --enabled on                       # 허브 전체 기본값
+aoz worktree set --project "게임" --enabled off       # 이 프로젝트만 끄기
+aoz worktree set --project "게임" --max 5             # 이 프로젝트만 상한 5개
+aoz worktree set --project "게임" --enabled inherit --max inherit
+aoz worktree policy --project "게임"
+aoz task start --project "게임" --folder game --worktree --paths src/ui,docs/help.md --instructions "UI와 도움말을 수정하고 지정 테스트를 실행한 다음 작업 브랜치에 커밋해 줘"
+aoz task start --project "게임" --folder game --depends-on 24 --instructions "작업 24 통합 뒤 최종 검증"
+aoz task show 24
+aoz task integrate 24 --head <검토한-전체-커밋-해시>   # 작업 보고·검증을 확인한 뒤 명시적으로 통합
+```
+
+총괄에게는 “전체 Worktree 병렬 작업 켜 줘”, “이 프로젝트만 최대 5개로”, “이 프로젝트의 두 값을 전역 상속으로 돌려 줘”처럼 말할 수 있다. 총괄은 사람의 말에 직접 이어진 턴에서 `worktree set`을 쓴다. `args:{"scope":"global","enabled":"on"}`은 전역, `args:{"max":5}`는 자기 프로젝트다. 작업 세션과 다른 세션에서 온 이벤트는 정책을 바꾸거나 통합할 수 없다.
+
+- 총괄은 독립적으로 끝낼 수 있고 수정 범위가 겹치지 않을 때만 `task.start`에 `worktree:true`, `paths:["src/ui"]`를 준다. 순서가 필요하면 `dependsOn:[24]`로 같은 프로젝트의 선행 작업 완료를 기다린다. 동일 파일·기능, 범위가 불확실한 일, 종속 작업, 최종 검증·릴리스는 기존 직렬 방식이 기본이다.
+- Git 2.38 이상이 설치된 실행 기기에 등록된 **쓰기가 가능한 Git 원본 루트** 아래 `.worktrees/`의 AOZ 작업 브랜치에서 실행한다. 기존 읽기 폴더, 비 Git 폴더, 구형 기기는 기존 방식을 쓴다. 원본이 깨끗하지 않거나 안전 조건을 확인할 수 없으면 사유를 표시하고 대기하거나 실패로 보존한다. 저장소 밖의 변수·의존성·무시된 로컬 설정은 복사하지 않는다. **Worktree는 보안 샌드박스가 아니다.**
+- 작업자가 검증 통과를 보고하고, Git이 범위 안의 커밋과 깨끗한 작업 디렉터리를 확인해야 **통합 준비됨**이다. 이는 완료가 아니다. 승인 전에 브랜치·변경과 테스트 보고를 검토한다. `task integrate` 또는 상세 화면 버튼으로 명시적으로 요청해야 기준 브랜치에 한 건씩 통합한다. 원격 푸시는 하지 않는다. 충돌이나 검증 실패는 상태와 사유가 남고, 원본을 강제로 수정하지 않는다.
+- 중단·실패 시 생성된 디렉터리와 작업 브랜치를 보존한다. `task send`로 같은 작업을 이어 수정할 수 있다. 이미 통합하고 정리한 작업을 이어 가면 새 실행으로 취급한다. 이전 단계에서 Git이 중단됐다면 `task show`와 실행 기기의 작업 디렉터리·Git 상태를 먼저 확인한다. AOZ가 추적하지 않는 기존 Worktree는 정리하지 않는다.
+
+HTTP는 `GET/PUT /api/worktree`, `GET/PUT /api/projects/:id/worktree` (`{"enabled":true,"max":5}`, 프로젝트 값만 `null`로 상속), `POST /api/tasks/:id/integrate` (`{"head":"검토한 전체 커밋 해시"}`)를 쓴다. 작업 시작 본문에는 `worktree`, 문자열 배열 `paths`, 작업 번호 배열 `dependsOn`을 추가할 수 있다. 안전 조건과 복구 절차는 [설계 문서](docs/DESIGN.md#git-worktree)를 참고한다.
+
 ## AI에게 관리 맡기기
 
 Claude Code나 Codex 같은 에이전트에게 `aoz guide`를 읽으라고 하면 명령으로 데몬을 관리한다. 붙여 넣을 글은 **설정**에 있다.
@@ -213,7 +238,7 @@ aoz folder update game --claude-permission-mode auto
 
 등록 명령에도 `--claude-permission-mode`를 쓸 수 있다. 기기 API(`POST /api/devices/:id/call`)의 `folders.add`·`folders.update`에서는 `params.claudePermissionMode`, CLI가 사용하는 `POST /api/control`에서는 `params.claude_permission_mode`를 준다. 설정 확인은 `aoz device list`에서 한다. `full` 폴더에 `claudePermissionMode`가 없으면 `auto`다.
 
-`aoz task show <번호>`의 `requestedPermissionMode`는 실행에 넘긴 모드, `permissionMode`는 Claude가 시작할 때 보고한 모드다. `claudeLaunch`에는 실행 파일·실행 방식·작업 디렉터리·CLI가 보고한 버전이 나온다. `status: "blocked"`는 복구가 확인되지 않은 도구 거부를 뜻한다. Claude가 구조화된 거부 사유를 보내면 `permissionDenialDetails`에 표시한다. `done`은 기다림이 끝났는지, `ok`는 작업 상태가 `done`인지 나타낸다.
+`aoz task show <번호>`의 `requestedPermissionMode`는 실행에 넘긴 모드, `permissionMode`는 Claude가 시작할 때 보고한 모드다. `claudeLaunch`에는 실행 파일·실행 방식·작업 디렉터리·CLI가 보고한 버전이 나온다. `status: "blocked"`는 복구가 확인되지 않은 도구 거부 또는 아직 통합되지 않은 Worktree 결과를 뜻한다(자세한 상태는 `worktree.status`). Claude가 구조화된 거부 사유를 보내면 `permissionDenialDetails`에 표시한다. `done`은 기다림이 끝났는지, `ok`는 작업 상태가 `done`인지 나타낸다.
 
 ## 명령과 데이터
 

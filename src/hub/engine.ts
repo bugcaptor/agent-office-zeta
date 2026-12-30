@@ -14,11 +14,12 @@ import { pickFace } from './characters.ts';
 import { Fallback, type Origin } from './fallback.ts';
 import { broken, windowIn } from './failure.ts';
 import { Memory } from './memory.ts';
-import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, turn, WINDOW_BYTES, WORKER_PREFACE, type FolderView } from './prompt.ts';
+import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, type FolderView } from './prompt.ts';
 import { Quota } from './quota.ts';
 import { TaskExecution } from './task-execution.ts';
 import { TaskQueue } from './task-queue.ts';
 import type { Message, Project, RunKind, RunRow, Session, Store, Task } from './store.ts';
+import { Worktrees, type WorktreeInput } from './worktrees.ts';
 
 /** 사람이나 작업 결과 없이 조회만 이어지는 턴의 상한 */
 const MAX_READ_TURNS = 8;
@@ -35,6 +36,7 @@ export type BusEvent =
   | { type: 'delta'; projectId: string; runId: string; at: number; text: string }
   | { type: 'chat-model'; projectId: string; runId: string; reported: ReportedModel }
   | { type: 'task'; projectId: string; id: number }
+  | { type: 'worktree-policy'; projectId?: string }
   | { type: 'usage'; projectId: string }
   | { type: 'devices' }
   | { type: 'load'; loads: Record<string, Load | null> };
@@ -59,6 +61,7 @@ export class Engine {
   readonly fallback: Fallback;
   readonly taskExecution: TaskExecution;
   readonly taskQueue: TaskQueue;
+  readonly worktrees: Worktrees;
   private store: Store;
   private devices: Devices;
   private live = new Map<string, Live>();
@@ -84,9 +87,13 @@ export class Engine {
     this.fallback = new Fallback(store, devices, this.quota);
     this.taskExecution = new TaskExecution(store, devices, this.fallback);
     this.taskQueue = new TaskQueue(store);
+    this.worktrees = new Worktrees(store, devices, () => this.pumpAll());
     this.fallback.onReady = (projectId) => this.pump(projectId);
     this.quota.onChange = this.fallback.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
-    devices.onEvent = (_device, runId, seq, event) => this.onEvent(runId, seq, event);
+    devices.onEvent = (device, runId, seq, event) => {
+      const r = this.store.runRow(runId);
+      if (r && (!r.meta.worktree || r.device_id === device)) this.onEvent(runId, seq, event);
+    };
     devices.onOnline = (deviceId) => this.resume(deviceId);
   }
 
@@ -94,7 +101,11 @@ export class Engine {
     this.quota.load();
     this.resume(this.devices.local.id);
     // 잠들었다 깨어도 벽시계로 다시 본다. 때가 된 작업이 없으면 아무것도 읽지 않는다.
-    this.timer = setInterval(() => { this.compactIdle(); this.wake(); }, 20_000);
+    this.timer = setInterval(() => {
+      this.compactIdle(); this.wake();
+      // Retry lost/timed-out Git probes without requiring a new chat turn.
+      for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT t.project_id FROM tasks t JOIN task_log l ON l.task_id=t.id AND l.kind='worktree' WHERE t.status='queued'`)) this.pump(p.project_id);
+    }, 20_000);
   }
   stop(): void { if (this.timer) clearInterval(this.timer); }
   pause(): void { this.paused = true; this.stop(); }
@@ -105,7 +116,11 @@ export class Engine {
   /** 기기가 (다시) 붙었다. 돌던 실행의 놓친 이벤트를 받고, 기다리던 일을 시작한다. */
   private resume(deviceId: string): void {
     this.quota.reconnect(deviceId);
-    for (const r of this.store.all<RunRow>(`SELECT * FROM runs WHERE status='running' AND device_id=?`, deviceId)) this.devices.replay(deviceId, r.id, this.live.get(r.id)?.seq ?? r.seq);
+    this.worktrees.reset(deviceId);
+    for (const r of this.store.all<RunRow>(`SELECT * FROM runs WHERE status='running' AND device_id=?`, deviceId)) {
+      if (r.meta.worktree && r.meta.stopRequested) void this.devices.call(deviceId, 'run.stop', { runId: r.id }).catch(() => {});
+      this.devices.replay(deviceId, r.id, this.live.get(r.id)?.seq ?? r.seq);
+    }
     for (const p of this.store.all<Project>('SELECT * FROM projects WHERE archived=0')) { this.tick(p.id); this.pump(p.id); }
   }
 
@@ -245,7 +260,10 @@ export class Engine {
     this.emit({ type: 'usage', projectId: pid });
     this.devices.call(deviceId, 'run.start', { ...spec, runId }).catch((e) => {
       // 연결이 막 끊겼다면 기기가 받았을 수도 있다. 다시 붙으면 replay가 가려 준다.
-      if (this.devices.online(deviceId)) this.onEvent(runId, 1, { t: 'end', ok: false, text: '', error: errorText(e) });
+      if (this.devices.online(deviceId)) {
+        if (spec.worktree && (e.status === 504 || e.status === 503)) this.devices.replay(deviceId, runId, this.live.get(runId)?.seq ?? 0);
+        else this.onEvent(runId, 1, { t: 'end', ok: false, text: '', error: errorText(e) });
+      }
     });
   }
 
@@ -264,7 +282,11 @@ export class Engine {
         if (run.kind === 'chat' || run.kind === 'event') this.emit({ type: 'delta', projectId: run.project_id, runId, at: live.text.length - e.delta.length, text: e.delta });
         return;
       }
-      if (e.t === 'permission') {
+      if (e.t === 'worktree') {
+        if (run.task_id !== null && run.meta.worktree?.key === e.worktree.key && run.meta.worktree.repo === e.worktree.repo) {
+          this.store.tx(() => { this.worktrees.event(run.task_id!, e.worktree); this.store.update('runs', { id: runId }, { seq }); });
+        }
+      } else if (e.t === 'permission') {
         const { folderAccess, requestedPermissionMode, executable, launcher, launchCwd } = e;
         this.store.update('runs', { id: runId }, { meta: { ...run.meta, folderAccess, requestedPermissionMode, executable, launcher, launchCwd }, seq });
       } else if (e.t === 'session') {
@@ -355,12 +377,18 @@ export class Engine {
   }
 
   private finish(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
+    if (run.meta.worktree && run.meta.stopRequested) e = { ...e, ok: false, error: '중단됨' };
     if (e.permissionDenials?.length) run.meta = { ...run.meta, permissionDenials: e.permissionDenials };
-    this.store.update('runs', { id: run.id }, { status: e.ok ? 'done' : 'failed', ended_at: Date.now(), error: e.error, seq: live.seq,
+    const endRun = () => this.store.update('runs', { id: run.id }, { status: e.ok ? 'done' : 'failed', ended_at: Date.now(), error: e.error, seq: live.seq,
       ...(e.permissionDenials?.length ? { meta: run.meta } : {}) });
-    if (run.task_id !== null) this.finishTask(run, live, e);
-    else if (run.kind === 'compact') this.finishCompact(run, e);
-    else if (run.kind !== 'image') this.finishTurn(run, live, e);
+    if (run.task_id !== null) {
+      const report = this.store.tx(() => { endRun(); return this.finishTask(run, live, e); });
+      report?.();
+    } else {
+      endRun();
+      if (run.kind === 'compact') this.finishCompact(run, e);
+      else if (run.kind !== 'image') this.finishTurn(run, live, e);
+    }
     this.live.delete(run.id);
     void this.ack(run);
     this.emit({ type: 'project', id: run.project_id });
@@ -368,6 +396,7 @@ export class Engine {
     this.tick(run.project_id);
     this.pump(run.project_id);
     if (run.kind === 'task' || run.kind === 'image') { this.quota.ended(this.store.runRow(run.id)!); this.wake(); }
+    if (run.kind === 'task') queueMicrotask(() => this.pumpAll());
   }
 
   private finishTurn(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
@@ -553,18 +582,23 @@ export class Engine {
     return t;
   }
 
-  startTask(pid: string, a: { folder: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string }, hops = 0): number {
+  startTask(pid: string, a: { folder: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string } & WorktreeInput, hops = 0): number {
     const p = this.store.project(pid)!, folder = this.store.folders(pid).find((f) => f.label === a.folder);
     if (!folder) throw new HttpError(400, `no linked folder "${a.folder}"; linked: ${this.store.folders(pid).map((f) => f.label).join(', ') || 'none'}`);
     if (!String(a.instructions ?? '').trim()) throw new HttpError(400, 'instructions are empty');
     const backend: BackendId = a.backend ? backendId(a.backend) : p.work_backend, base = this.fallback.brain(p, backend), named = a.model ?? null;
     const model = named ?? base.model, effort = a.effort ?? (named === null ? base.effort : backend === p.work_backend ? p.work_effort : null);
-    const tid = this.store.insert('tasks', {
-      project_id: pid, device_id: folder.device_id, folder_id: folder.folder_id, label: folder.label, title: clip(String(a.title || a.instructions).split('\n')[0], 120),
-      backend, model, effort, status: 'queued', next_prompt: String(a.instructions), character_id: pickFace(this.store, pid), created_at: Date.now(), updated_at: Date.now(),
+    const worktree = this.worktrees.prepare(pid, a);
+    const tid = this.store.tx(() => {
+      const tid = this.store.insert('tasks', {
+        project_id: pid, device_id: folder.device_id, folder_id: folder.folder_id, label: folder.label, title: clip(String(a.title || a.instructions).split('\n')[0], 120),
+        backend, model, effort, status: 'queued', next_prompt: String(a.instructions), character_id: pickFace(this.store, pid), created_at: Date.now(), updated_at: Date.now(),
+      });
+      if (worktree) this.worktrees.save(tid, worktree);
+      this.logTask(tid, 'origin', JSON.stringify({ backend, model, effort, explicit: !!(a.backend || a.model), preset: named === null && base.preset } satisfies Origin));
+      this.logTask(tid, 'user', String(a.instructions));
+      return tid;
     });
-    this.logTask(tid, 'origin', JSON.stringify({ backend, model, effort, explicit: !!(a.backend || a.model), preset: named === null && base.preset } satisfies Origin));
-    this.logTask(tid, 'user', String(a.instructions));
     this.chains.set(tid, { ...START, hops });
     this.pump(pid);
     this.emit({ type: 'task', projectId: pid, id: tid });
@@ -578,10 +612,13 @@ export class Engine {
 
   private feed(tid: number, kind: 'user' | 'host', text: string, chain: Chain): void {
     const t = this.store.task(tid)!, old = this.chains.get(tid) ?? START;
-    this.logTask(tid, kind, text);
+    this.store.tx(() => {
+      this.worktrees.beforeFeed(t);
+      this.logTask(tid, kind, text);
+      // 도는 중이면 이번 실행이 끝난 뒤 이어서 보낸다.
+      this.store.update('tasks', { id: t.id }, { next_prompt: t.next_prompt ? `${t.next_prompt}\n\n${text}` : text, updated_at: Date.now(), ...(t.status === 'running' ? {} : { status: 'queued' }), ...(t.character_id ? {} : { character_id: pickFace(this.store, t.project_id) }) });
+    });
     this.chains.set(tid, { depth: Math.max(old.depth, chain.depth), hops: Math.max(old.hops, chain.hops), person: false });
-    // 도는 중이면 이번 실행이 끝난 뒤 이어서 보낸다.
-    this.store.update('tasks', { id: t.id }, { next_prompt: t.next_prompt ? `${t.next_prompt}\n\n${text}` : text, updated_at: Date.now(), ...(t.status === 'running' ? {} : { status: 'queued' }), ...(t.character_id ? {} : { character_id: pickFace(this.store, t.project_id) }) });
     this.pump(t.project_id);
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
   }
@@ -590,14 +627,18 @@ export class Engine {
     this.store.tx(() => {
       const now = this.store.task(t.id);
       if (!now) throw new HttpError(404, '없는 작업입니다');
+      this.worktrees.stop(now);
       this.store.update('tasks', { id: t.id }, { next_prompt: null, ...(now.status === 'queued' ? { status: 'stopped', updated_at: Date.now() } : {}) });
       if (now.status === 'queued') this.taskQueue.clear(t.id);
+      const active = this.store.one<RunRow>(`SELECT * FROM runs WHERE task_id=? AND status='running'`, t.id);
+      if (active?.meta.worktree) this.store.update('runs', { id: active.id }, { meta: { ...active.meta, stopRequested: true } });
     });
     this.quota.clear(t.id);
     this.fallback.done(t.id);
     const run = this.store.one<RunRow>(`SELECT * FROM runs WHERE task_id=? AND status='running'`, t.id);
-    if (run) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
+    if (run && (!run.meta.worktree || this.devices.online(run.device_id))) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
+    this.pumpAll();
   }
 
   async changeTaskExecution(id: number, args: Parameters<TaskExecution['prepare']>[1]): Promise<Task> {
@@ -625,6 +666,17 @@ export class Engine {
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
   }
   setQuota(p: { hold?: unknown; reserve?: unknown }): ReturnType<Quota['set']> { const now = this.quota.set(p); this.pumpAll(); return now; }
+  setWorktreePolicy(pid: string | undefined, patch: unknown) {
+    const v = this.worktrees.set(pid, patch);
+    this.emit({ type: 'worktree-policy', projectId: pid });
+    this.pumpAll();
+    return v;
+  }
+  async integrateWorktree(t: Task, expectedHead: unknown) {
+    const v = await this.worktrees.integrate(t, () => this.emit({ type: 'task', projectId: t.project_id, id: t.id }), expectedHead);
+    // Return the integration result to the caller; do not start a model merely because Git finished.
+    return v;
+  }
   /** 사람이 이 작업을 다른 서비스로 옮기게 했다. 폴더가 비어 있으면 바로 시작한다. */
   async approveSwitch(t: Task, b: unknown): Promise<void> {
     await this.fallback.approve(t.id, b);
@@ -636,15 +688,20 @@ export class Engine {
   private wake(): void { for (const pid of this.quota.waiting()) this.pump(pid); }
   private pumpAll(): void { for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT project_id FROM tasks WHERE status='queued'`)) this.pump(p.project_id); }
 
-  /** 줄 선 작업을 시작한다. 쓰기가 되는 폴더에서는 한 번에 하나만 돌고, 사용량을 기다리는 작업은 폴더를 잡지 않는다. */
+  /** Assign from the existing queue; only a dispatched run reserves an execution slot. */
   private pump(pid: string): void {
     if (this.paused) return;
-    const busy = (t: Task, access: string | undefined) => access !== 'read' && !!this.store.one(`SELECT 1 FROM tasks WHERE status='running' AND device_id=? AND folder_id=?`, t.device_id, t.folder_id);
     for (const { id: tid } of this.taskQueue.list(pid)) {
       const queued = this.store.task(tid);
       if (queued?.status !== 'queued' || !queued.next_prompt || !this.devices.online(queued.device_id)) continue;
       const device = this.devices.get(queued.device_id), access = device?.folders.find((f) => f.id === queued.folder_id)?.access;
-      if (busy(queued, access)) { this.quota.lapse(tid); continue; }
+      const plan = this.worktrees.plan(queued, device);
+      const hold = plan.waiting ?? this.worktrees.busy(queued, plan, access);
+      if (hold) {
+        this.quota.lapse(tid);
+        if (this.worktrees.noteWait(queued, hold)) this.emit({ type: 'task', projectId: pid, id: tid });
+        continue;
+      }
       if (!this.fallback.vet(queued)) continue;
       let t = this.store.task(tid)!;
       let config = this.store.taskConfig(t.id);
@@ -661,19 +718,22 @@ export class Engine {
       const spec = this.store.tx((): Omit<RunSpec, 'runId'> | null => {
         const now = this.store.task(t.id);
         if (now?.status !== 'queued' || !now.next_prompt || now.backend !== t.backend || now.model !== t.model || now.effort !== t.effort ||
-          this.store.taskConfig(t.id)?.id !== config?.id || busy(now, access) || this.store.one(`SELECT 1 FROM runs WHERE task_id=? AND status='running'`, t.id)) return null;
+          this.store.taskConfig(t.id)?.id !== config?.id || this.worktrees.busy(now, plan, access) || this.store.one(`SELECT 1 FROM runs WHERE task_id=? AND status='running'`, t.id)) return null;
         const last = this.store.one<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', t.id);
         const before = last && !now.native_id ? earlierWork(this.store, t.id, now.next_prompt, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES) : '';
         const edit = config && JSON.parse(config.body);
         const preserveSession = !!now.native_id && edit?.resumed === true && edit.to.backend === now.backend && edit.to.model === now.model;
         this.store.update('tasks', { id: t.id, status: 'queued' }, { status: 'running', next_prompt: null, updated_at: Date.now() });
         this.taskQueue.clear(t.id);
+        this.worktrees.begin(now, plan);
         this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
-          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession } });
-        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, system: WORKER_PREFACE, prompt: now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}` };
+          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, repo: plan.repo, folderPath: plan.folderPath } });
+        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, worktree: plan.spec, system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
+          prompt: `${plan.spec ? `Expected edit scope (repo-relative): ${JSON.stringify(plan.spec.paths)}\n\n` : ''}${now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}`}` };
       });
       if (!spec) continue;
       this.chains.delete(t.id);
+      this.worktrees.forget(t);
       this.launchRun(runId, pid, t.device_id, spec);
       this.fallback.done(t.id);
       this.quota.clear(t.id);
@@ -681,7 +741,7 @@ export class Engine {
     }
   }
 
-  private finishTask(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
+  private finishTask(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): (() => void) | undefined {
     const t = this.store.task(run.task_id!)!;
     this.flushTaskText(t.id, live);
     if (e.error) this.logTask(t.id, 'error', e.error);
@@ -694,13 +754,22 @@ export class Engine {
       this.store.update('tasks', { id: t.id }, { status: 'queued', native_id: null, next_prompt: t.next_prompt ? `${run.meta.given}\n\n${t.next_prompt}` : run.meta.given, updated_at: Date.now() });
       return;
     }
-    const stopped = e.error === '중단됨', status = e.ok ? 'done' : stopped ? 'stopped' : e.blocked ? 'blocked' : 'failed', reply = parseReply(e.text), result = reply.body || e.error || '';
+    const stopped = e.error === '중단됨', reply = parseReply(e.text), result = reply.body || e.error || '';
+    const verification = run.meta.worktree ? reply.actions.filter((a) => a.do === 'worktree.verify') : [];
+    const actions = run.meta.worktree ? reply.actions.filter((a) => a.do !== 'worktree.verify') : reply.actions;
+    const verified = verification.length === 1 && verification[0].passed === true;
+    const worktree = run.meta.worktree ? this.worktrees.finish(t.id, e.ok, stopped, verified, e.error) : null;
+    const status: Task['status'] = stopped ? 'stopped' : e.blocked ? 'blocked' : !e.ok || worktree === 'failed' ? 'failed' : worktree ? 'blocked' : 'done';
     if (why && run.meta.preserveSession) this.logTask(t.id, 'note', '기존 세션을 이어 갈 수 없어 변경한 설정으로 새 세션을 열거나 과거 기록을 다시 보내지 않았습니다.');
     this.store.update('tasks', { id: t.id }, { status: t.next_prompt ? 'queued' : status, native_id: why ? (run.meta.preserveSession ? t.native_id : null) : run.native_id ?? t.native_id, model: t.model ?? run.model, result, updated_at: Date.now() });
     const chain: Chain = run.meta.chain ?? START, asked = this.fallback.requested(t.id), moved = asked && asked.backend !== run.backend ? `\n\n(host: ran on ${[run.backend, run.model].filter(Boolean).join(' ')} instead of ${[asked.backend, asked.model].filter(Boolean).join(' ')}, as the person allowed, because the subscription was short)` : '';
-    const report = (note = ''): void => this.reportTask(run, e, status, result, chain, note + moved);
-    if (e.ok && reply.actions.length + reply.errors.length) void this.actTask(t.id, reply.actions, reply.errors, chain).then((note) => { if (note !== null) report(note); }).catch((err) => log('작업 명령 처리 실패:', err));
-    else report();
+    const w = worktree ? this.worktrees.view(t.id) : null;
+    const isolated = w ? `\n\n(host: Worktree ${w.status}${w.branch ? ` on ${w.branch}` : ''}${w.reason ? ` — ${w.reason}` : ''}. ${w.status === 'ready' ? 'Not integrated. Verify the report/tests and get explicit user approval before task integrate.' : 'Not integrated; the task checkout is preserved if created.'})` : '';
+    const report = (note = ''): void => this.reportTask(run, e, status, result, chain, note + moved + isolated);
+    return () => {
+      if (e.ok && actions.length + reply.errors.length) void this.actTask(t.id, actions, reply.errors, chain).then((note) => { if (note !== null) report(note); }).catch((err) => log('작업 명령 처리 실패:', err));
+      else report();
+    };
   }
 
   /** 작업 세션이 부른 데몬 명령. 돌려줄 결과가 있으면 같은 세션을 이어 돌리고 null을, 없으면 보고에 덧붙일 말을 돌려준다. */
