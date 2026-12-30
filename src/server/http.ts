@@ -90,6 +90,8 @@ export class HttpHub {
   /** 이벤트를 받는 화면. 값은 LAN 브라우저의 id */
   private streams = new Map<ServerResponse, string | null>();
   private measuring = false;
+  private requests = 0;
+  inFlight(): boolean { return this.requests > 0; }
   private timers: NodeJS.Timeout[] = [];
 
   constructor(parts: Parts, port: number) {
@@ -106,10 +108,15 @@ export class HttpHub {
 
   // ── 열기
 
-  async listen(): Promise<void> {
+  async listen(localOnly = false): Promise<void> {
+    if (localOnly) for (const file of Object.values(VENDOR)) readFileSync(join(ROOT, 'node_modules', file));
     await this.bind('127.0.0.1');
     await this.bind('::1').catch(() => {}); // IPv6가 꺼진 컴퓨터
-    this.repo = await cloneUrl();
+    if (!localOnly) await this.openNetwork();
+  }
+
+  async openNetwork(): Promise<void> {
+    if (!this.p.device.updates?.managed) this.repo = await cloneUrl();
     if (this.tail.open) await this.follow();
     await this.followLan();
     // Tailscale을 나중에 켜거나 LAN 주소가 바뀌어도 따라간다.
@@ -229,6 +236,7 @@ export class HttpHub {
       const url = new URL(req.url ?? '/', 'http://x'), device = String(req.headers['x-aoz-device'] ?? ''), token = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
       socket.on('error', () => {});
       if (url.pathname !== '/device') return refuse(404);
+      if (this.p.device.updates?.held) return refuse(503);
       const lan = this.viaLan(req);
       if (!this.access.hostAllowed(req.headers.host, req.socket.remoteAddress ?? '', lan) || (lan && !('encrypted' in req.socket))) return refuse(403);
       // 페어링 때 받은 토큰이 곧 신원이다. 태그가 붙은 서버도 기기로 붙을 수 있다.
@@ -273,9 +281,15 @@ export class HttpHub {
   private async serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
     for (const [k, v] of Object.entries(HEADERS)) res.setHeader(k, v);
     const url = new URL(req.url ?? '/', 'http://x'), method = req.method ?? 'GET';
+    let counted = false;
     try {
       const peer = req.socket.remoteAddress ?? '', lan = this.viaLan(req), page = method === 'GET' && !url.pathname.startsWith('/api/') && !extname(url.pathname);
       if (!this.access.hostAllowed(req.headers.host, peer, lan)) throw new HttpError(403, '허용되지 않은 주소입니다');
+      const updates = this.p.device.updates;
+      if (updates?.managed && method === 'GET' && url.pathname === '/api/update/health' && isLoopback(peer))
+        return this.reply(res, { pid: process.pid, version: VERSION, ready: updates.healthReady && updates.held });
+      if (updates?.held) throw new HttpError(503, '관리형 데몬이 시작 또는 재시작 중입니다');
+      if (updates?.managed && (url.pathname.startsWith('/api/') || url.pathname === '/pair')) { this.requests++; counted = true; }
       // LAN에서는 암호화하지 않은 요청을 받지 않는다. 화면 주소만 https로 옮겨 준다.
       if (lan && !('encrypted' in req.socket)) {
         if (!page) throw new HttpError(403, 'https로 접속하세요');
@@ -323,7 +337,7 @@ export class HttpHub {
       if (status === 500) log(`${method} ${url.pathname}:`, e);
       if (!res.headersSent) { res.statusCode = status; res.setHeader('content-type', 'application/json; charset=utf-8'); res.setHeader('connection', 'close'); }
       res.end(JSON.stringify({ error: errorText(e) }));
-    }
+    } finally { if (counted) this.requests--; }
   }
 
   private move(res: ServerResponse, location: string): void { res.writeHead(307, { location, 'cache-control': 'no-store' }); res.end(); }
@@ -489,6 +503,21 @@ export class HttpHub {
     // aoz 명령
     on('POST', '/control', async (req) => { const b = await json(req); return c.run(String(b.op), b.params ?? {}, c.caller(b.run)); });
 
+    // Updates are not Control ops or general device RPCs. A paired worker can only be asked to check.
+    on('GET', '/update', () => device.updates?.view ?? null);
+    on('POST', '/update', async (req) => {
+      const b = await json(req, 4096);
+      if (b.action !== 'check' && (!isLoopback(req.socket.remoteAddress ?? '') || req.headers['x-aoz-run']))
+        throw new HttpError(403, '업데이트는 기기의 localhost에서 관리자가 승인해야 합니다');
+      return device.updates?.request(b);
+    });
+    on('POST', '/devices/:id/update-check', async (req, [did]) => {
+      const b = await json(req, 256);
+      if (Array.isArray(b) || Object.keys(b).length) throw new HttpError(400, '기기 업데이트 확인은 인자를 받지 않습니다');
+      const d = devices.get(did);
+      if (!d?.update?.managed) throw new HttpError(409, '확인 기능을 지원하는 관리형 기기가 아닙니다');
+      return devices.call(did, 'update.check', {});
+    });
     // 기기
     on('POST', '/devices/:id/call', async (req, [did]) => {
       const b = await json(req);

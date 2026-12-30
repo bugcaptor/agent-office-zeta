@@ -28,15 +28,9 @@ macOS와 Windows에서 써 왔다. Linux에서는 아직 실제로 설치해 돌
 
 데몬은 받은 폴더에서 그대로 실행되므로 설치한 뒤에 폴더를 옮기거나 지우지 않는다. Linux에서 로그아웃한 뒤에도 켜 두려면 `loginctl enable-linger`가 필요하다.
 
-업데이트는 컴퓨터마다 새로 받고 스크립트를 다시 실행한다. 대화, 폴더, 기기 연결은 그대로 남는다. 허브와 버전이 다른 기기는 **기기** 화면에 표시된다.
+**기기** 화면이나 `aoz status`에서 각 기기의 현재 버전을 볼 수 있다. 기존 Git 체크아웃과 로그인 서비스에는 자체 업데이트를 적용하지 않는다. 수동으로 바꿀 때는 각 컴퓨터에서 작업을 끝내고 로컬 수정 사항을 보존한 뒤, 출처와 내용을 직접 확인한 Git 참조를 선택하고 설치 스크립트를 다시 실행한다. 개발 브랜치의 HEAD나 `package.json` 버전은 공식 안정 릴리스가 아니다.
 
-```sh
-git -C ~/agent-office-zeta pull && sh ~/agent-office-zeta/install.sh
-```
-
-```powershell
-git -C "$HOME\agent-office-zeta" pull --no-rebase --ff-only; powershell -ExecutionPolicy Bypass -File "$HOME\agent-office-zeta\install.ps1"
-```
+macOS·Linux의 별도 관리형 설치는 서명된 안정 릴리스를 확인하고 유휴 시 교체할 수 있다. `aoz update --help`와 [관리형 업데이트·릴리스 절차](docs/UPDATE.md)를 참고한다. 기존 설치의 자동 전환, Windows 자체 업데이트, 원격 기기 강제 적용은 지원하지 않는다. 자동 적용은 기본 꺼짐이며 공식 서명 릴리스 보관함을 별도로 준비해야 한다.
 
 지우려면 `aoz uninstall`과 `npm rm -g agent-office-zeta`를 실행하고 받은 폴더를 지운다. 대화와 기억은 `~/.agent-office-zeta`에 남는다. 등록하지 않고 써 보려면 폴더에서 `npm ci --omit=dev`를 실행한 뒤 `node bin/aoz.mjs serve`를 실행하고 `http://localhost:7790`을 연다.
 

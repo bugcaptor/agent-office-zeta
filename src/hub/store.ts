@@ -83,13 +83,22 @@ CREATE TABLE devices(id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, info TEXT NO
 const JSON_COLUMNS = new Set(['meta', 'seen', 'info']);
 
 export class Store {
-  readonly db: DatabaseSync;
+  private handle: DatabaseSync;
+  get db(): DatabaseSync { return this.handle; }
 
-  constructor(file = join(dataDir(), 'aoz.db')) {
-    if (file !== ':memory:') mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;');
+  constructor(file = join(dataDir(), 'aoz.db'), opts: { readOnly?: boolean; epoch?: number } = {}) {
+    const existing = file !== ':memory:' && existsSync(file);
+    if (!opts.readOnly && file !== ':memory:') mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+    this.handle = new DatabaseSync(file, { readOnly: opts.readOnly ?? false });
+    this.db.exec('PRAGMA busy_timeout=5000;');
     const { user_version } = this.db.prepare('PRAGMA user_version').get() as any;
+    if (opts.epoch !== undefined && (opts.readOnly || existing) && user_version !== opts.epoch) {
+      this.handle.close();
+      throw new Error('관리형 업데이트가 지원하지 않는 데이터 스키마입니다');
+    }
+    if (opts.readOnly) return;
+    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;');
+    if (opts.epoch !== undefined && existing) return; // existing managed data never migrates in v1
     if (user_version === 0) this.tx(() => { this.db.exec(SCHEMA); this.db.exec('PRAGMA user_version=4'); });
     if (user_version === 1) this.shareCharacters(file);
     if (user_version === 1 || user_version === 2) this.tx(() => { this.db.exec(BROWSERS); this.db.exec('PRAGMA user_version=3'); });
@@ -156,6 +165,11 @@ export class Store {
 
   addMessage(m: { project_id: string; role: Role; body: string; meta?: unknown; state?: number }): number {
     return this.insert('messages', { meta: {}, state: 1, ...m, created_at: Date.now() });
+  }
+  openManaged(file: string, epoch: number): void {
+    const live = new Store(file, { epoch });
+    this.handle.close();
+    this.handle = live.handle;
   }
   close(): void { this.db.close(); }
 }

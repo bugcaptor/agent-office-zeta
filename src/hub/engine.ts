@@ -58,6 +58,7 @@ export class Engine {
   /** 모델의 문맥 한도 */
   private windows = new Map<string, number | null>();
   private timer: NodeJS.Timeout | null = null;
+  private paused = false;
   /** 줄 선 작업이 다음 실행에 물려줄 것 */
   private chains = new Map<number, Chain>();
   /** 세션이 부른 데몬 명령. Control이 채운다. */
@@ -76,6 +77,7 @@ export class Engine {
     this.timer = setInterval(() => this.compactIdle(), 20_000);
   }
   stop(): void { if (this.timer) clearInterval(this.timer); }
+  pause(): void { this.paused = true; this.stop(); }
 
   private emit(e: BusEvent): void { this.bus.emit('event', e); }
   memory(projectId: string): Memory { return new Memory(join(dataDir(), 'projects', projectId, 'memory')); }
@@ -167,6 +169,7 @@ export class Engine {
   }
 
   tick(projectId: string): void {
+    if (this.paused) return;
     const project = this.store.project(projectId);
     if (!project || project.archived || this.conversationRun(projectId)) return;
     const inputs = this.store.all<Message>('SELECT * FROM messages WHERE project_id=? AND state=0 ORDER BY id', projectId);
@@ -342,6 +345,7 @@ export class Engine {
   // ── 요약
 
   private compactIdle(): void {
+    if (this.paused) return;
     for (const p of this.store.all<Project>('SELECT * FROM projects WHERE archived=0')) {
       const s = this.store.session(p.id);
       if (this.usable(p, s) && this.devices.online(p.device_id) && !this.conversationRun(p.id) && compactDue(this.state(p, s))) this.compact(p.id);
@@ -522,6 +526,7 @@ export class Engine {
 
   /** 줄 선 작업을 시작한다. 쓰기가 되는 폴더에서는 한 번에 하나만 돈다. */
   private pump(pid: string): void {
+    if (this.paused) return;
     for (const t of this.store.all<Task>(`SELECT * FROM tasks WHERE project_id=? AND status='queued' ORDER BY id`, pid)) {
       if (!this.devices.online(t.device_id)) continue;
       const device = this.devices.get(t.device_id), access = device?.folders.find((f) => f.id === t.folder_id)?.access;
