@@ -81,6 +81,23 @@ test('데몬 두 대: 페어링, 원격 작업, 끊김과 재접속, 멈추기',
   const u = await hub('GET', `/usage?project=${pid}`);
   assert.ok(Math.abs(u.total.cost - 0.02) < 1e-9, `세션마다 누적 비용의 차이만 센다: ${u.total.cost}`);
 
+  const update = (params: object) => hub('POST', `/devices/${d.id}/call`, { method: 'folders.update', params: { id: folder.id, ...params } });
+  const readMode = async (tid: number, access: string, mode: string) => {
+    const { task } = await hub('GET', `/tasks/${tid}`);
+    assert.deepEqual([task.status, task.folderAccess, task.requestedPermissionMode, task.permissionMode], ['done', access, mode, mode]);
+  };
+  await assert.rejects(update({ claudePermissionMode: 'bypassPermissions' }), /400.*full/);
+  assert.equal((await update({ access: 'full' })).claudePermissionMode, undefined);
+  const { id: full } = await hub('POST', `/projects/${pid}/tasks`, { folder: 'repo', instructions: 'full 기본값' });
+  await waitFor(async () => (await hub('GET', `/tasks/${full}`)).task.status === 'done', '원격 full');
+  await readMode(full, 'full', 'auto');
+  assert.equal((await update({ claudePermissionMode: 'bypassPermissions' })).claudePermissionMode, 'bypassPermissions');
+  const publishedMode = async () => (await hub('GET', '/state')).devices.find((x: any) => x.id === d.id).folders.find((f: any) => f.id === folder.id).claudePermissionMode;
+  await waitFor(async () => await publishedMode() === 'bypassPermissions', '원격 권한 설정 동기화');
+  await hub('POST', `/tasks/${full}/send`, { text: '원격에서 권한 변경 후 재개' });
+  await waitFor(async () => (await hub('GET', `/tasks/${full}`)).task.status === 'done', '원격 재개');
+  await readMode(full, 'full', 'bypassPermissions');
+
   const { id: t2 } = await hub('POST', `/projects/${pid}/tasks`, { folder: 'repo', instructions: '느리게' });
   await waitFor(async () => (await hub('GET', `/tasks/${t2}`)).task.native_id === null && (await hub('GET', `/tasks/${t2}`)).task.status === 'running', '실행');
   await checkTaskMachine(t2, 'running');
@@ -109,6 +126,8 @@ test('데몬 두 대: 페어링, 원격 작업, 끊김과 재접속, 멈추기',
   await waitFor(async () => (await hub('GET', `/tasks/${t3}`)).task.status === 'failed', '끊긴 작업 정리');
   await waitFor(async () => (await hub('GET', `/tasks/${t4}`)).task.status === 'done', '기다리던 작업');
   await checkTaskMachine(t3, 'failed');
+  assert.equal(await publishedMode(), 'bypassPermissions', '기기 재시작 후에도 설정 전달');
+  await readMode(t4, 'full', 'bypassPermissions');
   const lives = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   assert.deepEqual([lives(orphan.pid), lives(own.pid!)], [false, true]);
   assert.deepEqual(readdirSync(kids).filter((f) => f.endsWith('.json')), []);
@@ -141,6 +160,14 @@ test('데몬 두 대: 페어링, 원격 작업, 끊김과 재접속, 멈추기',
   const refused = run(['project', 'delete', '원격']);
   assert.ok(refused.status === 1 && refused.stderr.includes('--confirmed') && !refused.stdout);
   assert.ok(run(['task', 'start', '--help']).stdout.includes('--instructions'));
+  assert.match(run(['folder', 'update', '--help']).stdout, /--claude-permission-mode/);
+  const choice = ['folder', 'update', folder.id, '--claude-permission-mode', 'bypassPermissions'];
+  assert.match(run(choice).stderr, /--confirmed/);
+  assert.equal(run([...choice, '--confirmed']).json().claudePermissionMode, 'bypassPermissions');
+  assert.equal(run(['folder', 'update', folder.id, '--claude-permission-mode', 'auto']).json().claudePermissionMode, 'auto');
+  const localFolder = join(home, 'local-full');
+  mkdirSync(localFolder);
+  assert.equal(run(['folder', 'add', localFolder, '--access', 'full', '--claude-permission-mode', 'bypassPermissions', '--confirmed']).json().claudePermissionMode, 'bypassPermissions');
   assert.ok(run(['guide'], { AOZ_HOME: join(home, 'none') }).stdout.includes('project create'));
   assert.ok(run(['project', 'list'], { AOZ_RUN: 'run_x' }).stderr.includes('aoz 블록'));
 

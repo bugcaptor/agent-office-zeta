@@ -8,7 +8,9 @@ export type Access = 'read' | 'work' | 'full';
 export const isAccess = (v: unknown): v is Access => v === 'read' || v === 'work' || v === 'full';
 /** 저장된 값이 없거나 이 버전이 모르면 읽기보다 넓게 허용하지 않는다. */
 export const effectiveAccess = (v: unknown): Access => isAccess(v) ? v : 'read';
-export type ClaudePermissionMode = 'bypassPermissions' | 'auto' | 'dontAsk';
+export type ClaudeFullPermissionMode = 'auto' | 'bypassPermissions';
+export const isClaudeFullPermissionMode = (v: unknown): v is ClaudeFullPermissionMode => v === 'auto' || v === 'bypassPermissions';
+export type ClaudePermissionMode = ClaudeFullPermissionMode | 'dontAsk';
 export interface PermissionDenial { tool: string; category?: string; source?: string; reason?: string; refusedBy?: string }
 
 export interface RunSpec {
@@ -82,6 +84,6 @@ export interface Parser {
 export interface Adapter {
   id: CliId;
   label: string;
-  launch(spec: RunSpec, ctx: { access: Access; systemFile: string | null; newSession: string }): Launch;
+  launch(spec: RunSpec, ctx: { access: Access; claudePermissionMode?: ClaudeFullPermissionMode; systemFile: string | null; newSession: string }): Launch;
   parser(spec: RunSpec, newSession: string, access: Access): Parser;
 }

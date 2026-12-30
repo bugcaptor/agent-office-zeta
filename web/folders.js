@@ -2,13 +2,22 @@ import { ACCESS, device, Dialog, Field, html, Icon, useBusy, useEffect, useRef, 
 
 const same = (s) => s.normalize('NFC').toLowerCase();
 const fine = () => matchMedia('(pointer: fine)').matches;
-const HINT = { full: '모든 명령을 묻지 않고 실행합니다. 폴더 밖도 바꿀 수 있습니다.', read: '파일을 고치지 못합니다.', work: '폴더 안을 고칩니다. 위험한 명령은 각 CLI가 막지만 Pi에는 막는 장치가 없습니다.' };
+const HINT = { full: '폴더 밖도 바꿀 수 있습니다. Claude는 기본적으로 자동 판단을 사용합니다.', read: '파일을 고치지 못합니다.', work: '폴더 안을 고칩니다. 위험한 명령은 각 CLI가 막지만 Pi에는 막는 장치가 없습니다.' };
+export const CLAUDE_UPDATE = 'Claude full 작업을 하려면 실행 기기의 AOZ를 업데이트하세요.';
+
+export function ClaudePermissionSelect({ value, onChange, disabled, label }) {
+  return html`<select aria-label=${label} value=${value} disabled=${disabled} onChange=${(e) => onChange(e.target.value)}>
+    <option value="auto">auto (기본, 자동 판단)</option>
+    <option value="bypassPermissions">bypassPermissions (권한 확인 건너뛰기)</option>
+  </select>`;
+}
 
 /** 경로를 치면 그 자리의 하위 폴더를 보여 주고, 고르면 한 단계 들어간다. */
 export function FolderDialog({ d, onClose }) {
   const win = d.platform === 'win32', sep = win ? '\\' : '/';
   const [text, setText] = useState(''), [sel, setSel] = useState(-1), [access, setAccess] = useState('work'), [busy, run] = useBusy();
-  const [lists, setLists] = useState({}), [start, setStart] = useState(null);
+  const [lists, setLists] = useState({}), [start, setStart] = useState(null), [claudePermissionMode, setClaudePermissionMode] = useState('auto');
+  const canSetClaudeMode = access === 'full' && d.claudeFolderPermissions === true;
   const box = useRef(null), chosen = useRef(null);
   const cut = Math.max(text.lastIndexOf('/'), win ? text.lastIndexOf('\\') : -1) + 1, base = text.slice(0, cut), part = same(text.slice(cut));
   const at = lists[base], dirs = at?.dirs ?? [];
@@ -60,6 +69,8 @@ export function FolderDialog({ d, onClose }) {
         : html`<button key=${p} class="quiet small" aria-current=${i === crumbs.length - 1 ? 'true' : undefined} onMouseDown=${(e) => e.preventDefault()} onClick=${() => into(p)}>${n}</button>`))}</nav>
       <ul id="dirs" role="listbox" aria-label="하위 폴더">${shown.map((n, i) => html`<li key=${n} id=${`dir-${i}`} ref=${i === sel ? chosen : undefined} role="option" aria-selected=${i === sel} onMouseDown=${(e) => e.preventDefault()} onClick=${() => into(base + n)}><${Icon} name="folder" />${n}</li>`)}</ul>
       ${!at ? html`<p class="dim">불러오는 중</p>` : at.error ? html`<p class="bad-text">${at.error}</p>` : shown.length === 0 && html`<p class="dim">${part ? '맞는 폴더가 없습니다' : '하위 폴더가 없습니다'}</p>`}</div>
-    <${Field} label="권한" hint=${HINT[access]}><select value=${access} onChange=${(e) => setAccess(e.target.value)}>${Object.entries(ACCESS).map(([k, v]) => html`<option value=${k}>${v}</option>`)}</select><//>
-    <div class="buttons"><button class="primary" disabled=${!path || had || busy} onClick=${async () => { if (await run(() => device(d.id, 'folders.add', { path, access }), '폴더를 등록했습니다')) onClose(); }}>${had ? '이미 등록한 폴더' : path ? `${name} 등록` : '폴더를 고르세요'}</button></div><//>`;
+    <${Field} label="권한" hint=${HINT[access]}><select value=${access} onChange=${(e) => { setAccess(e.target.value); setClaudePermissionMode('auto'); }}>${Object.entries(ACCESS).map(([k, v]) => html`<option value=${k}>${v}</option>`)}</select><//>
+    ${canSetClaudeMode ? html`<${Field} label="Claude 권한 모드" hint="Claude 작업에만 적용합니다. 권한 확인을 건너뛰려면 직접 선택하세요."><${ClaudePermissionSelect} value=${claudePermissionMode} onChange=${setClaudePermissionMode} /><//>`
+      : access === 'full' && html`<p class="dim">${CLAUDE_UPDATE}</p>`}
+    <div class="buttons"><button class="primary" disabled=${!path || had || busy} onClick=${async () => { if (await run(() => device(d.id, 'folders.add', { path, access, ...(canSetClaudeMode ? { claudePermissionMode } : {}) }), '폴더를 등록했습니다')) onClose(); }}>${had ? '이미 등록한 폴더' : path ? `${name} 등록` : '폴더를 고르세요'}</button></div><//>`;
 }

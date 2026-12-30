@@ -304,7 +304,9 @@ const settings: Record<string, Arg> = {
   max_context: { doc: '문맥 상한 (토큰)', type: 'number' }, device: { doc: '대화를 실행할 기기' }, character: { doc: '총괄 캐릭터. ""이면 없음' },
 };
 const character: Arg = { doc: '캐릭터 이름이나 id', required: true };
-const wide = (p: any): string | false => p.access === 'full' && '제한 없음(full) 권한은 그 기기에서 모든 명령을 묻지 않고 실행합니다.';
+const claude_permission_mode: Arg = { doc: 'full 폴더의 Claude 모드: auto(기본) 또는 bypassPermissions(권한 확인 건너뛰기)' };
+const wide = (p: any): string | false => p.claude_permission_mode === 'bypassPermissions' ? 'Claude의 권한 확인을 건너뛰는 모드입니다.'
+  : p.access === 'full' && '제한 없음(full) 권한에서는 폴더 밖에서도 명령을 실행할 수 있습니다.';
 const withDevice = (c: Control, p: any): any => ({ ...p, ...(p.device ? { device_id: c.device(p.device).id } : {}), ...(p.character === undefined ? {} : { character_id: p.character ? c.character(p.character).id : null }) });
 const callFolder = (c: Control, p: any, method: string, more: object = {}): Promise<unknown> => { const f = c.folder(p.folder, p.device); return c.p.devices.call(f.device.id, method, { id: f.id, ...more }); };
 const linked = (c: Control, p: Project): any[] => c.p.store.folders(p.id).map((f) => ({ ...f }));
@@ -368,8 +370,8 @@ export const OPS: Record<string, Op> = {
   'memory save': { doc: '기억을 저장하거나 고친다', args: { project, key: { doc: '이름 (글자, 숫자, -, _)', required: true }, type: { doc: 'rule(늘 전문), decision, fact, reference' }, description: { doc: '한 줄 설명' }, body: { doc: '본문. -이면 표준 입력' } }, run: (c, a) => { const p = c.project(a.project), n = c.p.engine.memory(p.id).save(a); c.changed(p.id); return n; } },
   'memory forget': { doc: '기억을 지운다', args: { project, key: { doc: '이름', required: true } }, run: (c, a) => { const p = c.project(a.project); c.p.engine.memory(p.id).forget(a.key); c.changed(p.id); } },
 
-  'folder add': { person: true, doc: '기기에 접근할 폴더를 등록한다', args: { path: { doc: '폴더 경로', type: 'path', required: true }, name: { doc: '이름. 없으면 폴더 이름' }, access: { doc: 'read(읽기만), work(읽고 고치기, 기본), full(제한 없음)' }, device }, confirm: wide, run: (c, a) => c.p.devices.call(c.device(a.device).id, 'folders.add', { path: a.path, name: a.name, access: access(a.access) }) },
-  'folder update': { person: true, doc: '이름이나 권한을 바꾼다', args: { folder: { doc: '폴더 이름, id 또는 경로', required: true }, name: { doc: '새 이름' }, access: { doc: 'read, work, full' }, device: { doc: '이름이 겹칠 때 고를 기기' } }, confirm: (p) => wide(p) || (p.access === 'work' && '권한을 work로 올리면 그 폴더의 파일을 고칠 수 있습니다.'), run: (c, a) => callFolder(c, a, 'folders.update', { name: a.name, access: access(a.access) }) },
+  'folder add': { person: true, doc: '기기에 접근할 폴더를 등록한다', args: { path: { doc: '폴더 경로', type: 'path', required: true }, name: { doc: '이름. 없으면 폴더 이름' }, access: { doc: 'read(읽기만), work(읽고 고치기, 기본), full(제한 없음)' }, claude_permission_mode, device }, confirm: wide, run: (c, a) => c.p.devices.call(c.device(a.device).id, 'folders.add', { path: a.path, name: a.name, access: access(a.access), claudePermissionMode: a.claude_permission_mode }) },
+  'folder update': { person: true, doc: '이름이나 권한을 바꾼다', args: { folder: { doc: '폴더 이름, id 또는 경로', required: true }, name: { doc: '새 이름' }, access: { doc: 'read, work, full' }, claude_permission_mode, device: { doc: '이름이 겹칠 때 고를 기기' } }, confirm: (p) => wide(p) || (p.access === 'work' && '권한을 work로 올리면 그 폴더의 파일을 고칠 수 있습니다.'), run: (c, a) => callFolder(c, a, 'folders.update', { name: a.name, access: access(a.access), claudePermissionMode: a.claude_permission_mode }) },
   'folder remove': { person: true, doc: '등록을 푼다. 폴더 자체는 그대로 둔다', args: { folder: { doc: '폴더 이름, id 또는 경로', required: true }, device: { doc: '이름이 겹칠 때 고를 기기' } }, run: (c, a) => callFolder(c, a, 'folders.remove').then(() => null) },
   'folder browse': { doc: '기기의 하위 폴더를 본다', args: { path: { doc: '경로. 없으면 홈' }, device }, run: (c, a) => c.p.devices.call(c.device(a.device).id, 'dirs.list', { path: a.path }) },
 

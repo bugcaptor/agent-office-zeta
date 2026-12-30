@@ -1,11 +1,11 @@
 import { clip } from '../util.ts';
-import type { Access, ClaudePermissionMode, PermissionDenial } from './types.ts';
+import type { Access, ClaudeFullPermissionMode, ClaudePermissionMode, PermissionDenial } from './types.ts';
 
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob']);
 
 /** 새 세션과 --resume에 똑같이 적용한다. 설정이나 세션의 기본 모드에 맡기지 않는다. */
-export function claudePermissions(access: Access): { permissionMode: ClaudePermissionMode; args: string[] } {
-  const permissionMode = access === 'full' ? 'bypassPermissions' : access === 'work' ? 'auto' : 'dontAsk';
+export function claudePermissions(access: Access, choice?: ClaudeFullPermissionMode): { permissionMode: ClaudePermissionMode; args: string[] } {
+  const permissionMode = access === 'full' && choice === 'bypassPermissions' ? choice : access === 'full' || access === 'work' ? 'auto' : 'dontAsk';
   const args = ['--permission-mode', permissionMode, '--permission-prompts', 'none'];
   if (permissionMode === 'dontAsk') {
     const tools = [...READ_TOOLS].join(',');
@@ -13,7 +13,7 @@ export function claudePermissions(access: Access): { permissionMode: ClaudePermi
     args.push('--tools', tools, '--allowedTools', tools, '--setting-sources', '', '--restricted', '--safe-mode',
       '--strict-mcp-config', '--disable-slash-commands', '--no-chrome');
   } else {
-    // work는 기존 auto 정책과 설정의 명령별 allow/deny를 유지한다. AOZ는 새 허용 규칙을 넣지 않는다.
+    // full의 기본 auto와 work는 같은 인자를 쓴다. AOZ는 새 허용 규칙을 넣지 않는다.
     args.push('--setting-sources', 'user,project,local');
     if (permissionMode === 'bypassPermissions') args.push('--allow-dangerously-skip-permissions');
   }

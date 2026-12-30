@@ -18,7 +18,7 @@ const WINDOW_NAMES: Record<string, string> = { five_hour: '5시간', seven_day: 
 
 const claude: Adapter = {
   id: 'claude', label: 'Claude Code',
-  launch(spec, { access, systemFile, newSession }) {
+  launch(spec, { access, claudePermissionMode, systemFile, newSession }) {
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     args.push(...(spec.session ? ['--resume', spec.session] : ['--session-id', newSession]));
     if (spec.model) args.push('--model', spec.model);
@@ -28,7 +28,7 @@ const claude: Adapter = {
       if (systemFile) args.push('--system-prompt-file', systemFile);
       return { args, stdin: spec.prompt };
     }
-    const permissions = claudePermissions(effectiveAccess(access));
+    const permissions = claudePermissions(effectiveAccess(access), spec.mode === 'work' ? claudePermissionMode : undefined);
     args.push(...permissions.args);
     return { args, stdin: inline(spec), permissionMode: permissions.permissionMode };
   },

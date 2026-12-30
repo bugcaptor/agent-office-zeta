@@ -1,5 +1,5 @@
 import { ACCESS, api, attempt, Confirm, copy, device, Dialog, duration, Field, go, html, Icon, Limits, toast, useBusy, useData, useEffect, useNow, useState, when } from '/lib.js';
-import { FolderDialog } from '/folders.js';
+import { CLAUDE_UPDATE, ClaudePermissionSelect, FolderDialog } from '/folders.js';
 import { Lan } from '/lan.js';
 import { Tailnet } from '/settings.js';
 
@@ -44,9 +44,17 @@ function Update({ d, hub }) {
     <pre class="command">${text}</pre><div class="buttons"><button onClick=${() => copy(text)}>명령 복사</button></div></div></details>`;
 }
 
-export const FolderList = ({ d }) => html`<ul class="folders">${d.folders.map((f) => html`<li key=${f.id}><${Icon} name="folder" /><div><b>${f.name}</b><small>${f.path}</small></div>
-      <select aria-label=${`${f.name} 권한`} disabled=${!d.online} value=${f.access} onChange=${(e) => attempt(() => device(d.id, 'folders.update', { id: f.id, access: e.target.value }))}>${Object.entries(ACCESS).map(([k, v]) => html`<option value=${k}>${v}</option>`)}</select>
-      ${d.online && html`<${Confirm} label="빼기" again="정말 빼기" onConfirm=${() => attempt(() => device(d.id, 'folders.remove', { id: f.id }))} />`}</li>`)}</ul>`;
+export const FolderList = ({ d }) => html`<ul class="folders">${d.folders.map((f) => {
+  const update = (patch) => attempt(() => device(d.id, 'folders.update', { id: f.id, ...patch }));
+  return html`<li key=${f.id}><${Icon} name="folder" /><div><b>${f.name}</b><small>${f.path}</small></div>
+    <div class="folder-access">
+      <select aria-label=${`${f.name} 권한`} disabled=${!d.online} value=${f.access} onChange=${(e) => update({ access: e.target.value })}>${Object.entries(ACCESS).map(([k, v]) => html`<option value=${k}>${v}</option>`)}</select>
+      ${f.access === 'full' && (d.claudeFolderPermissions === true
+        ? html`<${ClaudePermissionSelect} label=${`${f.name} Claude 권한 모드`} value=${f.claudePermissionMode ?? 'auto'} disabled=${!d.online} onChange=${(claudePermissionMode) => update({ claudePermissionMode })} />`
+        : html`<small>${CLAUDE_UPDATE}</small>`)}
+    </div>
+    ${d.online && html`<${Confirm} label="빼기" again="정말 빼기" onConfirm=${() => attempt(() => device(d.id, 'folders.remove', { id: f.id }))} />`}</li>`;
+})}</ul>`;
 
 export function KeyDialog({ d, backend, onClose }) {
   const [key, set] = useState(''), [busy, run] = useBusy();

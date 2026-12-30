@@ -100,11 +100,21 @@ aoz project update "게임" --character "하루"
 |---|---|---|
 | 읽기만 | 읽기 도구만 | 읽기, 목록, 검색 |
 | 읽고 고치기 | CLI의 자동 승인과 샌드박스에 맡김 | 파일 쓰기와 고치기까지, 명령은 안 됨 |
-| 제한 없음 | 묻지 않고 모두 실행 | 명령 실행까지 |
+| 제한 없음 | Claude는 기본 `auto`. 다른 CLI는 기존 제한 없음 정책 | 명령 실행까지 |
 
 Pi에는 샌드박스가 없어 "읽고 고치기"에서도 명령을 제한 없이 실행한다.
 
-Claude 작업은 새로 열거나 이어 갈 때마다 실행 기기에 등록된 폴더 권한을 적용한다. `read`에서는 `Read`, `Grep`, `Glob`만 제공한다. `work`는 기존 `auto` 모드를 요청한다. `.claude/settings.json`, `.claude/settings.local.json` 등의 규칙은 Claude에 맡기며, AOZ가 별도 명령 허용 규칙을 추가하거나 승인 요청을 자동 수락하지 않는다. `full`은 `bypassPermissions`를 요청하지만 Claude가 관리 정책으로 차단한 경우 이를 우회하지 않는다.
+Claude 작업은 새로 열거나 `task send`로 이어 갈 때마다 실행 기기의 현재 폴더 권한을 적용한다. `read`는 기존 읽기 전용 (`Read`, `Grep`, `Glob`)이다. `work`와 별도 모드를 지정하지 않은 `full`(기존 폴더 포함)은 Claude에 동일하게 `--permission-mode auto --permission-prompts none`을 넘긴다. 두 경우 모두 `.claude/settings.json`, `.claude/settings.local.json` 등의 허용·거부 규칙과 자동 판단을 Claude에 맡긴다. AOZ가 명령 허용 규칙을 추가하거나 승인 요청을 자동 수락하지 않는다.
+
+**기기 → 폴더 등록 또는 폴더 목록**에서 `full`(제한 없음) 폴더의 **Claude 권한 모드**를 고를 수 있다. `bypassPermissions`는 권한 확인을 건너뛰도록 요청하므로 필요한 폴더에서만 명시적으로 고른다. 관리 정책을 무시하지 않으며, `auto`가 불가하거나 차단돼도 AOZ는 `bypassPermissions`로 재시도하지 않는다. `read`나 `work`로 낮추면 선택값이 지워지고 다시 `full`로 올릴 때는 `auto`가 기본이다. 다른 백엔드와 총괄 대화에는 이 설정이 적용되지 않는다. 구형 원격 AOZ는 설정 없이도 Claude `full`에서 bypass를 쓰므로, 이 허브에서 Claude `full`을 실행하려면 실행 기기의 AOZ도 업데이트해야 한다.
+
+```sh
+aoz folder add ~/dev/game --access full --confirmed   # auto
+aoz folder update game --claude-permission-mode bypassPermissions --confirmed
+aoz folder update game --claude-permission-mode auto
+```
+
+등록 명령에도 `--claude-permission-mode`를 쓸 수 있다. 기기 API(`POST /api/devices/:id/call`)의 `folders.add`·`folders.update`에서는 `params.claudePermissionMode`, CLI가 사용하는 `POST /api/control`에서는 `params.claude_permission_mode`를 준다. 설정 확인은 `aoz device list`에서 한다. `full` 폴더에 `claudePermissionMode`가 없으면 `auto`다.
 
 `aoz task show <번호>`의 `requestedPermissionMode`는 실행에 넘긴 모드, `permissionMode`는 Claude가 시작할 때 보고한 모드다. `claudeLaunch`에는 실행 파일·실행 방식·작업 디렉터리·CLI가 보고한 버전이 나온다. `status: "blocked"`는 복구가 확인되지 않은 도구 거부를 뜻한다. Claude가 구조화된 거부 사유를 보내면 `permissionDenialDetails`에 표시한다. `done`은 기다림이 끝났는지, `ok`는 작업 상태가 `done`인지 나타낸다.
 

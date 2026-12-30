@@ -6,18 +6,19 @@ import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { ADAPTERS } from '../cli/adapters.ts';
 import { track } from '../cli/orphans.ts';
 import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
-import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, type Access, type BackendId, type RunEvent, type RunSpec } from '../cli/types.ts';
+import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type RunEvent, type RunSpec } from '../cli/types.ts';
 import { listModels, runApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { LoadMeter } from './load.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
 import { clip, dataDir, errorText, HttpError, id, imageType, log, machineName, VERSION, writeAtomic } from '../util.ts';
 
-export interface Folder { id: string; name: string; path: string; access: Access }
+interface FolderPermissions { access?: Access; claudePermissionMode?: ClaudeFullPermissionMode }
+export interface Folder extends FolderPermissions { id: string; name: string; path: string; access: Access }
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
-export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[] }
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true }
 
 const ROOT = resolve(import.meta.dirname, '../..');
 type Sink = (runId: string, seq: number, event: RunEvent) => void;
@@ -43,7 +44,10 @@ export class Device {
     let saved: any = {};
     try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { /* 처음 실행 */ }
     this.identity = { id: saved.id ?? id('dev'), name: saved.name ?? machineName() };
-    this.folders = (saved.folders ?? []).map((f: Folder) => ({ ...f, access: effectiveAccess(f.access) }));
+    this.folders = (saved.folders ?? []).map(({ claudePermissionMode, ...f }: Folder) => {
+      const access = effectiveAccess(f.access);
+      return { ...f, access, ...(access === 'full' && isClaudeFullPermissionMode(claudePermissionMode) ? { claudePermissionMode } : {}) };
+    });
     this.recent = saved.recent ?? this.folders.map((f) => f.path).reverse();
     if (!saved.id) this.save();
   }
@@ -55,7 +59,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true };
   }
 
   async detect(): Promise<void> {
@@ -89,20 +93,24 @@ export class Device {
     }
   }
 
-  addFolder(p: { path: string; name?: string; access?: Access }): Folder {
-    const access = folderAccess(p.access) ?? 'work', path = this.realDir(p.path);
+  addFolder(p: FolderPermissions & { path: string; name?: string }): Folder {
+    const access = folderAccess(p.access) ?? 'work', claudePermissionMode = fullMode(p.claudePermissionMode, access), path = this.realDir(p.path);
     if (this.folders.some((f) => f.path === path)) throw new HttpError(409, '이미 등록된 폴더입니다');
-    const folder: Folder = { id: id('dir'), path, name: clip((p.name || basename(path) || path).trim(), 60, ''), access };
+    const folder: Folder = { id: id('dir'), path, name: clip((p.name || basename(path) || path).trim(), 60, ''), access,
+      ...(claudePermissionMode === undefined ? {} : { claudePermissionMode }) };
     this.folders.push(folder);
     this.recent = [path, ...this.recent.filter((r) => r !== path)].slice(0, 8);
     this.save(); this.onChange();
     return folder;
   }
 
-  updateFolder(p: { id: string; name?: string; access?: Access }): Folder {
-    const f = this.folder(p.id), access = folderAccess(p.access);
+  updateFolder(p: FolderPermissions & { id: string; name?: string }): Folder {
+    const f = this.folder(p.id), access = folderAccess(p.access) ?? f.access;
+    const claudePermissionMode = fullMode(p.claudePermissionMode, access) ?? f.claudePermissionMode;
     if (p.name?.trim()) f.name = clip(p.name.trim(), 60, '');
-    if (access !== undefined) f.access = access;
+    f.access = access;
+    if (access === 'full' && claudePermissionMode !== undefined) f.claudePermissionMode = claudePermissionMode;
+    else delete f.claudePermissionMode; // 낮춘 권한을 나중에 올려도 이전 bypass 선택을 복원하지 않는다.
     this.save(); this.onChange();
     return f;
   }
@@ -221,7 +229,7 @@ export class Device {
     }
     // 기기의 등록값이 권한의 기준이다. 세션을 재개할 때도 그 시점의 값을 새로 적용한다.
     const access = drawing ? 'work' : effectiveAccess(folder?.access);
-    const { args, stdin, permissionMode } = adapter.launch(spec, { access, systemFile, newSession });
+    const { args, stdin, permissionMode } = adapter.launch(spec, { access, claudePermissionMode: folder?.claudePermissionMode, systemFile, newSession });
     const parser = adapter.parser(spec, newSession, access);
     const before = Date.now(), child = launch(file, args, cwd, childEnv({ AOZ_RUN: spec.runId }));
     if (permissionMode !== undefined && spec.mode === 'work') this.emit(spec.runId, run, { t: 'permission', folderAccess: access, requestedPermissionMode: permissionMode,
@@ -309,6 +317,12 @@ const safeName = (s: string): string => s.replace(/[^\w-]/g, '_');
 function folderAccess(v: unknown): Access | undefined {
   if (v === undefined || isAccess(v)) return v;
   throw new HttpError(400, 'access는 read, work, full 중 하나입니다');
+}
+function fullMode(v: unknown, access: Access): ClaudeFullPermissionMode | undefined {
+  if (v === undefined) return undefined;
+  if (!isClaudeFullPermissionMode(v)) throw new HttpError(400, 'claudePermissionMode는 auto 또는 bypassPermissions입니다');
+  if (access !== 'full') throw new HttpError(400, 'Claude 권한 모드는 full 폴더에서만 고를 수 있습니다');
+  return v;
 }
 export function backendId(v: unknown): BackendId {
   if (![...CLI_IDS, ...API_IDS].includes(v as BackendId)) throw new HttpError(400, `지원하지 않는 백엔드: ${v}`);

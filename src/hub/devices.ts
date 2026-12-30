@@ -1,6 +1,6 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import type { WebSocket } from 'ws';
-import type { RunEvent } from '../cli/types.ts';
+import type { RunEvent, RunSpec } from '../cli/types.ts';
 import type { Device, DeviceInfo } from '../device/device.ts';
 import type { Load } from '../device/load.ts';
 import { HttpError, log, sha256 } from '../util.ts';
@@ -29,7 +29,7 @@ export class OneTimeCode {
   }
 }
 
-interface Remote { ws: WebSocket; calls: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>; alive: boolean }
+interface Remote { ws: WebSocket; calls: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>; alive: boolean; info?: DeviceInfo }
 export interface DeviceView extends DeviceInfo { online: boolean; self: boolean; lastSeen: number }
 
 /** 이 컴퓨터와 페어링한 기기를 같은 모양으로 부른다. */
@@ -54,16 +54,26 @@ export class Devices {
 
   list(): DeviceView[] {
     const remote = this.store.all<{ id: string; info: DeviceInfo; last_seen: number }>('SELECT id,info,last_seen FROM devices ORDER BY id')
-      .map((d) => ({ ...d.info, id: d.id, online: this.remotes.has(d.id), self: false, lastSeen: d.last_seen }));
+      .map((d) => ({ ...d.info, id: d.id, online: this.online(d.id), self: false, lastSeen: d.last_seen }));
     return [{ ...this.local.info(), online: true, self: true, lastSeen: Date.now() }, ...remote];
   }
   get(id: string): DeviceView | null { return this.list().find((d) => d.id === id) ?? null; }
-  online(id: string): boolean { return id === this.local.id || this.remotes.has(id); }
+  online(id: string): boolean { return id === this.local.id || !!this.remotes.get(id)?.info; }
 
   async call(id: string, method: string, params: unknown): Promise<any> {
     if (id === this.local.id) return this.local.call(method, params);
     const remote = this.remotes.get(id);
-    if (!remote) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
+    if (!remote?.info) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
+    // 옛 기기는 설정을 무시하고 Claude full을 항상 bypass로 연다.
+    if (remote.info.claudeFolderPermissions !== true) {
+      if ((method === 'folders.add' || method === 'folders.update') && (params as { claudePermissionMode?: unknown } | null)?.claudePermissionMode !== undefined)
+        throw new HttpError(409, 'Claude 권한 모드를 설정하려면 실행 기기의 AOZ를 업데이트하세요');
+      if (method === 'run.start') {
+        const spec = params as RunSpec;
+        if (spec.backend === 'claude' && spec.mode === 'work' && remote.info.folders.some((f) => f.id === spec.folderId && f.access === 'full'))
+          throw new HttpError(409, 'Claude full 폴더에서 실행하려면 실행 기기의 AOZ를 업데이트하세요');
+      }
+    }
     const n = this.nextCall++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { remote.calls.delete(n); reject(new HttpError(504, '기기가 응답하지 않습니다')); }, CALL_TIMEOUT);
@@ -124,7 +134,14 @@ export class Devices {
     ws.on('message', (data) => {
       let m: any;
       try { m = JSON.parse(String(data)); } catch { return; }
-      if (m.t === 'info') { this.store.update('devices', { id }, { info: { ...m.info, id }, last_seen: Date.now() }); this.onChange(); }
+      if (this.remotes.get(id) !== remote) return;
+      if (m.t === 'info') {
+        const first = !remote.info;
+        remote.info = { ...m.info, id };
+        this.store.update('devices', { id }, { info: remote.info, last_seen: Date.now() });
+        this.onChange();
+        if (first) this.onOnline(id);
+      }
       else if (m.t === 'event') this.onEvent(id, m.runId, m.seq, m.event);
       else if (m.t === 'result') {
         const c = remote.calls.get(m.n);
@@ -132,8 +149,6 @@ export class Devices {
         if (m.error) c?.reject(new HttpError(m.status ?? 500, m.error)); else c?.resolve(m.value);
       }
     });
-    this.onChange();
-    this.onOnline(id);
   }
 
   private heartbeat(): void {
