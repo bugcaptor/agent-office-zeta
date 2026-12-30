@@ -49,6 +49,13 @@ export class Worktrees {
     } else saveConfig({ worktree: { enabled: enabled ?? c.worktree.enabled, max: max ?? c.worktree.max } });
     return this.policy(pid);
   }
+  forgetProject(pid: string): void {
+    const c = readConfig();
+    if (!Object.hasOwn(c.projectWorktrees, pid)) return;
+    const projectWorktrees = { ...c.projectWorktrees };
+    delete projectWorktrees[pid];
+    saveConfig({ projectWorktrees });
+  }
 
   prepare(pid: string, a: WorktreeInput): Record | null {
     if (a.worktree !== undefined && typeof a.worktree !== 'boolean') throw new HttpError(400, 'worktree는 true/false이어야 합니다');
@@ -143,6 +150,7 @@ export class Worktrees {
       if (this.store.all<RunRow>(`SELECT * FROM runs WHERE kind='task' AND status='running' AND project_id=?`, t.project_id).filter((x) => x.meta.worktree).length >= (enabled ? max : 1)) return '프로젝트 Worktree 동시 실행 한도 대기';
     }
     for (const row of active) {
+      if (row.meta.readOnly) continue;
       const q = row.task_id === null ? null : this.store.task(row.task_id), meta = row.meta;
       if (!q) continue;
       const sameFolder = t.folder_id === q.folder_id;
@@ -205,8 +213,9 @@ export class Worktrees {
     if (typeof expectedHead !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(expectedHead)) throw new HttpError(400, '검토한 작업 커밋의 전체 해시(head)를 입력하세요');
     if (expectedHead !== r.result?.head) throw new HttpError(409, '검토한 커밋이 바뀌었습니다. 새 작업 결과를 확인하세요');
     if (!this.devices.online(t.device_id) || !this.devices.get(t.device_id)?.worktrees) throw new HttpError(503, 'Worktree를 만든 기기의 연결과 버전을 확인하세요');
-    if (this.active(t.device_id).some((a) => this.store.task(a.task_id!)?.folder_id === t.folder_id || this.hasOverlap({ repo: r.spec!.repo }, a.meta)) ||
-        this.integrations(t.device_id).some((a) => a.id !== t.id && this.hasOverlap({ repo: r.spec!.repo }, { repo: (JSON.parse(a.body) as Record).spec?.repo }))) throw new HttpError(409, '같은 저장소의 실행 또는 통합이 끝난 뒤 다시 시도하세요');
+    const folderPath = this.devices.get(t.device_id)?.folders.find((f) => f.id === t.folder_id)?.path;
+    if (this.active(t.device_id).some((a) => !a.meta.readOnly && (this.store.task(a.task_id!)?.folder_id === t.folder_id || this.hasOverlap({ repo: r.spec!.repo, folderPath }, a.meta))) ||
+        this.integrations(t.device_id).some((a) => a.id !== t.id && this.hasOverlap({ repo: r.spec!.repo, folderPath }, { repo: (JSON.parse(a.body) as Record).spec?.repo }))) throw new HttpError(409, '같은 저장소의 실행 또는 통합이 끝난 뒤 다시 시도하세요');
     this.save(t.id, { ...r, status: 'integrating', reason: undefined, retryIntegration: false });
     this.merging.add(t.id);
     changed();

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { setImmediate as settle } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import type { RunEvent, RunSpec, WorktreeResult, WorktreeSpec } from '../src/cli/types.ts';
-import { saveConfig } from '../src/config.ts';
+import { readConfig, saveConfig } from '../src/config.ts';
 import type { Device, DeviceInfo } from '../src/device/device.ts';
 import { Devices } from '../src/hub/devices.ts';
 import { Engine } from '../src/hub/engine.ts';
@@ -119,7 +119,7 @@ function office(t: TestContext, { file = ':memory:', dev = new WorktreeDevice(),
     dev.end(runId, workerReport(status === 'ready' ? verification : 'missing'), status === 'error' ? 'synthetic worktree error' : undefined);
     await settle();
   };
-  return { dev, devices, engine, project, start, task, runs, launches, spec, worktree, waiting, finish, close };
+  return { store, dev, devices, engine, project, start, task, runs, launches, spec, worktree, waiting, finish, close };
 }
 
 test('Worktree scheduler runs disjoint paths concurrently and waits for a parent/child path conflict', async (t) => {
@@ -409,4 +409,42 @@ test('Worktree stop requested offline survives restart and overrides a replayed 
   assert.equal(second.engine.worktrees.view(id)?.canIntegrate, false);
   await assert.rejects(async () => second.engine.integrateWorktree(second.task(id), HEAD), { status: 409 });
   assert.deepEqual(dev.integrations, []);
+});
+
+test('Read-only tasks do not block worktree runs or integration, and broken worktree sessions wait cleanly', async (t) => {
+  const s = office(t), pid = s.project('mixed');
+  const reader = await s.start(pid, { folder: 'docs' });
+  assert.equal(s.task(reader).status, 'running');
+  const isolated = await s.start(pid, { paths: ['a'] });
+  assert.equal(s.task(isolated).status, 'running');
+  const readerWhileWorktree = await s.start(pid, { folder: 'docs' });
+  assert.equal(s.task(readerWhileWorktree).status, 'running');
+
+  await s.finish(isolated, 'ready');
+  // Integration succeeds while read-only tasks are still active.
+  await s.engine.integrateWorktree(s.task(isolated), HEAD);
+  assert.equal(s.task(isolated).status, 'done');
+
+  // Resuming a worktree whose session is lost moves worktree status out of running while re-queued.
+  const resumed = await s.start(pid, { paths: ['b'] });
+  s.dev.send(s.spec(resumed).runId, { t: 'session', id: 'wt-sess' });
+  await s.finish(resumed, 'ready');
+  s.engine.sendTask(s.task(resumed), 'continue');
+  await settle();
+  const run2 = s.spec(resumed).runId;
+  s.dev.send(run2, { t: 'worktree', worktree: s.dev.result(s.worktree(resumed), 'running') });
+  t.mock.method(s.devices, 'online', () => false);
+  s.dev.end(run2, '', 'No conversation found with session ID: lost');
+  await settle();
+  assert.equal(s.task(resumed).status, 'queued');
+  assert.equal(s.engine.worktrees.view(resumed)?.status, 'waiting');
+});
+
+test('Deleting a project without preserved worktrees cleans up its project worktree override', async (t) => {
+  const s = office(t), pid = s.project('cleanup');
+  s.engine.setWorktreePolicy(pid, { enabled: false, max: 5 });
+  assert.deepEqual(readConfig().projectWorktrees[pid], { enabled: false, max: 5 });
+  const control = new (await import('../src/hub/control.ts')).Control({ store: s.store, device: s.dev as any, devices: s.devices, engine: s.engine, link: { status: () => ({ state: 'off' }) } as any }, { urls: () => [], access: async () => ({}), lan: () => ({}), setTailnet: async () => ({}) });
+  control.deleteProject(s.store.project(pid)!);
+  assert.equal(readConfig().projectWorktrees[pid], undefined);
 });

@@ -208,7 +208,7 @@ export class Fallback {
     return { backend, model: model ?? s.model, effort: (own ? p.work_effort : null) ?? (model ? null : s.effort), preset: !model && !!s.model };
   }
   origin(taskId: number): Origin | null {
-    const row = this.store.one<{ body: string }>(`SELECT CASE WHEN kind='origin' THEN body END body FROM task_log WHERE task_id=? ORDER BY id LIMIT 1`, taskId);
+    const row = this.store.one<{ body: string }>(`SELECT body FROM task_log WHERE task_id=? AND kind='origin' ORDER BY id LIMIT 1`, taskId);
     return row?.body ? JSON.parse(row.body) : null;
   }
   requested(taskId: number): Brain | null {

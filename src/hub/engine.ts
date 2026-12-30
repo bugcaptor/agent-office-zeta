@@ -603,8 +603,8 @@ export class Engine {
         project_id: pid, device_id: folder.device_id, folder_id: folder.folder_id, label: folder.label, title: clip(String(a.title || a.instructions).split('\n')[0], 120),
         backend, model, effort, status: 'queued', next_prompt: String(a.instructions), character_id: pickFace(this.store, pid), created_at: Date.now(), updated_at: Date.now(),
       });
-      if (worktree) this.worktrees.save(tid, worktree);
       this.logTask(tid, 'origin', JSON.stringify({ backend, model, effort, explicit: !!(a.backend || a.model), preset: named === null && base.preset } satisfies Origin));
+      if (worktree) this.worktrees.save(tid, worktree);
       this.logTask(tid, 'user', String(a.instructions));
       return tid;
     });
@@ -736,7 +736,7 @@ export class Engine {
         this.taskQueue.clear(t.id);
         this.worktrees.begin(now, plan);
         this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
-          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, repo: plan.repo, folderPath: plan.folderPath } });
+          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, repo: plan.repo, folderPath: plan.folderPath, ...(access === 'read' ? { readOnly: true } : {}) } });
         return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, worktree: plan.spec, system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
           prompt: `${plan.spec ? `Expected edit scope (repo-relative): ${JSON.stringify(plan.spec.paths)}\n\n` : ''}${now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}`}` };
       });
@@ -761,6 +761,7 @@ export class Engine {
       const old: Chain = run.meta.chain ?? START, next = this.chains.get(t.id) ?? START;
       this.chains.set(t.id, { depth: Math.max(old.depth, next.depth), hops: Math.max(old.hops, next.hops), person: false });
       this.store.update('tasks', { id: t.id }, { status: 'queued', native_id: null, next_prompt: t.next_prompt ? `${run.meta.given}\n\n${t.next_prompt}` : run.meta.given, updated_at: Date.now() });
+      if (run.meta.worktree) this.worktrees.noteWait(t, '새 세션으로 같은 Worktree에서 이어 실행 대기');
       return;
     }
     const stopped = e.error === '중단됨', reply = parseReply(e.text), result = reply.body || e.error || '';

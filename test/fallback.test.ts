@@ -344,6 +344,25 @@ test('HTTP: 작업의 요청과 LAN 밖 규칙을 지키고, 도는 작업이 �
   assert.equal((await call('PUT', `/projects/${a}/fallback`, { mode: 'never' })).body.effective, 'never');
 });
 
+test('Worktree 작업도 원래 요청(origin)을 보존해 자동 전환과 요청 표시가 동작한다', async (t) => {
+  const s = office(t), a = s.project('a');
+  await s.f.set({ mode: 'auto', services: { claude: { auto: true } }, pin: PIN });
+  const id = await s.start(a, { folder: 'docs', worktree: true, paths: ['a.ts'] });
+  assert.equal(s.task(id).status, 'running');
+  assert.equal(s.task(id).backend, 'claude');
+  assert.equal(s.f.origin(id)?.backend, 'codex');
+  assert.equal((s.control.projectTasks(a).find((x) => x.id === id) as any).requested?.backend, 'codex');
+  // 이전 커밋이 저장한 DB(worktree 행이 origin 행보다 먼저 기록된 경우)에서도 origin을 찾는다.
+  await s.f.set({ mode: 'ask', pin: PIN });
+  const legacy = await s.start(a, { folder: 'docs', worktree: true, paths: ['b.ts'] });
+  const rows = s.store.all<{ id: number; kind: string; body: string }>(`SELECT id,kind,body FROM task_log WHERE task_id=? ORDER BY id`, legacy);
+  const originRow = rows.find((r) => r.kind === 'origin')!, wtRow = rows.find((r) => r.kind === 'worktree')!;
+  s.store.update('task_log', { id: originRow.id }, { kind: 'worktree', body: wtRow.body });
+  s.store.update('task_log', { id: wtRow.id }, { kind: 'origin', body: originRow.body });
+  assert.equal(s.f.origin(legacy)?.backend, 'codex');
+  assert.equal((s.f.choices(s.task(legacy)) as any).pinned, false);
+});
+
 const chrome = process.env.AOZ_TEST_CHROME;
 for (const width of [1440, 390]) test(`Chrome 대체 AI ${width}px: 암호, 설정, 이번만과 항상 허용, 인계, 거두기`, { skip: !chrome, timeout: 90_000 }, async (t) => {
   mock.timers.reset(); rmSync(policy, { force: true }); rmSync(join(home, 'quota.json'), { force: true }); saveConfig({ quota: { hold: true, reserve: 5 }, setup: true });

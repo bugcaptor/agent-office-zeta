@@ -526,7 +526,7 @@ export class HttpHub {
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
     on('POST', '/tasks/:id/send', async (req, [tid]) => engine.sendTask(task(tid), String((await json(req)).text ?? '')));
     on('PATCH', '/tasks/:id', async (req, [tid]) => c.setTaskFace(task(tid), (await json(req)).character_id));
-    on('POST', '/tasks/:id/run', async (req, [tid]) => { const { revision } = await json(req, 1024); return engine.runTask(task(tid), revision); });
+    on('POST', '/tasks/:id/run', async (req, [tid]) => { person(req); const { revision } = await json(req, 1024); return engine.runTask(task(tid), revision); });
     // 실행 설정, 전환 허용, worktree 정책과 통합은 사용자 제어 경로에서만 받는다.
     const person = (req: IncomingMessage): void => { if (req.headers['x-aoz-run']) throw new HttpError(403, '작업 세션은 할 수 없습니다'); };
     on('GET', '/worktree', () => engine.worktrees.globalView());
@@ -573,7 +573,7 @@ export class HttpHub {
     });
     on('GET', '/usage', (_r, _p, q) => c.usage(q.get('project'), q.get('days')));
     on('GET', '/limits/policy', () => engine.quota.view());
-    on('PUT', '/limits/policy', async (req) => engine.setQuota(await json(req, 1024)));
+    on('PUT', '/limits/policy', async (req) => { person(req); return engine.setQuota(await json(req, 1024)); });
     on('GET', '/limits', (_r, _p, q) => c.limits(q.get('force') === '1'));
 
     // aoz 명령

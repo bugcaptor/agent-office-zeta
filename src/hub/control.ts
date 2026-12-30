@@ -112,6 +112,7 @@ export class Control {
     });
     rmSync(join(dataDir(), 'projects', pid), { recursive: true, force: true });
     this.p.engine.fallback.forget(pid);
+    this.p.engine.worktrees.forgetProject(pid);
     this.changed(pid);
   }
 
@@ -230,7 +231,7 @@ export class Control {
         ${RUN_DISPLAY}, r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name,
         CASE WHEN t.status='running' AND r.status='running' THEN r.started_at END AS startedAt,
         coalesce((SELECT json_extract(body,'$.to') FROM task_log WHERE task_id=t.id AND kind='execution' ORDER BY id DESC LIMIT 1),
-          (SELECT CASE WHEN kind='origin' THEN body END FROM task_log WHERE task_id=t.id ORDER BY id LIMIT 1)) AS origin
+          (SELECT body FROM task_log WHERE task_id=t.id AND kind='origin' ORDER BY id LIMIT 1)) AS origin
       FROM shown JOIN tasks t ON t.id=shown.id
       LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY started_at DESC, rowid DESC LIMIT 1)
       ORDER BY t.id DESC`, pid, pid)

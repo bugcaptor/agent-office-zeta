@@ -308,6 +308,21 @@ test('설정: 끄면 바로 풀리고 묻지 않으며, 값은 남고 틀린 값
   assert.deepEqual(await setup(t, { keep: true }).control.run('limits policy', {}), { hold: false, reserve: 20 });
 });
 
+test('HTTP: 작업 세션은 사용량 정책 변경과 강제 실행을 호출할 수 없다', async (t) => {
+  const s = setup(t), a = s.project('a');
+  s.dev.windows.codex = [win('5시간', 97)];
+  const id = await s.start(a);
+  const hub = new HttpHub({ store: s.store, devices: s.devices, engine: s.engine, device: s.dev as any, link: { status: () => ({ state: 'off' }) } as any }, 0);
+  t.after(() => hub.close());
+  await hub.listen(true);
+  const base = `http://127.0.0.1:${(hub['servers'].get('127.0.0.1')!.server.address() as { port: number }).port}/api`;
+  const req = (method: string, path: string, body: object, headers = {}) => fetch(base + path, { method, headers: { 'x-aoz': '1', ...headers }, body: JSON.stringify(body) });
+  assert.equal((await req('PUT', '/limits/policy', { hold: false }, { 'x-aoz-run': 'run_worker' })).status, 403);
+  assert.equal((await req('POST', `/tasks/${id}/run`, {}, { 'x-aoz-run': 'run_worker' })).status, 403);
+  assert.equal(s.engine.quota.view().hold, true);
+  assert.equal(s.task(id).status, 'queued');
+});
+
 const chrome = process.env.AOZ_TEST_CHROME;
 for (const width of [1440, 390]) test(`Chrome 사용량 회복 대기 ${width}px: 작업 탭, 진행 요약, 지금 실행, 설정`, { skip: !chrome, timeout: 60_000 }, async (t) => {
   rmSync(file, { force: true }); saveConfig({ quota: { hold: true, reserve: 5 }, setup: true });
@@ -333,8 +348,8 @@ for (const width of [1440, 390]) test(`Chrome 사용량 회복 대기 ${width}px
     const fits = async (selector: string) => assert.ok(await js(`(() => { const e = document.querySelector('${selector}'), r = e.getBoundingClientRect(); return r.width > 0 && r.right <= innerWidth + 1 && e.scrollWidth <= e.clientWidth + 1; })()`), `${selector}이(가) 화면을 넘지 않음`);
     await send('Page.navigate', { url: `${origin}/p/${pid}` });
     await wait(`document.querySelector('.task-summary')?.textContent.includes('진행 중 1 · 대기 0 · 사용량 회복 대기 2')`, '진행 요약');
-    // 요약에는 대기열 끝의 한 작업만 나오고, 두 작업의 한도는 목록에서 각각 확인한다.
-    assert.match(await js(`document.querySelector('.task-summary-item.held[href$="/${full}"]').textContent`), /5시간 0% 남음 · 2시간 10분 뒤 초기화/);
+    // 요약에는 대기열 맨 앞의 회복 대기 작업 하나만 나오고, 두 작업의 한도는 목록에서 각각 확인한다.
+    assert.match(await js(`document.querySelector('.task-summary-item.held[href$="/${short}"]').textContent`), /5시간 3% 남음 · 2시간 10분 뒤 초기화/);
     await fits('.task-summary'); await shot('summary');
 
     await send('Page.navigate', { url: `${origin}/p/${pid}/tasks` });

@@ -79,7 +79,7 @@ function TaskSummary({ pid, tasks, devices }) {
   return html`<nav class="task-summary" aria-label="현재 프로젝트 작업">
     <${Link} class="task-summary-count" to=${url} aria-label=${`${counts}${extra ? ` · 실행 작업 ${extra}개 더 있음` : ''}. 작업 탭 열기`}>${counts}${extra > 0 && html`<small>+${extra}개</small>`}<//>
     ${shown.length > 0 && html`<${RunningTasks} tasks=${shown} devices=${devices} url=${url} />`}
-    ${held.length > 0 && html`<${HeldTask} task=${held.at(-1)} url=${url} />`}
+    ${held.length > 0 && html`<${HeldTask} task=${held[0]} url=${url} />`}
   </nav>`;
 }
 
@@ -91,7 +91,7 @@ function RunningTasks({ tasks, devices, url }) {
   })}</ul>`;
 }
 
-/** 가장 먼저 맡긴 것 하나만 보인다. 나머지는 수로 알 수 있다. */
+/** 대기열 맨 앞의 회복 대기 작업 하나만 보인다. 나머지는 수로 알 수 있다. */
 function HeldTask({ task: t, url }) {
   const now = useNow(30_000), text = t.hold.windows.map((w) => holdLimit(w, now)).join(', ') + canSwitch(t);
   return html`<${Link} class="task-summary-item held" to=${`${url}/${t.id}`} title=${`${t.title}\n${text}`}><i class="dot held" aria-hidden="true" /><span>${t.title}</span><small>${text}</small><//>`;

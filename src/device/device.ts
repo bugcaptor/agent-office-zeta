@@ -281,7 +281,7 @@ export class Device {
           this.emit(spec.runId, run, { t: 'worktree', worktree: checkout.running });
           folder = { ...authorize(), path: checkout.path };
           if (!checkout.resumed && spec.session) spec = { ...spec, session: undefined };
-        } else {
+        } else if (effectiveAccess(folder.access) !== 'read') {
           // A plain non-Git folder (possibly a parent of a repo) still holds a path lease.
           const repo = await worktreeRepo(folder.path).catch(() => undefined);
           release = this.worktrees.claim({ kind: 'direct', path: folder.path, repo });

@@ -1,3 +1,4 @@
+import { until } from './helpers.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -320,4 +321,42 @@ test('Device advertises worktree inspect and refuses worktree starts and integra
   assert.throws(() => worktrees.claim({ kind: 'integration', repo: common, path: repo, key: spec('b.txt').key }), /busy/);
   const parallel = worktrees.claim({ kind: 'worktree', repo: common, path: repo, key: spec('b.txt').key });
   parallel(); wt();
+});
+
+test('Device allows read-only runs on the same repository while a worktree run is active', async (t) => {
+  const { home, repo, spec } = fixture(t);
+  const saved = process.env.AOZ_HOME, savedPath = process.env.PATH, bin = join(home, 'bin'), gate = join(home, 'gate');
+  mkdirSync(bin, { recursive: true });
+  const worker = join(bin, 'claude-mock.cjs');
+  writeFileSync(worker, `const fs = require('node:fs');
+const isRead = process.env.AOZ_RUN === 'run-ro';
+if (!isRead) { while (!fs.existsSync(${JSON.stringify(gate)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15); }
+console.log(JSON.stringify({ type: 'result', subtype: 'success', result: isRead ? 'read-ok' : 'wt-ok' }));
+`);
+  if (process.platform === 'win32') writeFileSync(join(bin, 'claude.cmd'), `@"${process.execPath}" "${worker}" %*\r\n`);
+  else writeFileSync(join(bin, 'claude'), `#!/bin/sh\nexec "${process.execPath}" "${worker}" "$@"\n`, { mode: 0o755 });
+  process.env.AOZ_HOME = home;
+  process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`;
+  const device = new Device(), ends = new Map<string, Extract<RunEvent, { t: 'end' }>>();
+  t.after(() => {
+    device.stopAll();
+    if (saved === undefined) delete process.env.AOZ_HOME; else process.env.AOZ_HOME = saved;
+    if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
+  });
+  let wtRunning = false;
+  device.onEvent = (runId, _seq, e) => {
+    if (runId === 'run-wt' && e.t === 'worktree' && e.worktree.status === 'running') wtRunning = true;
+    if (e.t === 'end') ends.set(runId, e);
+  };
+  const rw = device.addFolder({ path: repo, access: 'work' });
+  const sub = join(repo, 'sub'); mkdirSync(sub, { recursive: true });
+  const ro = device.addFolder({ path: sub, access: 'read' });
+  device.start({ runId: 'run-wt', backend: 'claude', mode: 'work', folderId: rw.id, prompt: 'wt', worktree: spec('a.txt') });
+  await until(() => wtRunning, 'worktree run running');
+  device.start({ runId: 'run-ro', backend: 'claude', mode: 'work', folderId: ro.id, prompt: 'ro' });
+  await until(() => ends.has('run-ro'), 'read-only run finished');
+  assert.equal(ends.get('run-ro')?.ok, true, ends.get('run-ro')?.error);
+  writeFileSync(gate, 'go');
+  await until(() => ends.has('run-wt'), 'worktree run finished');
+  assert.equal(ends.get('run-wt')?.ok, true, ends.get('run-wt')?.error);
 });
