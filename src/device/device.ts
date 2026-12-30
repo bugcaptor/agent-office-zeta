@@ -14,7 +14,7 @@ import { LoadMeter } from './load.ts';
 import { DeviceWorktrees, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
 import { clip, dataDir, errorText, HttpError, id, imageType, log, machineName, VERSION, writeAtomic } from '../util.ts';
-import type { DaemonUpdates, UpdateView } from '../update/daemon.ts';
+import { publicUpdate, type DaemonUpdates, type UpdateView } from '../update/daemon.ts';
 
 interface FolderPermissions { access?: Access; claudePermissionMode?: ClaudeFullPermissionMode }
 export interface Folder extends FolderPermissions { id: string; name: string; path: string; access: Access }
@@ -70,7 +70,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, update: this.updates?.view };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, update: publicUpdate(this.updates?.view) ?? undefined };
   }
 
   async detect(): Promise<void> {

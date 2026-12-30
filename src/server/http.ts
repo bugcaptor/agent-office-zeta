@@ -15,6 +15,7 @@ import { IMAGE_BACKENDS, PREVIEW_SCOPE, type BusEvent } from '../hub/engine.ts';
 import type { Message, Project, Task } from '../hub/store.ts';
 import { lastTaskExecution, taskDisplay } from '../hub/task-display.ts';
 import { projectDailyCost } from '../usage/daily.ts';
+import { publicUpdate } from '../update/daemon.ts';
 import { clip, dataDir, errorText, HttpError, imageType, log, VERSION } from '../util.ts';
 import { Access, bare, isLoopback, tailnet, type TailState } from './access.ts';
 import { ChatMedia, sendMedia } from './chat-media.ts';
@@ -288,7 +289,7 @@ export class HttpHub {
       if (!this.access.hostAllowed(req.headers.host, peer, lan)) throw new HttpError(403, '허용되지 않은 주소입니다');
       const updates = this.p.device.updates;
       if (updates?.managed && method === 'GET' && url.pathname === '/api/update/health' && isLoopback(peer))
-        return this.reply(res, { pid: process.pid, version: VERSION, ready: updates.healthReady && updates.held });
+        return this.reply(res, { pid: process.pid, version: VERSION, sha: process.env.AOZ_UPDATE_GIT_SHA, ready: updates.healthReady && updates.held });
       if (updates?.held) throw new HttpError(503, '관리형 데몬이 시작 또는 재시작 중입니다');
       if (updates?.managed && (url.pathname.startsWith('/api/') || url.pathname === '/pair')) { this.requests++; counted = true; }
       // LAN에서는 암호화하지 않은 요청을 받지 않는다. 화면 주소만 https로 옮겨 준다.
@@ -378,7 +379,7 @@ export class HttpHub {
 
   /** 보고 있는 화면이 있을 때만 기기들의 CPU와 메모리를 재서 알린다. */
   private async measure(): Promise<void> {
-    if (!this.streams.size || this.measuring) return;
+    if (!this.streams.size || this.measuring || this.p.device.updates?.held) return;
     this.measuring = true;
     try { this.broadcast({ type: 'load', loads: await this.p.devices.loads() }); } finally { this.measuring = false; }
   }
@@ -416,7 +417,7 @@ export class HttpHub {
     const { store, devices, engine, link, device } = this.p, c = this.control;
     const on = (method: string, path: string, handler: Handler): void => { this.routes.push([method, new RegExp(`^/api${path.replace(/:[a-z]+/g, '([^/]+)')}$`), handler]); };
 
-    on('GET', '/state', (req) => ({ version: VERSION, pid: process.pid, dataDir: dataDir(), setup: readConfig().setup, here: isLoopback(req.socket.remoteAddress ?? ''), lan: this.viaLan(req), repo: this.repo, entry: join(ROOT, 'bin', 'aoz.mjs'), urls: this.urls(), devices: devices.list(), link: link.status(), imageBackends: IMAGE_BACKENDS, characters: c.characters.list(),
+    on('GET', '/state', (req) => ({ version: VERSION, pid: process.pid, dataDir: dataDir(), setup: readConfig().setup, here: isLoopback(req.socket.remoteAddress ?? ''), lan: this.viaLan(req), repo: this.repo, entry: join(ROOT, 'bin', 'aoz.mjs'), urls: this.urls(), devices: devices.list().map((d) => d.self && isLoopback(req.socket.remoteAddress ?? '') && device.updates ? { ...d, update: device.updates.view } : d), link: link.status(), imageBackends: IMAGE_BACKENDS, characters: c.characters.list(),
       projects: store.all<Project>('SELECT * FROM projects ORDER BY created_at').map((p) => this.card(p)) }));
 
     // 프로젝트
@@ -580,10 +581,10 @@ export class HttpHub {
     on('POST', '/control', async (req) => { const b = await json(req); return c.run(String(b.op), b.params ?? {}, c.caller(b.run || req.headers['x-aoz-run'])); });
 
     // Updates are not Control ops or general device RPCs. A paired worker can only be asked to check.
-    on('GET', '/update', () => device.updates?.view ?? null);
+    on('GET', '/update', (req) => (isLoopback(req.socket.remoteAddress ?? '') ? device.updates?.view : publicUpdate(device.updates?.view)) ?? null);
     on('POST', '/update', async (req) => {
       const b = await json(req, 4096);
-      if (b.action !== 'check' && (!isLoopback(req.socket.remoteAddress ?? '') || req.headers['x-aoz-run']))
+      if (b?.action !== 'check' && (!isLoopback(req.socket.remoteAddress ?? '') || req.headers['x-aoz-run']))
         throw new HttpError(403, '업데이트는 기기의 localhost에서 관리자가 승인해야 합니다');
       return device.updates?.request(b);
     });
@@ -591,7 +592,7 @@ export class HttpHub {
       const b = await json(req, 256);
       if (Array.isArray(b) || Object.keys(b).length) throw new HttpError(400, '기기 업데이트 확인은 인자를 받지 않습니다');
       const d = devices.get(did);
-      if (!d?.update?.managed) throw new HttpError(409, '확인 기능을 지원하는 관리형 기기가 아닙니다');
+      if (!d?.update?.managed || d.update.git) throw new HttpError(409, '이 기기의 업데이트는 여기서 확인할 수 없습니다');
       return devices.call(did, 'update.check', {});
     });
     // 기기

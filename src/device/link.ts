@@ -111,6 +111,16 @@ export class HubLink {
     this.onChange();
   }
 
+  /** Validate saved startup inputs without connecting a trial to its upstream hub. */
+  checkUpdateStartup(): void {
+    if (!this.saved) return;
+    for (const value of [this.saved.url, this.saved.alt].filter(Boolean)) {
+      const url = new URL(value!);
+      if (!['http:', 'https:'].includes(url.protocol) || url.hash || url.username || url.password) throw new Error('저장된 허브 주소가 올바르지 않습니다');
+    }
+    if (typeof this.saved.token !== 'string' || /[^\x20-\x7e]/.test(this.saved.token)) throw new Error('저장된 허브 연결 토큰이 올바르지 않습니다');
+  }
+
   connect(): void {
     if (!this.saved) return;
     if (this.timer) clearTimeout(this.timer);

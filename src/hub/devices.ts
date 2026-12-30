@@ -39,6 +39,8 @@ export class Devices {
   private remotes = new Map<string, Remote>();
   private code = new OneTimeCode('페어링 코드');
   private nextCall = 1;
+  private localCalls = 0;
+  inFlight(): boolean { return this.localCalls > 0 || [...this.remotes.values()].some((r) => r.calls.size > 0); }
   onEvent: (deviceId: string, runId: string, seq: number, event: RunEvent) => void = () => {};
   /** 기기가 붙었다. 돌던 실행을 이어 받을 때다. */
   onOnline: (deviceId: string) => void = () => {};
@@ -61,7 +63,11 @@ export class Devices {
   online(id: string): boolean { return id === this.local.id || !!this.remotes.get(id)?.info; }
 
   async call(id: string, method: string, params: unknown): Promise<any> {
-    if (id === this.local.id) return this.local.call(method, params);
+    if (id === this.local.id) {
+      this.localCalls++;
+      try { return await this.local.call(method, params); }
+      finally { this.localCalls--; }
+    }
     const remote = this.remotes.get(id);
     if (!remote?.info) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
     // 옛 기기는 설정을 무시하고 Claude full을 항상 bypass로 연다.

@@ -76,6 +76,12 @@ export class Engine {
   private windows = new Map<string, number | null>();
   private timer: NodeJS.Timeout | null = null;
   private paused = false;
+  private finishing = 0;
+  updateInFlight(): boolean { return this.finishing > 0; }
+  private settle(work: Promise<unknown>): void {
+    this.finishing++;
+    void work.finally(() => { this.finishing--; });
+  }
   private nextPreviewCleanup = 0;
   /** 줄 선 작업이 다음 실행에 물려줄 것 */
   private chains = new Map<number, Chain>();
@@ -101,15 +107,30 @@ export class Engine {
     devices.onOnline = (deviceId) => this.resume(deviceId);
   }
 
-  start(): void {
+  private admitLocal: (() => void) | null = null;
+  start(held = false): void {
+    this.paused = held;
     this.quota.load();
-    this.resume(this.devices.local.id);
+    if (held) {
+      // Prepare the actual startup reads before reporting trial health. Do not replay or
+      // dispatch jobs until the supervisor has durably promoted this version.
+      this.store.one("SELECT 1 FROM tasks WHERE status IN ('queued','running') LIMIT 1");
+      this.store.one('SELECT 1 FROM messages WHERE state=0 LIMIT 1');
+      this.admitLocal = this.planResume(this.devices.local.id);
+    } else this.resume(this.devices.local.id);
     // 잠들었다 깨어도 벽시계로 다시 본다. 때가 된 작업이 없으면 아무것도 읽지 않는다.
     this.timer = setInterval(() => {
+      if (this.paused) return;
       this.compactIdle(); this.wake(); this.cleanPreviews();
       // Retry lost/timed-out Git probes without requiring a new chat turn.
       for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT t.project_id FROM tasks t JOIN task_log l ON l.task_id=t.id AND l.kind='worktree' WHERE t.status='queued'`)) this.pump(p.project_id);
     }, 20_000);
+  }
+  admitUpdate(): void {
+    const resume = this.admitLocal;
+    this.admitLocal = null;
+    this.paused = false;
+    resume?.();
   }
   stop(): void { if (this.timer) clearInterval(this.timer); }
   pause(): void { this.paused = true; this.stop(); }
@@ -118,14 +139,19 @@ export class Engine {
   memory(projectId: string): Memory { return new Memory(join(dataDir(), 'projects', projectId, 'memory')); }
 
   /** 기기가 (다시) 붙었다. 돌던 실행의 놓친 이벤트를 받고, 기다리던 일을 시작한다. */
-  private resume(deviceId: string): void {
-    this.quota.reconnect(deviceId);
-    this.worktrees.reset(deviceId);
-    for (const r of this.store.all<RunRow>(`SELECT * FROM runs WHERE status='running' AND device_id=?`, deviceId)) {
-      if ((r.meta.worktree && r.meta.stopRequested) || (r.kind === 'image' && r.meta.dropped)) void this.devices.call(deviceId, 'run.stop', { runId: r.id }).catch(() => {});
-      this.devices.replay(deviceId, r.id, this.live.get(r.id)?.seq ?? r.seq);
-    }
-    for (const p of this.store.all<Project>('SELECT * FROM projects WHERE archived=0')) { this.tick(p.id); this.pump(p.id); }
+  private resume(deviceId: string): void { this.planResume(deviceId)(); }
+  private planResume(deviceId: string): () => void {
+    const runs = this.store.all<RunRow>(`SELECT * FROM runs WHERE status='running' AND device_id=?`, deviceId);
+    const projects = this.store.all<{ id: string }>('SELECT id FROM projects WHERE archived=0');
+    return () => {
+      this.quota.reconnect(deviceId);
+      this.worktrees.reset(deviceId);
+      for (const r of runs) {
+        if ((r.meta.worktree && r.meta.stopRequested) || (r.kind === 'image' && r.meta.dropped)) void this.devices.call(deviceId, 'run.stop', { runId: r.id }).catch(() => {});
+        this.devices.replay(deviceId, r.id, this.live.get(r.id)?.seq ?? r.seq);
+      }
+      for (const { id } of projects) { this.tick(id); this.pump(id); }
+    };
   }
 
   folderViews(projectId: string): FolderView[] {
@@ -433,7 +459,7 @@ export class Engine {
     if (run.meta.gap) this.store.addMessage({ project_id: pid, role: 'notice', body: '앞 대화의 오래된 부분을 요약하지 못한 채 새 세션으로 이어 갑니다. 기록은 그대로 남아 있어, 필요하면 찾아 읽습니다.' });
     const messageId = this.store.addMessage({ project_id: pid, role: 'assistant', body: reply.body, meta: { runId: run.id, actions: reply.actions.map(brief) } });
     this.remember(run, messageId);
-    void this.act(pid, reply.actions, reply.errors, chain).catch((err) => log('명령 처리 실패:', err));
+    this.settle(this.act(pid, reply.actions, reply.errors, chain).catch((err) => log('명령 처리 실패:', err)));
   }
 
   private remember(run: RunRow, lastMessage: number): void {
@@ -777,7 +803,7 @@ export class Engine {
     const isolated = w ? `\n\n(host: Worktree ${w.status}${w.branch ? ` on ${w.branch}` : ''}${w.reason ? ` — ${w.reason}` : ''}. ${w.status === 'ready' ? 'Not integrated. Verify the report/tests and get explicit user approval before task integrate.' : 'Not integrated; the task checkout is preserved if created.'})` : '';
     const report = (note = ''): void => this.reportTask(run, e, status, result, chain, note + moved + isolated);
     return () => {
-      if (e.ok && actions.length + reply.errors.length) void this.actTask(t.id, actions, reply.errors, chain).then((note) => { if (note !== null) report(note); }).catch((err) => log('작업 명령 처리 실패:', err));
+      if (e.ok && actions.length + reply.errors.length) this.settle(this.actTask(t.id, actions, reply.errors, chain).then((note) => { if (note !== null) report(note); }).catch((err) => log('작업 명령 처리 실패:', err)));
       else report();
     };
   }

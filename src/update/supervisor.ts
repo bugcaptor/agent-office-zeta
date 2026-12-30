@@ -158,6 +158,7 @@ class Supervisor {
     this.approval = null;
   }
   private request(q: UpdateRequest): void {
+    if (!['check', 'apply', 'policy', 'cancel'].includes(q.action)) throw new HttpError(409, '서명 보관함 설치에서는 Git 공급원을 사용할 수 없습니다');
     if (this.working || this.stop) throw new HttpError(409, '업데이트 처리가 진행 중입니다');
     if (q.action === 'check') {
       this.check();
@@ -183,7 +184,9 @@ class Supervisor {
 
   private start(v: Release): Running {
     if (this.stop || !this.stored(v)) throw new Error('시작할 검증된 릴리스가 없습니다');
-    const env = { ...process.env, AOZ_HOME: this.data, AOZ_UPDATE_CHILD: '1' };
+    const env: NodeJS.ProcessEnv = { ...process.env, AOZ_HOME: this.data, AOZ_UPDATE_CHILD: '1' };
+    delete env.AOZ_UPDATE_GIT_SHA;
+    delete env.AOZ_UPDATE_LEASE_PORT;
     const child = fork(join(this.dir(v), 'bin', 'aoz.mjs'), ['serve', '--port', String(this.port)], {
       cwd: this.dir(v), env, execArgv: [], detached: true, stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     });
