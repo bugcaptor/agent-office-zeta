@@ -1,6 +1,7 @@
 import { ACCESS, api, attempt, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, html, Icon, LABEL, Link, Markdown, money, Portrait, STATUS, taskDeviceName, toast, tokens, useBusy, useData, useEffect, useRef, useState, when } from '/lib.js';
 import { LeadTab } from '/character.js';
 import { MediaScope } from '/media.js';
+import { Pane } from '/pane.js';
 
 export function Panel({ pid, tab, taskId, view, state, onClose }) {
   const go2 = (t) => go(`/p/${pid}/${t}`);
@@ -8,8 +9,8 @@ export function Panel({ pid, tab, taskId, view, state, onClose }) {
   return html`<aside class="panel"><nav class="tabs" role="tablist">
       ${(view.project.solo ? [['memory', '기억'], ['settings', '설정']] : [['tasks', `작업${active ? ` ${active}` : ''}`], ['memory', '기억'], ['character', '캐릭터'], ['settings', '설정']]).map(([k, label]) => html`<button role="tab" aria-selected=${tab === k} onClick=${() => go2(k)}>${label}</button>`)}
       <button class="ghost only-medium" aria-label="닫기" onClick=${onClose}><${Icon} name="close" /></button></nav>
-    <div class="scroll">${tab === 'memory' ? html`<${MemoryTab} key=${pid} pid=${pid} />` : tab === 'character' ? html`<${LeadTab} key=${pid} project=${view.project} state=${state} />` : tab === 'settings' ? html`<${Settings} key=${pid} view=${view} state=${state} />`
-      : taskId ? html`<${TaskView} key=${taskId} pid=${pid} id=${taskId} state=${state} />` : html`<${TaskList} pid=${pid} view=${view} state=${state} />`}</div></aside>`;
+    ${tab !== 'memory' && tab !== 'character' && tab !== 'settings' ? (taskId ? html`<${TaskView} key=${`${pid}/${taskId}`} pid=${pid} id=${taskId} state=${state} />` : html`<${TaskList} key=${pid} pid=${pid} view=${view} state=${state} />`)
+      : html`<div class="scroll" key=${`${pid}/${tab}`}>${tab === 'memory' ? html`<${MemoryTab} pid=${pid} />` : tab === 'character' ? html`<${LeadTab} project=${view.project} state=${state} />` : html`<${Settings} view=${view} state=${state} />`}</div>`}</aside>`;
 }
 
 function TaskMachine({ task, devices }) {
@@ -18,30 +19,29 @@ function TaskMachine({ task, devices }) {
 }
 
 function TaskList({ pid, view, state }) {
-  if (!view.tasks.length) return html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>`;
-  return html`<ul class="list tasks">${view.tasks.map((t) => { const who = faceOf(state, t); return html`<li key=${t.id}><${Link} to=${`/p/${pid}/tasks/${t.id}`}><${Portrait} who=${who} /><div><b>${t.title}</b>
-    <small><i class=${'dot ' + t.status} />${who ? `${who.name}, ` : ''}${STATUS[t.status]} ${when(t.updated_at)}</small><small class="task-meta"><span>${t.label}, ${LABEL[t.backend]}</span><${TaskMachine} task=${t} devices=${state.devices} /></small></div><//></li>`; })}</ul>`;
+  return html`<${Pane} id=${`${pid}/tasks`}>${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${view.tasks.map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id}><${Link} to=${`/p/${pid}/tasks/${t.id}`}><${Portrait} who=${who} /><div><b>${t.title}</b>
+    <small><i class=${'dot ' + t.status} />${who ? `${who.name}, ` : ''}${STATUS[t.status]} ${when(t.updated_at)}</small><small class="task-meta"><span>${t.label}, ${LABEL[t.backend]}</span><${TaskMachine} task=${t} devices=${state.devices} /></small></div><//></li>`; })}</ul>`}<//>`;
 }
 
 function TaskView({ pid, id, state }) {
   const { data, error } = useData(`/tasks/${id}`, (e) => e.type === 'task' && e.id === Number(id));
   const [text, set] = useState(''), [busy, run] = useBusy();
-  if (error && !data) return html`<p class="pad bad-text">${error}</p>`;
-  if (!data) return html`<p class="pad dim">불러오는 중</p>`;
+  const pane = (body) => html`<${Pane} id=${`${pid}/tasks/${id}`}>${body}<//>`;
+  if (!data) return pane(html`<p class=${'pad ' + (error ? 'bad-text' : 'dim')}>${error ?? '불러오는 중'}</p>`);
   const { task: t, log, usage: u } = data, active = t.status === 'running' || t.status === 'queued';
   const send = (e) => { e.preventDefault(); run(() => api('POST', `/tasks/${id}/send`, { text })).then((ok) => ok && set('')); };
-  return html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
+  return pane(html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
     <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim task-meta"><span><i class=${'dot ' + t.status} />${STATUS[t.status]}, ${t.label}, ${LABEL[t.backend]} ${t.model ?? ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
       ${t.requestedPermissionMode && html`<p class="dim">${t.status === 'queued' ? '이전 실행 ' : ''}Claude 권한: 요청 ${t.requestedPermissionMode} · 보고 ${t.permissionMode ?? '확인되지 않음'}</p>`}
       ${u.runs > 0 && html`<p class="dim">토큰 ${tokens(u.input + u.cache_read + u.cache_write)} 읽음 (캐시 ${hitRate(u)}%), ${tokens(u.output)} 씀, ${u.unpriced ? '비용 알 수 없음' : `약 ${money(u.cost)}`}</p>`}
       ${state.characters.length > 0 && html`<select class="bare" aria-label="이 작업의 얼굴" value=${t.character_id ?? ''} onChange=${(e) => attempt(() => api('PATCH', `/tasks/${id}`, { character_id: e.target.value || null }))}><option value="">얼굴 없음</option>${state.characters.map((c) => html`<option value=${c.id}>${c.name}</option>`)}</select>`}</div></div>
     <${MediaScope} pid=${pid} className="stack">
-      <ol class="log">${log.map((l) => html`<li key=${l.id} class=${l.kind}>${l.kind === 'text' || l.kind === 'user' ? html`<${Markdown} text=${l.body} plain=${l.kind === 'user'} />` : l.kind === 'tool' ? html`<code>${l.body}</code>` : html`<p>${l.body}</p>`}</li>`)}
+      <ol class="log">${log.map((l) => html`<li key=${l.id} data-row=${l.id} class=${l.kind}>${l.kind === 'text' || l.kind === 'user' ? html`<${Markdown} text=${l.body} plain=${l.kind === 'user'} />` : l.kind === 'tool' ? html`<code>${l.body}</code>` : html`<p>${l.body}</p>`}</li>`)}
         ${t.status === 'running' && html`<li class="waiting">일하고 있습니다</li>`}</ol>
-      ${!active && t.result && !log.some((l) => l.kind === 'text' && l.body.trim() === t.result.trim()) && html`<details><summary>작업 결과</summary><${Markdown} text=${t.result} /></details>`}
+      ${!active && t.result && !log.some((l) => l.kind === 'text' && l.body.trim() === t.result.trim()) && html`<details data-row="result"><summary>작업 결과</summary><${Markdown} text=${t.result} /></details>`}
     <//>
-    <form class="stack" onSubmit=${send}><textarea rows="3" aria-label="이 작업에 이어서 지시" placeholder="이 작업에 이어서 지시" value=${text} onInput=${(e) => set(e.target.value)} />
-      <div class="buttons"><button class="primary" disabled=${!text.trim() || busy}>지시하기</button>${active && html`<button type="button" class="quiet" onClick=${() => attempt(() => api('POST', `/tasks/${id}/stop`))}>작업 중단</button>`}</div></form></div>`;
+    <form class="stack" data-row="reply" onSubmit=${send}><textarea rows="3" aria-label="이 작업에 이어서 지시" placeholder="이 작업에 이어서 지시" value=${text} onInput=${(e) => set(e.target.value)} />
+      <div class="buttons"><button class="primary" disabled=${!text.trim() || busy}>지시하기</button>${active && html`<button type="button" class="quiet" onClick=${() => attempt(() => api('POST', `/tasks/${id}/stop`))}>작업 중단</button>`}</div></form></div>`);
 }
 
 const TYPES = { rule: '규칙', decision: '결정', fact: '사실', reference: '참고' };
