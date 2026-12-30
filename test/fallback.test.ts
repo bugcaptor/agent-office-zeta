@@ -370,6 +370,10 @@ for (const width of [1440, 390]) test(`Chrome 대체 AI ${width}px: 암호, 설�
 
     await open(`/p/${pid}`);
     await until(`document.querySelector('.task-summary-item.held')?.textContent.includes('Claude Code(으)로 바꿀 수 있음')`, '요약');
+    await open(`/p/${pid}/tasks`);
+    const waiting = `document.querySelector('.tasks a[href$="/tasks/${one}"]')`;
+    await until(`${waiting}?.textContent.includes('확인 필요')`, '전환 승인 대기 작업');
+    assert.equal(await js(`${waiting}.matches('.task-muted')`), false);
     await open(`/p/${pid}/tasks/${one}`);
     await until(`document.querySelector('.switch')?.textContent.includes('승인 암호를 먼저')`, '암호 안내');
     await open('/settings');

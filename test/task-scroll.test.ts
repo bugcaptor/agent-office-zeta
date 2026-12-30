@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
@@ -79,6 +80,82 @@ test('Chrome 작업 배지: 실제 CLI/API, 이전 실행 분리, 기존 얼굴�
     await eventually(() => js(`!!document.querySelector('${link(pi)}')`), '모바일 목록');
     await js(`document.querySelector('${link(pi)}').click()`);
     await eventually(() => js(`document.querySelector('.panel .lead .backend-badge')?.title === 'Pi'`), '실행 이력이 없는 상세의 배지');
+    assert.deepEqual(errors, []);
+  });
+});
+
+test('Chrome 작업 목록: 완료·중단만 흐리고 hover와 키보드 초점에서 복원', { skip: !chrome, timeout: 35_000 }, async (t) => {
+  const f = await fixture(t);
+  const [done, stopped, failed, blocked, running, queued] = ['done', 'stopped', 'failed', 'blocked', 'running', 'queued'].map((s) => {
+    const id = f.addTask(pid, `강조 확인 ${s}`, s);
+    f.store.update('tasks', { id }, { model: 'opus', effort: 'high' });
+    return id;
+  });
+  await chromeSession(chrome!, join(home, 'task-muted'), async ({ send, js, errors }) => {
+    const row = (id: number) => `document.querySelector('.tasks [data-row="${id}"] > a')`;
+    const appearance = `(a) => {
+      const style = (s) => getComputedStyle(a.querySelector(s));
+      const color = ['b', 'small', '.task-effort', '.backend-badge', '.task-machine', '.task-machine .icon'].map(s => style(s).color);
+      const dot = style('.dot').backgroundColor, avatar = [style('.portrait').filter, style('.portrait').opacity];
+      return { color, dot, avatar };
+    }`;
+    const look = (id: number) => js(`(${appearance})(${row(id)})`);
+    const contrast = `(a) => {
+      const ctx = document.createElement('canvas').getContext('2d');
+      const luminance = (color) => {
+        ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1);
+        return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map(v => v / 255)
+          .map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4)
+          .reduce((n, v, i) => n + v * [.2126, .7152, .0722][i], 0);
+      };
+      return ['b', 'small', '.task-effort', '.backend-badge', '.task-machine'].map(s => {
+        const { color, backgroundColor } = getComputedStyle(a.querySelector(s));
+        const fg = luminance(color), bg = luminance(backgroundColor === 'rgba(0, 0, 0, 0)' ? getComputedStyle(a.closest('.panel')).backgroundColor : backgroundColor);
+        return (Math.max(fg, bg) + .05) / (Math.min(fg, bg) + .05);
+      });
+    }`;
+    const mouse = (x: number, y: number) => send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    const key = async (key: string, code: number) => {
+      for (const type of ['rawKeyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: code });
+    };
+    for (const [width, scheme] of [[1440, 'light'], [320, 'dark']] as const) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 760, deviceScaleFactor: 1, mobile: width < 500 });
+      await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });
+      if (scheme === 'light') await send('Page.navigate', { url: `${f.origin}/p/${pid}/tasks` });
+      await eventually(() => js(`!!${row(done)}`), '작업 목록');
+      await js(`document.activeElement.blur()`); await mouse(0, 0);
+      const normal = await look(running), idle = await look(done);
+      assert.deepEqual(idle.color, (await look(stopped)).color);
+      assert.ok(idle.color.every((color: string, i: number) => color !== normal.color[i]), `${scheme}: 제목과 보조 정보·아이콘을 흐리게 표시`);
+      assert.notDeepEqual(idle.avatar, normal.avatar);
+      for (const id of [queued, failed, blocked]) {
+        const style = await look(id);
+        assert.deepEqual([style.color, style.avatar], [normal.color, normal.avatar]);
+      }
+      assert.equal((await look(failed)).dot, (await look(blocked)).dot);
+      assert.notEqual((await look(failed)).dot, idle.dot);
+      for (const id of [done, stopped]) {
+        assert.ok((await js(`(${contrast})(${row(id)})`)).every((ratio: number) => ratio >= 4.5), `${scheme}: 작은 글자도 대비 4.5:1 이상`);
+        assert.ok(await js(`${row(id)}.scrollWidth <= ${row(id)}.clientWidth`));
+      }
+      if (process.env.AOZ_TEST_SHOTS) writeFileSync(join(process.env.AOZ_TEST_SHOTS, `task-muted-${scheme}-${width}.png`), Buffer.from((await send('Page.captureScreenshot')).data, 'base64'));
+      if (scheme === 'light') {
+        const [x, y] = await js(`(() => { const a = ${row(stopped)}; a.scrollIntoView({ block: 'nearest' }); const r = a.getBoundingClientRect(); return [r.x + 12, r.y + r.height / 2]; })()`);
+        await mouse(x, y);
+        assert.ok(await js(`${row(stopped)}.matches(':hover')`));
+        const hovered = await look(stopped);
+        assert.deepEqual([hovered.color, hovered.avatar], [normal.color, normal.avatar]);
+        await mouse(0, 0);
+      }
+      await js(`${row(stopped)}.focus()`); await key('Tab', 9);
+      assert.ok(await js(`document.activeElement === ${row(done)} && ${row(done)}.matches(':focus-visible') && getComputedStyle(${row(done)}).outlineStyle === 'solid'`));
+      const focused = await look(done);
+      assert.deepEqual([focused.color, focused.avatar], [normal.color, normal.avatar]);
+      assert.notEqual(focused.dot, idle.dot);
+    }
+    await key('Enter', 13);
+    await eventually(() => js(`document.querySelector('.panel .lead h2')?.textContent === '강조 확인 done'`), '키보드로 상세 열기');
+    assert.equal(await js(`getComputedStyle(document.querySelector('.panel .lead .portrait')).filter`), 'none');
     assert.deepEqual(errors, []);
   });
 });

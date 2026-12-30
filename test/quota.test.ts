@@ -333,12 +333,15 @@ for (const width of [1440, 390]) test(`Chrome 사용량 회복 대기 ${width}px
     const fits = async (selector: string) => assert.ok(await js(`(() => { const e = document.querySelector('${selector}'), r = e.getBoundingClientRect(); return r.width > 0 && r.right <= innerWidth + 1 && e.scrollWidth <= e.clientWidth + 1; })()`), `${selector}이(가) 화면을 넘지 않음`);
     await send('Page.navigate', { url: `${origin}/p/${pid}` });
     await wait(`document.querySelector('.task-summary')?.textContent.includes('진행 중 1 · 대기 0 · 사용량 회복 대기 2')`, '진행 요약');
-    assert.match(await js(`document.querySelector('.task-summary-item.held').textContent`), /5시간 3% 남음 · 2시간 10분 뒤 초기화/);
+    // 요약에는 대기열 끝의 한 작업만 나오고, 두 작업의 한도는 목록에서 각각 확인한다.
+    assert.match(await js(`document.querySelector('.task-summary-item.held[href$="/${full}"]').textContent`), /5시간 0% 남음 · 2시간 10분 뒤 초기화/);
     await fits('.task-summary'); await shot('summary');
 
     await send('Page.navigate', { url: `${origin}/p/${pid}/tasks` });
     await wait(`document.querySelectorAll('.tasks .dot.held').length === 2`, '작업 목록');
+    assert.equal(await js(`document.querySelectorAll('.tasks .task-muted .dot.held').length`), 0);
     assert.match(await js(`document.querySelector('.tasks a[href$="/${short}"]').textContent`), /사용량 회복 대기.*5시간 3% 남음/);
+    assert.match(await js(`document.querySelector('.tasks a[href$="/${full}"]').textContent`), /사용량 회복 대기.*5시간 0% 남음/);
     await fits('.panel .tasks'); await shot('list');
     await js(`document.querySelector('.tasks a[href$="/${full}"]').click()`);
     await wait(`document.querySelector('.hold')?.textContent.includes('구독 한도를 다 써서')`, '다 쓴 한도');

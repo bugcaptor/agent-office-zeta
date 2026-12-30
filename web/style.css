@@ -152,6 +152,16 @@ fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 1re
 .task-machine { display: inline-flex; align-items: center; gap: .25rem; min-width: 0; max-width: 100%; padding: 0 .35rem; border-radius: 5px; background: var(--sunk); color: var(--soft); font-size: .8rem; }
 .task-machine .icon { width: .9rem; height: .9rem; } .task-machine > span { min-width: 0; }
 .tasks .task-machine > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 지난 작업도 링크이므로 글자 대비와 키보드 초점은 유지한다. */
+.list.tasks .task-muted:focus-visible { background: var(--ground); outline-offset: -2px; }
+.tasks .task-muted:not(:hover, :focus-visible) { --task-muted-meta: color-mix(in srgb, var(--soft) 92%, var(--paper)); }
+.tasks .task-muted:not(:hover, :focus-visible) b { color: color-mix(in srgb, var(--ink) 36%, var(--soft)); }
+.tasks .task-muted:not(:hover, :focus-visible) :is(small, .task-effort, .task-machine) { color: var(--task-muted-meta); }
+.tasks .task-muted:not(:hover, :focus-visible) .task-machine { background: color-mix(in srgb, var(--sunk) 25%, var(--paper)); }
+.tasks .task-muted:not(:hover, :focus-visible) .backend-badge { color: color-mix(in srgb, var(--tie) 38%, var(--task-muted-meta)); background: color-mix(in srgb, var(--tint) 50%, var(--paper)); }
+.tasks .task-muted:not(:hover, :focus-visible) .dot { background: var(--task-muted-meta); }
+.tasks .task-muted:not(:hover, :focus-visible) .dot.done { background: color-mix(in srgb, var(--teal) 55%, var(--task-muted-meta)); }
+.tasks .task-muted:not(:hover, :focus-visible) .portrait { filter: saturate(.5); opacity: .78; }
 .imports > li { display: flex; align-items: center; gap: .7rem; padding: .5rem 0; } .imports > li + li { border-top: 1px solid var(--line); } .imports > li > div { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; } .imports select { width: 11rem; flex: none; }
 .drafts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr)); gap: .75rem; } .drafts img, .blank { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; object-position: top; border-radius: 8px; display: block; } .blank { display: grid; place-content: center; text-align: center; padding: .5rem; font-size: .8rem; background: var(--sunk); color: var(--soft); overflow: hidden; overflow-wrap: anywhere; } .blank.running { animation: pulse 1.8s ease-in-out infinite; } .blank.failed { color: var(--bad); } .drafts .buttons { justify-content: space-between; margin-top: .3rem; }
 .linked { display: grid; gap: .8rem; } .linked li { display: flex; gap: .6rem; align-items: flex-start; } .linked li > div { flex: 1; min-width: 0; display: grid; gap: .2rem; } .linked small, .folders small { overflow-wrap: anywhere; } .linked:empty { display: none; }
