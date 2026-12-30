@@ -1,6 +1,6 @@
 import { Component } from 'preact';
 import { useMemo } from 'preact/hooks';
-import { api, attempt, Bar, duration, faceOf, go, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useData, useEffect, useNow, useRef, useState, when } from '/lib.js';
+import { api, attempt, Bar, duration, faceOf, go, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
 import { PAGE } from '/chat-history.js';
 import { LiveReply } from '/chat-live.js';
 import { useChatWindow } from '/chat-window.js';
@@ -121,15 +121,33 @@ export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {
 }
 
 function Composer({ pid, running, offline }) {
-  const key = `draft:${pid}`, box = useRef(null), picker = useRef(null), [text, set] = useState(''), [busy, setBusy] = useState(false);
+  const key = `draft:${pid}`, box = useRef(null), picker = useRef(null), composing = useRef(false);
+  const [text, set] = useState(''), [busy, setBusy] = useState(false);
   useEffect(() => { set(localStorage.getItem(key) ?? ''); }, [pid]);
-  useEffect(() => { const b = box.current; b.style.height = 'auto'; b.style.height = `${Math.min(b.scrollHeight, 240)}px`; }, [text]);
+  const resize = () => {
+    const b = box.current, top = b.scrollTop;
+    b.style.height = 'auto'; b.style.height = `${b.scrollHeight}px`;
+    if (top) b.scrollTop = top;
+  };
+  useLayoutEffect(resize, [text]);
+  useLayoutEffect(() => {
+    // Rotation and the appearance of a stop button can rewrap unchanged text.
+    let width;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width === width) return;
+      width = entry.contentRect.width;
+      resize();
+    });
+    observer.observe(box.current);
+    return () => observer.disconnect();
+  }, []);
+  const usingMouse = () => matchMedia('(pointer: fine)').matches;
   const change = (v) => { set(v); try { v ? localStorage.setItem(key, v) : localStorage.removeItem(key); } catch { /* 저장 공간이 없어도 보낼 수는 있다 */ } };
   const send = async () => {
-    if (!text.trim() || busy) return;
+    if (!text.trim() || busy || composing.current) return;
     setBusy(true);
     if (await attempt(() => api('POST', `/projects/${pid}/messages`, { text }))) change('');
-    setBusy(false); box.current?.focus();
+    setBusy(false); if (usingMouse()) box.current?.focus();
   };
   const sendFile = async (e) => {
     const f = e.currentTarget.files[0];
@@ -138,12 +156,13 @@ function Composer({ pid, running, offline }) {
     if (f.size > MAX_MEDIA) return toast('미디어는 파일당 100MB까지 보낼 수 있습니다', true);
     setBusy(true);
     await attempt(() => api('POST', `/projects/${pid}/media?name=${encodeURIComponent(f.name)}`, f));
-    setBusy(false); box.current?.focus();
+    setBusy(false); if (usingMouse()) box.current?.focus();
   };
   return html`<form class="composer" onSubmit=${(e) => { e.preventDefault(); send(); }}>
     ${offline && html`<p class="dim">대화를 맡은 기기가 꺼져 있습니다. 보낸 말은 다시 연결되면 전달됩니다.</p>`}
     <div class="inputbox"><textarea ref=${box} rows="1" aria-label="메시지" placeholder="메시지 입력" value=${text} onInput=${(e) => change(e.target.value)}
-      onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && matchMedia('(pointer: fine)').matches) { e.preventDefault(); send(); } }} />
+      onCompositionStart=${() => { composing.current = true; }} onCompositionEnd=${() => { composing.current = false; }}
+      onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.isComposing && e.keyCode !== 229 && usingMouse()) { e.preventDefault(); send(); } }} />
       <button type="button" class="ghost" title="미디어 보내기" aria-label="미디어 보내기" disabled=${busy} onClick=${() => picker.current.click()}><${Icon} name="plus" /></button>
       <input type="file" hidden ref=${picker} accept=${MEDIA_ACCEPT} onChange=${sendFile} />
       ${running && html`<button type="button" class="ghost" aria-label="답변 멈추기" onClick=${() => attempt(() => api('POST', `/projects/${pid}/stop`))}><${Icon} name="stop" /></button>`}

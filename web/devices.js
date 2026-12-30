@@ -21,7 +21,7 @@ function DeviceCard({ d, here, linked, limits }) {
   const [adding, setAdding] = useState(false), [name, setName] = useState(null), [keyFor, setKeyFor] = useState(null);
   const rename = () => { const v = name; setName(null); if (v !== null && v.trim() && v !== d.name) attempt(() => device(d.id, 'device.rename', { name: v })); };
   return html`<section class=${'device' + (d.online ? '' : ' off')}><header><${Icon} name="device" />
-      <input class="title" aria-label="기기 이름" disabled=${!d.online} value=${name ?? d.name} onInput=${(e) => setName(e.target.value)} onBlur=${rename} onKeyDown=${(e) => { if (e.key === 'Enter') e.target.blur(); }} />
+      <input class="title" aria-label="기기 이름" disabled=${!d.online} value=${name ?? d.name} onInput=${(e) => setName(e.target.value)} onBlur=${rename} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) e.target.blur(); }} />
       <small>${PLATFORM[d.platform] ?? d.platform}${d.self ? ', 이 허브' : ''}${d.online ? '' : `, 꺼짐 (${when(d.lastSeen)})`}</small>
       ${d.online && html`<button class="ghost" title="설치된 도구 다시 찾기" aria-label="설치된 도구 다시 찾기" onClick=${() => attempt(() => device(d.id, 'device.refresh'), '다시 찾았습니다')}><${Icon} name="refresh" /></button>`}
       ${!d.self && html`<${Confirm} label="기기 빼기" again="정말 빼기" onConfirm=${() => attempt(() => api('DELETE', `/devices/${d.id}`), '기기를 뺐습니다')} />`}</header>

@@ -8,6 +8,7 @@ import { Login } from '/lan.js';
 import { Usage } from '/usage.js';
 import { Settings } from '/settings.js';
 import { ProjectForm, Setup } from '/setup.js';
+import { fitMobileViewport } from '/viewport.js';
 
 function App() {
   const [section, id, tab, sub] = useRoute(), [online, setOnline] = useState(true);
@@ -56,4 +57,5 @@ function ProjectView({ pid, tab, sub, state }) {
     <${Panel} pid=${pid} tab=${tab ?? (view.project.solo ? 'memory' : 'tasks')} taskId=${tab === 'tasks' ? sub : undefined} view=${view} state=${state} onClose=${() => go(`/p/${pid}`)} /></div>`;
 }
 
+fitMobileViewport();
 render(html`<${App} />`, document.getElementById('app'));

@@ -21,6 +21,8 @@ const md = (n: number) => `### 합성 메시지 ${n}\n\n${prose}\n\n- 목록 하
 async function fixture(t: TestContext) {
   const store = new Store(':memory:'), dev = new FakeDevice(), devices = new Devices(store, dev as any), engine = new Engine(store, devices);
   dev.onEvent = (id, seq, event) => devices.onEvent(dev.id, id, seq, event);
+  const call = dev.call.bind(dev);
+  dev.call = (method, params) => method === 'models.list' ? Promise.resolve([]) : call(method, params);
   saveConfig({ setup: true });
   const now = Date.now();
   const project = { device_id: dev.id, backend: 'claude', work_backend: 'claude', created_at: now };
@@ -185,6 +187,76 @@ for (const [width, height] of [[1440, 900], [390, 844]]) test(`Chrome 대화 ${w
       await js(`document.querySelector('a[href="/p/${pid}"]').click()`);
     }
     await wait(`document.querySelector('.chat h1')?.textContent === '긴 합성 대화' && ${rows}.length === 50`, '다시 들어와도 독립된 최신 기록');
+    assert.deepEqual(errors, []);
+  });
+});
+
+test('Chrome 모바일 입력: 16px, 키보드 높이 복구, 한글 조합과 화면 회전', { skip: !chrome, timeout: 45_000 }, async (t) => {
+  const f = await fixture(t);
+  await chromeSession(chrome!, join(home, 'mobile-input'), async ({ send, js, errors }) => {
+    const metrics = (width: number, height: number, mobile = true) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    await metrics(320, 680);
+    await send('Page.navigate', { url: `${f.origin}/p/${pid}` });
+    const wait = (condition: string, label: string) => eventually(() => js(condition), label).catch(async (e) => {
+      throw new Error(`${e.message}; ${JSON.stringify(await js(`({value:window.box?.value, height:window.box?.offsetHeight, bottom:${scroller} ? ${offset} : null, focused:document.activeElement === window.box})`))}; ${errors.join('; ')}`);
+    });
+    await wait(`${rows}.length === 50 && ${offset} < 2`, '최근 대화 바닥');
+    const check = async (condition: string, label: string) => assert.ok(await js(condition), label);
+    await js(`window.box = document.querySelector('.composer textarea');
+      window.wideOK = () => !scrollX && document.documentElement.scrollWidth === document.documentElement.clientWidth;
+      window.font = el => parseFloat(getComputedStyle(el).fontSize);
+      window.keyboard = (height, top = 0, scale = 1) => {
+        for (const [k, value] of Object.entries({ height, offsetTop: top, scale })) Object.defineProperty(visualViewport, k, { configurable: true, value });
+        visualViewport.dispatchEvent(new Event('resize')); visualViewport.dispatchEvent(new Event('scroll'));
+      };
+      window.restore = () => { for (const k of ['height', 'offsetTop', 'scale']) delete visualViewport[k]; visualViewport.dispatchEvent(new Event('resize')); };`);
+    await check(`font(box) >= 16 && wideOK() && !/maximum-scale|user-scalable/i.test(document.querySelector('meta[name=viewport]').content)`, '채팅 입력과 핀치 줌');
+    const firstHeight = await js(`box.offsetHeight`);
+    for (let i = 1; i <= 2; i++) {
+      await js(`box.focus(); keyboard(360, 22);`);
+      await wait(`document.querySelector('.app').offsetHeight === 360 && document.querySelector('.app').getBoundingClientRect().top === 22`, '레이아웃보다 작은 시각적 뷰포트');
+      await send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
+      await js(`box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }))`);
+      await send('Input.insertText', { text: '한글' });
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      await send('Input.insertText', { text: '두 번째 줄' });
+      await wait(`box.value.includes('한글\\n두 번째 줄') && box.offsetHeight > ${firstHeight} && ${offset} < 2`, '조합과 멀티라인 자동 높이');
+      await check(`wideOK() && box.getBoundingClientRect().bottom <= 382 && ${rows}.length === 50`, '입력창이 키보드 위에 있고 전송되지 않음');
+      await js(`box.blur(); restore();`);
+      await wait(`document.querySelector('.app').offsetHeight === 680 && !document.documentElement.style.getPropertyValue('--visible-top')`, '키보드 닫힘 복구');
+      await check(`box.value === ${JSON.stringify('한글\n두 번째 줄'.repeat(i))} && wideOK()`, '재포커스와 초안 보존');
+      await js(`box.setSelectionRange(box.value.length, box.value.length)`);
+    }
+    await js(`keyboard(340, 30, 2)`);
+    await wait(`document.querySelector('.app').offsetHeight === 680 && !document.documentElement.style.getPropertyValue('--visible-height')`, '확대 중에는 화면을 강제 맞춤하지 않음');
+    await js(`restore(); box.focus(); box.select()`);
+    await send('Input.insertText', { text: '한글 입력창 줄바꿈과 가로 화면에서 입력 높이가 바뀝니다. '.repeat(3) });
+    const portrait = await js(`box.offsetHeight`);
+    await metrics(844, 390);
+    await wait(`innerWidth === 844 && font(box) >= 16 && box.offsetHeight < ${portrait} && wideOK()`, '가로 회전 후 동일한 텍스트 높이 재측정');
+    await js(`keyboard(176, 0)`);
+    await wait(`document.querySelector('.app').offsetHeight === 176 && box.getBoundingClientRect().bottom <= 176 && ${scroller}.clientHeight > 0 && ${offset} < 2`, '가로 키보드 위에 입력창과 대화 스크롤 영역 표시');
+    await js(`restore()`);
+    await metrics(320, 680);
+    await wait(`innerWidth === 320 && box.offsetHeight === ${portrait}`, '세로 복귀 시 높이 복구');
+    await js(`box.blur(); document.querySelectorAll('.chat .only-medium')[0].click();`);
+    await wait(`!!document.querySelector('.project.open .tabs')`, '작업 패널');
+    await js(`[...document.querySelectorAll('.tabs [role=tab]')].find(e => e.textContent === '설정').click()`);
+    await wait(`!!document.querySelector('.settings textarea')`, '설정 패널');
+    await js(`window.panel = document.querySelector('.panel');
+      const field = panel.querySelector('textarea'), pane = panel.querySelector('.scroll');
+      field.focus({preventScroll:true}); pane.scrollTop = 0; keyboard(260, 16);
+      panel.querySelector('.settings').insertAdjacentHTML('beforeend', '<input type="search"><div contenteditable="plaintext-only">편집</div><div class="lead"><select class="bare"><option>선택</option></select></div>');`);
+    await wait(`panel.offsetHeight === 260 && panel.getBoundingClientRect().top === 16 && panel.querySelector('textarea').getBoundingClientRect().bottom <= 276`, '설정 패널과 포커스된 필드가 키보드 위에 표시');
+    await check(`wideOK() && panel.querySelector('.scroll').scrollWidth === panel.querySelector('.scroll').clientWidth &&
+      [...panel.querySelectorAll('input, textarea, select, [contenteditable]')].every(e => font(e) >= 16)`, '설정, 검색 유형과 편집 영역 16px 및 가로 넘침 없음');
+    await js(`document.activeElement.blur(); restore()`);
+    await wait(`panel.offsetHeight === 680`, '설정 패널 높이 복구');
+    await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await metrics(1440, 900, false);
+    await wait(`innerWidth === 1440 && font(box) === 15 && Math.abs(font(panel.querySelector('.lead select.bare')) - 13.2) < .01`, '데스크톱 입력 글자 디자인 유지');
     assert.deepEqual(errors, []);
   });
 });
