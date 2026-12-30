@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { noTokens, type BackendId, type RunEvent, type RunSpec, type Tokens } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
 import type { Load } from '../device/load.ts';
-import { cacheProfile, costOf } from '../usage/pricing.ts';
+import { usageCost } from '../usage/daily.ts';
+import { cacheProfile } from '../usage/pricing.ts';
 import { bytes, clip, dataDir, errorText, HttpError, id, log } from '../util.ts';
 import { parseReply, type Action } from './actions.ts';
 import { compactDue, decide, DEFAULT_OPEN_TOKENS, guessTokens, hitChance, roomIn, type Choice, type State } from './continuity.ts';
@@ -29,6 +30,7 @@ export type BusEvent =
   /** at: 이 조각이 시작하는 위치. 화면이 놓친 조각을 알아차린다. */
   | { type: 'delta'; projectId: string; runId: string; at: number; text: string }
   | { type: 'task'; projectId: string; id: number }
+  | { type: 'usage'; projectId: string }
   | { type: 'devices' }
   | { type: 'load'; loads: Record<string, Load | null> };
 
@@ -208,6 +210,7 @@ export class Engine {
     const runId = id('run');
     this.store.insert('runs', { ...o.row, id: runId, status: 'running', started_at: Date.now() });
     this.live.set(runId, { seq: 0, text: '' });
+    this.emit({ type: 'usage', projectId: o.row.project_id! });
     this.devices.call(o.row.device_id!, 'run.start', { ...o.spec, runId }).catch((e) => {
       // 연결이 막 끊겼다면 기기가 받았을 수도 있다. 다시 붙으면 replay가 가려 준다.
       if (this.devices.online(o.row.device_id!)) this.onEvent(runId, 1, { t: 'end', ok: false, text: '', error: errorText(e) });
@@ -231,8 +234,17 @@ export class Engine {
         return;
       }
       if (e.t === 'session') this.store.update('runs', { id: runId }, { native_id: e.id, model: e.model ?? run.model, seq });
-      else if (e.t === 'usage') this.account(run, e, seq);
-      else if (e.t === 'tool') {
+      else if (e.t === 'usage-part') {
+        this.store.tx(() => {
+          this.store.insert('usage_parts', { run_id: runId, seq, at: this.usageTime(run, e.at), cost_usd: usageCost(e.model ?? run.model, e.tokens, e.costUsd ?? null) });
+          this.store.update('runs', { id: runId }, { seq });
+        });
+        this.emit({ type: 'usage', projectId: run.project_id });
+        return;
+      } else if (e.t === 'usage') {
+        this.store.tx(() => this.account(run, e, seq));
+        this.emit({ type: 'usage', projectId: run.project_id });
+      } else if (e.t === 'tool') {
         if (run.task_id !== null) { this.flushTaskText(run.task_id, live); this.logTask(run.task_id, 'tool', `${e.name} ${e.detail}`.trim()); }
         this.store.update('runs', { id: runId }, { seq });
       } else if (e.t === 'image') { this.saveDraft(run, e.data); this.store.update('runs', { id: runId }, { seq }); }
@@ -246,6 +258,11 @@ export class Engine {
 
   private async ack(run: RunRow): Promise<void> { await this.devices.call(run.device_id, 'run.ack', { runId: run.id }).catch(() => {}); }
 
+  private usageTime(run: RunRow, at?: number): number {
+    const now = Date.now();
+    return at !== undefined && Number.isSafeInteger(at) ? Math.min(now, Math.max(run.started_at, at)) : now;
+  }
+
   /** 누적으로 보고하는 CLI는 직전 값과의 차이를 이번 실행의 몫으로 한다. */
   private account(run: RunRow, e: Extract<RunEvent, { t: 'usage' }>, seq: number): void {
     const model = e.model ?? run.model;
@@ -257,9 +274,11 @@ export class Engine {
       this.store.insert('cumulative', { native_id: run.native_id, body: JSON.stringify({ tokens: e.cumulative ? e.tokens : undefined, cost: e.costCumulative ? e.costUsd : undefined }) }, 'INSERT OR REPLACE');
     }
     const context = e.context ?? tokens.input + tokens.cacheRead + tokens.cacheWrite5m + tokens.cacheWrite1h + tokens.output;
+    // 예전 기기는 사용량 없는 응답도 0 토큰으로 보냈다. 실제 보고값이 있는지 알 수 없는 경우다.
+    const measured = e.at !== undefined || Object.values(e.tokens).some((n) => n > 0);
     this.store.update('runs', { id: run.id }, {
       seq, model, input: tokens.input, cache_read: tokens.cacheRead, cache_write_5m: tokens.cacheWrite5m, cache_write_1h: tokens.cacheWrite1h, output: tokens.output,
-      context, cost_usd: cost ?? costOf(model, tokens), meta: { ...run.meta, ttl: e.ttl, window: e.window },
+      context, cost_usd: usageCost(model, measured ? tokens : null, cost), usage_at: this.usageTime(run, e.at), meta: { ...run.meta, ttl: e.ttl, window: e.window },
     });
     if (e.window) this.windows.set(`${run.backend} ${model}`, e.window);
   }
@@ -272,6 +291,7 @@ export class Engine {
     this.live.delete(run.id);
     void this.ack(run);
     this.emit({ type: 'project', id: run.project_id });
+    this.emit({ type: 'usage', projectId: run.project_id });
     this.tick(run.project_id);
     this.pump(run.project_id);
   }

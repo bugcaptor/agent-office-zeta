@@ -40,7 +40,7 @@ export function useBus(fn) {
 }
 
 /** 서버 값을 읽고, `match`가 참인 변화가 오면 다시 읽는다. 늦게 온 옛 응답은 버린다. */
-export function useData(path, match = () => false) {
+export function useData(path, match = () => false, delay = 120) {
   const [state, set] = useState({ path: null, data: null, error: null });
   const turn = useRef(0), timer = useRef(null);
   const load = useCallback(async () => {
@@ -53,7 +53,7 @@ export function useData(path, match = () => false) {
   useBus((e) => {
     if (e.type !== 'open' && !match(e)) return;
     if (timer.current) return;
-    timer.current = setTimeout(() => { timer.current = null; load(); }, 120);
+    timer.current = setTimeout(() => { timer.current = null; load(); }, delay);
   });
   return { data: state.path === path ? state.data : null, error: state.path === path ? state.error : null, status: state.path === path ? state.status : undefined, reload: load };
 }

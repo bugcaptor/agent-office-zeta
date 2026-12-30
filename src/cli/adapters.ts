@@ -1,5 +1,5 @@
 import { clip } from '../util.ts';
-import { noTokens, type Adapter, type CliId, type LimitWindow, type RunEvent, type RunSpec } from './types.ts';
+import { hasTokenCounts, noTokens, type Adapter, type CliId, type LimitWindow, type RunEvent, type RunSpec } from './types.ts';
 
 const CHAT_ONLY = '이 대화에서는 도구를 쓰지 않는다. 답은 글과 aoz 블록으로만 한다.';
 
@@ -58,9 +58,11 @@ const claude: Adapter = {
           const c = u.cache_creation ?? {};
           const w1h = c.ephemeral_1h_input_tokens ?? 0;
           const w5m = c.ephemeral_5m_input_tokens ?? Math.max(0, (u.cache_creation_input_tokens ?? 0) - w1h);
-          out.push({ t: 'usage', cumulative: false, costUsd: m.total_cost_usd, costCumulative: true, context: context || undefined, window: m.modelUsage?.[model ?? '']?.contextWindow, model,
-            ttl: w1h ? '1h' : w5m ? '5m' : undefined,
-            tokens: { input: u.input_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite5m: w5m, cacheWrite1h: w1h, output: u.output_tokens ?? 0 } });
+          if (Number.isFinite(m.total_cost_usd) || hasTokenCounts(u, 'input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens')) {
+            out.push({ t: 'usage', cumulative: false, costUsd: m.total_cost_usd, costCumulative: true, context: context || undefined, window: m.modelUsage?.[model ?? '']?.contextWindow, model,
+              ttl: w1h ? '1h' : w5m ? '5m' : undefined,
+              tokens: { input: u.input_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite5m: w5m, cacheWrite1h: w1h, output: u.output_tokens ?? 0 } });
+          }
           if (m.is_error || m.subtype !== 'success') error = m.result || m.errors?.join('\n') || m.subtype;
           else final = m.result ?? '';
         }
@@ -101,8 +103,10 @@ const codex: Adapter = {
           done = true;
           const u = m.usage ?? {};
           const cached = u.cached_input_tokens ?? 0, write = u.cache_write_input_tokens ?? 0;
-          out.push({ t: 'usage', cumulative: true, model: spec.model,
-            tokens: { ...noTokens(), input: Math.max(0, (u.input_tokens ?? 0) - cached - write), cacheRead: cached, cacheWrite5m: write, output: u.output_tokens ?? 0 } });
+          if (hasTokenCounts(u, 'input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens')) {
+            out.push({ t: 'usage', cumulative: true, model: spec.model,
+              tokens: { ...noTokens(), input: Math.max(0, (u.input_tokens ?? 0) - cached - write), cacheRead: cached, cacheWrite5m: write, output: u.output_tokens ?? 0 } });
+          }
         } else if (m.type === 'turn.failed') error = m.error?.message ?? '실패';
         else if (m.type === 'error') error = m.message;
         return out;
@@ -125,7 +129,7 @@ const pi: Adapter = {
     return { args, stdin: spec.mode === 'work' ? inline(spec) : spec.prompt };
   },
   parser(spec, newSession) {
-    let text = '', last = '', error: string | undefined, done = false, context = 0, cost = 0, model: string | undefined, named = false;
+    let text = '', last = '', error: string | undefined, done = false, context = 0, cost = 0, model: string | undefined, named = false, measured = false;
     const sum = noTokens();
     return {
       line(m) {
@@ -137,16 +141,23 @@ const pi: Adapter = {
         else if (m.type === 'message_end' && m.message?.role === 'assistant') {
           const a = m.message, u = a.usage ?? {};
           model = `${a.provider}/${a.model}`;
-          sum.input += u.input ?? 0; sum.cacheRead += u.cacheRead ?? 0; sum.output += u.output ?? 0;
-          sum.cacheWrite1h += u.cacheWrite1h ?? 0; sum.cacheWrite5m += (u.cacheWrite ?? 0) - (u.cacheWrite1h ?? 0);
-          cost += u.cost?.total ?? 0;
+          const tokens = { input: u.input ?? 0, cacheRead: u.cacheRead ?? 0, output: u.output ?? 0,
+            cacheWrite1h: u.cacheWrite1h ?? 0, cacheWrite5m: (u.cacheWrite ?? 0) - (u.cacheWrite1h ?? 0) };
+          sum.input += tokens.input; sum.cacheRead += tokens.cacheRead; sum.output += tokens.output;
+          sum.cacheWrite1h += tokens.cacheWrite1h; sum.cacheWrite5m += tokens.cacheWrite5m;
+          const costUsd = u.cost?.total || undefined; // Pi는 가격 미상도 0으로 내므로, 그때는 기존 단가를 찾는다.
+          cost += costUsd ?? 0;
+          const interrupted = a.stopReason === 'error' || a.stopReason === 'aborted';
+          const observed = interrupted ? Object.values(tokens).some((n) => n > 0) : hasTokenCounts(u, 'input', 'cacheRead', 'cacheWrite', 'output');
+          measured ||= observed || costUsd !== undefined;
+          out.push({ t: 'usage-part', at: Date.now(), model, tokens: observed ? tokens : null, costUsd });
           context = u.totalTokens || context;
           last = (a.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('') || last;
           error = a.stopReason === 'error' || a.stopReason === 'aborted' ? a.errorMessage ?? a.stopReason : undefined;
           if (text && !text.endsWith('\n\n')) { text += '\n\n'; out.push({ t: 'text', delta: '\n\n' }); }
         } else if (m.type === 'agent_end') {
           done = true;
-          out.push({ t: 'usage', cumulative: false, tokens: { ...sum }, costUsd: cost || undefined, context: context || undefined, model });
+          if (measured) out.push({ t: 'usage', cumulative: false, tokens: { ...sum }, costUsd: cost || undefined, context: context || undefined, model });
         }
         return out;
       },
@@ -169,7 +180,7 @@ const agy: Adapter = {
     return { args, stdin: JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text: inline(spec) }] } }) + '\n' };
   },
   parser(spec) {
-    let text = '', last = '', error: string | undefined, done = false, context = 0;
+    let text = '', last = '', error: string | undefined, done = false, context = 0, measured = false;
     const sum = noTokens();
     return {
       line(m) {
@@ -179,9 +190,13 @@ const agy: Adapter = {
           const s = m.step_update ?? {};
           if (s.step_type === 'agent_response') {
             if (s.text_delta) { last += s.text_delta; text += s.text_delta; out.push({ t: 'text', delta: s.text_delta }); }
-            if (s.usage) {
-              sum.input += s.usage.input_tokens ?? 0; sum.cacheRead += s.usage.cache_read_tokens ?? 0; sum.output += s.usage.output_tokens ?? 0;
-              context = (s.usage.input_tokens ?? 0) + (s.usage.cache_read_tokens ?? 0) + (s.usage.output_tokens ?? 0);
+            const u = s.usage;
+            if (hasTokenCounts(u, 'input_tokens', 'cache_read_tokens', 'output_tokens')) {
+              measured = true;
+              const tokens = { ...noTokens(), input: u.input_tokens ?? 0, cacheRead: u.cache_read_tokens ?? 0, output: u.output_tokens ?? 0 };
+              sum.input += tokens.input; sum.cacheRead += tokens.cacheRead; sum.output += tokens.output;
+              context = tokens.input + tokens.cacheRead + tokens.output;
+              out.push({ t: 'usage-part', at: Date.now(), model: spec.model, tokens });
             }
           } else if (s.step_type === 'tool' && s.state === 'ACTIVE') {
             last = '';
@@ -191,8 +206,11 @@ const agy: Adapter = {
           done = true;
           const r = m.result ?? {};
           // result의 usage는 대화 누적이라 단계별 값의 합을 쓴다.
-          out.push({ t: 'usage', cumulative: false, model: spec.model, tokens: { ...sum }, context: context || undefined });
-          if (r.status !== 'SUCCESS') error = r.error || r.status;
+          if (r.status !== 'SUCCESS') {
+            error = r.error || r.status;
+            out.push({ t: 'usage-part', at: Date.now(), model: spec.model, tokens: null });
+          }
+          if (measured) out.push({ t: 'usage', cumulative: false, model: spec.model, tokens: { ...sum }, context: context || undefined });
         }
         return out;
       },

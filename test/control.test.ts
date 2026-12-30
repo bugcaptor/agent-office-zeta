@@ -187,9 +187,9 @@ test('작업마다 프로젝트 안에서 겹치지 않는 얼굴을 붙인다',
 test('프로젝트마다 따로 두던 캐릭터를 함께 쓰는 목록으로 옮긴다', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aoz-v1-')), file = join(dir, 'aoz.db'), old = new DatabaseSync(file);
   old.exec(`CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, character TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', look TEXT NOT NULL DEFAULT '', avatar TEXT, created_at INTEGER NOT NULL);
-    CREATE TABLE tasks(id INTEGER PRIMARY KEY, project_id TEXT); CREATE TABLE runs(id TEXT, project_id TEXT, kind TEXT);
+    CREATE TABLE tasks(id INTEGER PRIMARY KEY, project_id TEXT); CREATE TABLE runs(id TEXT, project_id TEXT, kind TEXT, ended_at INTEGER);
     INSERT INTO projects VALUES('p1','게임','하루','개발자','안경','v1',1),('p2','빈 것','','','',NULL,2),('p3','사진만','','','','v3',3);
-    INSERT INTO tasks VALUES(7,'p1'); INSERT INTO runs VALUES('r1','p1','image'),('r2','p1','chat'); PRAGMA user_version=1;`);
+    INSERT INTO tasks VALUES(7,'p1'); INSERT INTO runs VALUES('r1','p1','image',2),('r2','p1','chat',3); PRAGMA user_version=1;`);
   old.close();
   mkdirSync(join(dir, 'projects/p1/drafts'), { recursive: true }); mkdirSync(join(dir, 'projects/p1/memory'));
   for (const [f, body] of [['avatar', '사진'], ['character.json', '{}'], ['drafts/r1.img', '시안']]) writeFileSync(join(dir, 'projects/p1', f), body);

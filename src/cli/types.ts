@@ -39,8 +39,12 @@ export type RunEvent =
   | { t: 'text'; delta: string }
   | { t: 'tool'; name: string; detail: string }
   | { t: 'limits'; windows: LimitWindow[] }
+  /** 보고 시각을 붙인 개별 API 응답. tokens=null이면 응답의 사용량을 얻지 못했다. 실행 합계와는 별개다. */
+  | { t: 'usage-part'; at: number; tokens: Tokens | null; model?: string; costUsd?: number }
   | {
       t: 'usage';
+      /** 기기가 실행 합계를 받은 시각. 재전송해도 바뀌지 않는다. */
+      at?: number;
       tokens: Tokens;
       /** 세션 누적값이면 허브가 직전 값과의 차이를 쓴다. */
       cumulative: boolean;
@@ -58,6 +62,7 @@ export type RunEvent =
   | { t: 'end'; ok: boolean; text: string; error?: string };
 
 export const noTokens = (): Tokens => ({ input: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 0 });
+export const hasTokenCounts = (usage: Record<string, unknown> | undefined, ...keys: string[]): boolean => keys.some((key) => Number.isFinite(usage?.[key]));
 
 export interface Launch { args: string[]; stdin: string; env?: Record<string, string> }
 

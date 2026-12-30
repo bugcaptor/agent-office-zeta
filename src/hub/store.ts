@@ -39,8 +39,14 @@ export interface RunRow {
   id: string; project_id: string; task_id: number | null; kind: RunKind; backend: BackendId; model: string | null; device_id: string;
   status: 'running' | 'done' | 'failed'; started_at: number; ended_at: number | null; idle_ms: number | null; seq: number;
   native_id: string | null; input: number; cache_read: number; cache_write_5m: number; cache_write_1h: number; output: number;
-  context: number; cost_usd: number | null; meta: any; error: string | null;
+  context: number; cost_usd: number | null; usage_at: number | null; meta: any; error: string | null;
 }
+
+// 열린 실행의 끝은 정해지지 않았다. 날짜와 겹치는 실행만 프로젝트별로 찾는다.
+export const RUN_END = 'coalesce(ended_at, 9223372036854775807)';
+const DAILY_USAGE = `ALTER TABLE runs ADD COLUMN usage_at INTEGER;
+CREATE INDEX runs_project_end ON runs(project_id, ${RUN_END});
+CREATE TABLE usage_parts(run_id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, cost_usd REAL, PRIMARY KEY(run_id, seq));`;
 
 const CHARACTERS = `CREATE TABLE characters(id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT '', look TEXT NOT NULL DEFAULT '', avatar TEXT, created_at INTEGER NOT NULL);`;
 /** LAN에서 등록한 브라우저 */
@@ -88,6 +94,7 @@ export class Store {
     if (user_version === 1) this.shareCharacters(file);
     if (user_version === 1 || user_version === 2) this.tx(() => { this.db.exec(BROWSERS); this.db.exec('PRAGMA user_version=3'); });
     if (user_version >= 1 && user_version <= 3) this.tx(() => { this.db.exec('ALTER TABLE projects ADD COLUMN solo INTEGER NOT NULL DEFAULT 0'); this.db.exec('PRAGMA user_version=4'); });
+    if (user_version <= 4) this.tx(() => { this.db.exec(DAILY_USAGE); this.db.exec('PRAGMA user_version=5'); });
   }
 
   /** 1 → 2: 프로젝트마다 따로 두던 캐릭터를 함께 쓰는 목록으로 옮기고 총괄로 세운다. */

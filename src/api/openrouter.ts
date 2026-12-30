@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Access, LimitWindow, RunEvent, RunSpec } from '../cli/types.ts';
-import { noTokens } from '../cli/types.ts';
+import { hasTokenCounts, noTokens } from '../cli/types.ts';
 import { clip, dataDir, digest, errorText, writeAtomic } from '../util.ts';
 import { secret } from './secrets.ts';
 import { toolsFor, useTool } from './tools.ts';
@@ -140,7 +140,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
   messages.push({ role: 'user', content: spec.prompt });
 
   const tokens = noTokens();
-  let cost = 0, priced = false, context = 0, text = '', error: string | undefined;
+  let cost = 0, priced = false, measured = false, context = 0, text = '', error: string | undefined;
   const ttl = folder ? '5m' : '1h';
   const anthropic = /^~?anthropic\//.test(spec.model);
   try {
@@ -150,12 +150,21 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
       const { message, usage, finish } = await request({
         model: spec.model, session_id: session, messages: withCacheMarks(spec.model, messages, ttl),
         ...(folder ? { tools: toolsFor(folder.access) } : {}), ...(spec.effort ? { reasoning: { effort: spec.effort } } : {}),
-      }, signal, (delta) => emit({ t: 'text', delta }));
+      }, signal, (delta) => emit({ t: 'text', delta })).catch((e) => {
+        emit({ t: 'usage-part', at: Date.now(), model: spec.model, tokens: null });
+        throw e;
+      });
       const u = usage ?? {}, read = u.prompt_tokens_details?.cached_tokens ?? 0, write = u.prompt_tokens_details?.cache_write_tokens ?? 0;
-      tokens.cacheRead += read; tokens.output += u.completion_tokens ?? 0;
-      tokens.input += Math.max(0, (u.prompt_tokens ?? 0) - read - write);
-      if (anthropic && ttl === '1h') tokens.cacheWrite1h += write; else tokens.cacheWrite5m += write;
-      if (typeof u.cost === 'number') { cost += u.cost; priced = true; }
+      const hour = anthropic && ttl === '1h';
+      const part = { input: Math.max(0, (u.prompt_tokens ?? 0) - read - write), cacheRead: read, output: u.completion_tokens ?? 0,
+        cacheWrite1h: hour ? write : 0, cacheWrite5m: hour ? 0 : write };
+      tokens.input += part.input; tokens.cacheRead += part.cacheRead; tokens.output += part.output;
+      tokens.cacheWrite5m += part.cacheWrite5m; tokens.cacheWrite1h += part.cacheWrite1h;
+      const costUsd = Number.isFinite(u.cost) ? u.cost as number : undefined;
+      if (costUsd !== undefined) { cost += costUsd; priced = true; }
+      const observed = hasTokenCounts(u, 'prompt_tokens', 'completion_tokens');
+      measured ||= observed || priced;
+      emit({ t: 'usage-part', at: Date.now(), model: spec.model, tokens: observed ? part : null, costUsd });
       context = u.total_tokens ?? context;
       messages.push(message);
       text = message.content || text;
@@ -177,6 +186,6 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
   while (messages.length && messages.at(-1)!.role !== 'assistant') messages.pop();
   if (messages.at(-1)?.tool_calls) messages.pop();
   if (messages.some((m) => m.role === 'assistant')) writeAtomic(file(session), JSON.stringify({ model: spec.model, messages } satisfies Saved));
-  emit({ t: 'usage', tokens, cumulative: false, costUsd: priced ? cost : undefined, context: context || undefined, window: finite(windows?.of.get(spec.model)), model: spec.model, ttl: tokens.cacheWrite1h ? '1h' : undefined });
+  if (measured) emit({ t: 'usage', tokens, cumulative: false, costUsd: priced ? cost : undefined, context: context || undefined, window: finite(windows?.of.get(spec.model)), model: spec.model, ttl: tokens.cacheWrite1h ? '1h' : undefined });
   return { text, error };
 }

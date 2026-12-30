@@ -183,6 +183,11 @@ test('OpenRouter: 도구를 돌리고, 이어 가고, 키를 화면에 돌려주
   assert.deepEqual(chat.messages.map((m: any) => m.role), ['system', 'user', 'assistant', 'user']);
   assert.equal(chat.messages.at(-1).content[0].cache_control.ttl, '1h');
   assert.equal(chat.session_id, seen.at(-2).session_id);
+  const since = Date.now() - 60_000;
+  assert.deepEqual(await api('GET', `/projects/${pid}/today-cost?since=${since}`), { costUsd: 0.004, incomplete: false });
+  const { id: another } = await api('POST', '/projects', { name: '빈 프로젝트' });
+  assert.deepEqual(await api('GET', `/projects/${another}/today-cost?since=${since}`), { costUsd: 0, incomplete: false });
+  await assert.rejects(api('GET', `/projects/${pid}/today-cost?since=NaN`), /400/);
 });
 
 test('지키는 데몬은 죽으면 다시 켜지고, 그만두라고 하면 꺼진 채로 있다', { timeout: 40_000 }, async () => {

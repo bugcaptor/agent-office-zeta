@@ -187,6 +187,7 @@ export class Device {
 
   private emit(runId: string, run: Run, event: RunEvent): void {
     if (run.ended) return;
+    if (event.t === 'usage' && event.at === undefined) event = { ...event, at: Date.now() };
     run.events.push(event);
     if (event.t === 'end') run.ended = true;
     this.onEvent(runId, run.events.length, event);

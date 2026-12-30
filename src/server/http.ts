@@ -13,6 +13,7 @@ import { readCharacters, zip, zipName } from '../hub/character.ts';
 import { Control, type Parts } from '../hub/control.ts';
 import { IMAGE_BACKENDS, type BusEvent } from '../hub/engine.ts';
 import type { Message, Project, Task } from '../hub/store.ts';
+import { projectDailyCost } from '../usage/daily.ts';
 import { clip, dataDir, errorText, HttpError, imageType, log, VERSION } from '../util.ts';
 import { Access, bare, isLoopback, tailnet, type TailState } from './access.ts';
 import { certificate, front } from './front.ts';
@@ -457,6 +458,12 @@ export class HttpHub {
     on('POST', '/tasks/:id/stop', (_r, [tid]) => engine.stopTask(task(tid)));
 
     // 사용량
+    on('GET', '/projects/:id/today-cost', (_r, [pid], q) => {
+      this.project(pid);
+      const since = Number(q.get('since')), now = Date.now();
+      if (!Number.isSafeInteger(since) || since < now - 48 * 3_600_000 || since > now) throw new HttpError(400, '오늘의 시작 시각이 올바르지 않습니다');
+      return projectDailyCost(store, pid, since, now);
+    });
     on('GET', '/usage', (_r, _p, q) => c.usage(q.get('project'), q.get('days')));
     on('GET', '/limits', (_r, _p, q) => c.limits(q.get('force') === '1'));
 

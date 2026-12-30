@@ -1,4 +1,5 @@
-import { api, attempt, Bar, duration, faceOf, go, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, tokens, useBus, useEffect, useNow, useRef, useState, visible, when } from '/lib.js';
+import { api, attempt, Bar, duration, faceOf, go, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, tokens, useBus, useData, useEffect, useNow, useRef, useState, visible, when } from '/lib.js';
+import { dailyCostText, localDay } from '/daily-cost.js';
 
 const DID = { 'task.start': '작업 시작', 'task.send': '작업에 이어서 지시', 'task.stop': '작업 중단', 'task.read': '작업 결과 읽기', 'memory.save': '기억함', 'memory.read': '기억 읽기', 'memory.forget': '기억 지움', 'log.search': '지난 대화 찾기', 'log.read': '지난 대화 읽기', aoz: '데몬 명령' };
 const did = (a) => { const i = a.indexOf(' '); const k = i < 0 ? a : a.slice(0, i); return `${DID[k] ?? k}${i < 0 ? '' : `: ${a.slice(i + 1)}`}`; };
@@ -17,14 +18,37 @@ function Message({ m, lead, worker, pid }) {
   return html`<details class="event"><summary>${m.meta.kind === 'message' ? `온 메시지: ${m.meta.from}` : m.meta.kind === 'error' ? '명령을 처리하지 못해 다시 알림' : '찾아본 내용'}</summary><pre>${m.body}</pre></details>`;
 }
 
+function useTodayCost(pid) {
+  const [since, setSince] = useState(() => localDay().since);
+  useEffect(() => {
+    let timer;
+    const sync = () => {
+      const { since, next } = localDay();
+      setSince(since);
+      clearTimeout(timer);
+      timer = setTimeout(sync, Math.max(0, next - Date.now()));
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    window.addEventListener('focus', sync);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', sync); window.removeEventListener('focus', sync); };
+  }, []);
+  const { data, error } = useData(`/projects/${pid}/today-cost?since=${since}`, (e) => e.type === 'usage' && e.projectId === pid, 800);
+  const scope = '브라우저 현지 시간 오늘 00:00부터 집계한 이 프로젝트의 대화와 작업 비용입니다. USD API 단가 추정치이며 실제 청구액이 아닙니다.';
+  const note = error ? '사용량을 읽지 못했습니다.' : data?.incomplete ? '진행 중이거나 단가·사용량을 확인하지 못한 실행, 또는 자정을 걸쳐 나눌 수 없는 실행은 일부 빠질 수 있습니다.' : '';
+  const label = `오늘 ${dailyCostText(data, error)}`, hint = [scope, note].filter(Boolean).join('\n');
+  return html`<span class="today-cost" title=${hint} aria-description=${hint}>${label}</span>`;
+}
+
 function Gauge({ status, project }) {
   const now = useNow(10000), s = status.session;
   const running = status.running?.kind === 'compact';
-  if (!s) return html`<div class="gauge"><small>다음 말부터 새 대화로 엽니다${status.summary ? '. 요약과 최근 대화를 이어받습니다' : ''}</small></div>`;
+  const cost = useTodayCost(project.id);
+  if (!s) return html`<div class="gauge"><div class="row"><small>다음 말부터 새 대화로 엽니다${status.summary ? '. 요약과 최근 대화를 이어받습니다' : ''}</small>${cost}</div></div>`;
   const left = s.warmUntil - now, whole = Math.max(1, s.warmUntil - s.lastUsedAt);
   const warm = left > 0 ? `캐시 ${duration(left)} 남음` : s.next.fresh ? '캐시가 식어 새로 엽니다' : '캐시가 남아 있을 수 있음';
   return html`<div class="gauge" title=${`${LABEL[s.backend]} ${s.model ?? ''}\n이 대화 ${s.turns}턴\n다음 말: ${s.next.reason}${s.summarized ? '\n요약해 둠' : ''}`}>
-    <div class="row"><span>문맥 ${tokens(s.tokens)} / ${tokens(s.maxContext)}</span><span class=${left > 0 ? 'warmth' : 'dim'}>${running ? '대화를 정리하는 중' : warm}</span></div>
+    <div class="row"><span>문맥 ${tokens(s.tokens)} / ${tokens(s.maxContext)} <span aria-hidden="true">·</span> ${cost}</span><span class=${left > 0 ? 'warmth' : 'dim'}>${running ? '대화를 정리하는 중' : warm}</span></div>
     <${Bar} value=${(left / whole) * 100} tone="warm" /></div>`;
 }
 
