@@ -175,10 +175,11 @@ First, if something must be remembered beyond the next few days, save it with me
 It replaces everything before the latest messages, so keep: what the person wants and why, decisions and corrections in force, what was tried and found, open task numbers with their state, exact names, paths, commits and numbers that are still needed, and the next step. If an earlier summary was given, update it rather than starting over. Close the summary block, and put memory.save in its own aoz block before it. Leave out what memory already holds and anything finished that no longer matters. Mark what was not verified.
 </event>`;
 
-/** 작업 세션을 이어 갈 수 없어 새로 열 때, 앞 세션이 한 일을 기록에서 옮긴다. 이번에 보낼 글은 뺀다. */
+/** 작업 세션을 이어 갈 수 없어 새로 열 때, 앞 세션이 한 일을 기록에서 옮긴다. 이번에 보낼 글은 뺀다. 다른 서비스가 한 일은 옮기지 않는다. */
 export function earlierWork(store: Store, taskId: number, now: string, room: number): string {
-  const rows = store.all<{ kind: string; body: string }>(`SELECT kind, body FROM task_log WHERE task_id=? AND kind IN ('user','host','text','tool') ORDER BY id DESC LIMIT 400`, taskId);
-  const first = store.one<{ body: string }>(`SELECT body FROM task_log WHERE task_id=? AND kind='user' ORDER BY id LIMIT 1`, taskId)?.body ?? '';
+  const since = store.one<{ id: number | null }>(`SELECT max(id) id FROM task_log WHERE task_id=? AND kind='switch' AND json_extract(body,'$.handoff')=1`, taskId)?.id ?? 0;
+  const rows = store.all<{ kind: string; body: string }>(`SELECT kind, body FROM task_log WHERE task_id=? AND id>? AND kind IN ('user','host','text','tool') ORDER BY id DESC LIMIT 400`, taskId, since);
+  const first = store.one<{ body: string }>(`SELECT body FROM task_log WHERE task_id=? AND id>? AND kind='user' ORDER BY id LIMIT 1`, taskId, since)?.body ?? '';
   const NAME: Record<string, string> = { user: 'instructions', host: 'host', text: 'you', tool: 'you used' }, kept: string[] = [];
   let used = 0;
   for (const r of rows) {

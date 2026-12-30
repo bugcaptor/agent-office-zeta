@@ -304,6 +304,8 @@ export class Device {
     run.events.slice(seq).forEach((e, i) => this.onEvent(runId, seq + i + 1, e));
   }
 
+  /** 돌고 있는 실행의 번호 */
+  active(): string[] { return [...this.runs].filter(([, r]) => !r.ended).map(([k]) => k); }
   busy(): boolean { return [...this.runs.values()].some((r) => !r.ended); }
   stopAll(): void { for (const r of this.runs.values()) if (!r.ended) { r.stopped = true; r.abort.abort(); } }
 }

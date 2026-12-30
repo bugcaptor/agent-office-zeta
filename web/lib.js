@@ -6,6 +6,7 @@ import { blocks } from './blocks.js';
 export const html = htm.bind(h);
 export { render, useCallback, useEffect, useLayoutEffect, useRef, useState };
 export { Markdown } from './markdown.js';
+export { EFFORTS, RECEIVER } from './backends.js';
 
 export async function api(method, path, body) {
   const raw = body instanceof Blob;
@@ -124,10 +125,6 @@ export const STATUS = { queued: '대기', running: '진행 중', done: '완료',
 /** 구독 사용량이 회복되기를 기다리는 작업은 순서를 기다리는 작업과 나눠 보인다. */
 export const taskStatus = (t) => (t.hold ? '사용량 회복 대기' : STATUS[t.status]);
 export const ACCESS = { read: '읽기만', work: '읽고 고치기', full: '제한 없음' };
-export const EFFORTS = {
-  claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['minimal', 'low', 'medium', 'high', 'xhigh'], pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-  agy: ['low', 'medium', 'high'], openrouter: ['minimal', 'low', 'medium', 'high'],
-};
 export const tokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n ?? 0));
 export const money = (n) => (n == null ? '알 수 없음' : n === 0 ? '$0' : n < 0.01 ? '$' + n.toFixed(4) : '$' + n.toFixed(2));
 export const hitRate = (u) => { const all = u.input + u.cache_read + u.cache_write; return all ? Math.round((u.cache_read / all) * 100) : 0; };
@@ -143,6 +140,9 @@ export function useNow(ms = 15000) { const [, t] = useState(0); useEffect(() => 
 
 /** 기다리게 한 한도. 예상 필요량은 실측 자료로 어림했을 때만 있다. */
 export const holdLimit = (w, now) => [`${w.name} ${w.left}% 남음`, w.resetsAt && (w.resetsAt > now ? `${duration(w.resetsAt - now)} 뒤 초기화` : '초기화됨'), w.need && `예상 필요량 ${w.need.percent ? `약 ${w.need.percent}%` : '1% 미만'}`].filter(Boolean).join(' · ');
+
+/** 다른 AI로 바꿀 수 있는데 사람의 허용을 기다리는지 */
+export const canSwitch = (t) => (t.alternatives?.ready.length && !t.alternatives.waiting ? ` · ${LABEL[t.alternatives.ready[0]]}(으)로 바꿀 수 있음, 확인 필요` : '');
 
 const PATHS = {
   plus: 'M12 5v14M5 12h14', back: 'M15 5l-7 7 7 7', close: 'M6 6l12 12M18 6L6 18', send: 'M12 19V5M6 11l6-6 6 6', stop: 'M7 7h10v10H7z', device: 'M4 5h16v11H4zM9 20h6M12 16v4',

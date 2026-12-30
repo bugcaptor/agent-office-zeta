@@ -35,6 +35,7 @@ export class FakeDevice {
     if (method === 'run.stop') { this.stopped.push(p.runId); this.end(p.runId, '', '중단됨'); }
     return null;
   }
+  active(): string[] { return []; }
   replay(runId: string, seq: number): void { this.replays.push([runId, seq]); }
   send(runId: string, e: RunEvent): void { const n = (this.seq.get(runId) ?? 0) + 1; this.seq.set(runId, n); this.onEvent(runId, n, e); }
   end(runId: string, text: string, error?: string): void { this.send(runId, { t: 'end', ok: !error, text, error }); }

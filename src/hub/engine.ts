@@ -11,6 +11,7 @@ import { parseReply, type Action } from './actions.ts';
 import { compactDue, decide, DEFAULT_OPEN_TOKENS, guessTokens, hitChance, roomIn, type Choice, type State } from './continuity.ts';
 import type { Devices } from './devices.ts';
 import { pickFace } from './characters.ts';
+import { Fallback, type Origin } from './fallback.ts';
 import { broken, windowIn } from './failure.ts';
 import { Memory } from './memory.ts';
 import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, turn, WINDOW_BYTES, WORKER_PREFACE, type FolderView } from './prompt.ts';
@@ -50,6 +51,7 @@ interface Live { seq: number; text: string }
 export class Engine {
   readonly bus = new EventEmitter<{ event: [BusEvent] }>();
   readonly quota: Quota;
+  readonly fallback: Fallback;
   private store: Store;
   private devices: Devices;
   private live = new Map<string, Live>();
@@ -72,7 +74,9 @@ export class Engine {
     this.bus.setMaxListeners(0);
     this.quota = new Quota(store, devices);
     this.quota.onRead = () => this.pumpAll();
-    this.quota.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
+    this.fallback = new Fallback(store, devices, this.quota);
+    this.fallback.onReady = (projectId) => this.pump(projectId);
+    this.quota.onChange = this.fallback.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
     devices.onEvent = (_device, runId, seq, event) => this.onEvent(runId, seq, event);
     devices.onOnline = (deviceId) => this.resume(deviceId);
   }
@@ -499,11 +503,13 @@ export class Engine {
     const p = this.store.project(pid)!, folder = this.store.folders(pid).find((f) => f.label === a.folder);
     if (!folder) throw new HttpError(400, `no linked folder "${a.folder}"; linked: ${this.store.folders(pid).map((f) => f.label).join(', ') || 'none'}`);
     if (!String(a.instructions ?? '').trim()) throw new HttpError(400, 'instructions are empty');
-    const backend: BackendId = a.backend ? backendId(a.backend) : p.work_backend, own = backend === p.work_backend;
+    const backend: BackendId = a.backend ? backendId(a.backend) : p.work_backend, base = this.fallback.brain(p, backend), named = a.model ?? null;
+    const model = named ?? base.model, effort = a.effort ?? (named === null ? base.effort : backend === p.work_backend ? p.work_effort : null);
     const tid = this.store.insert('tasks', {
       project_id: pid, device_id: folder.device_id, folder_id: folder.folder_id, label: folder.label, title: clip(String(a.title || a.instructions).split('\n')[0], 120),
-      backend, model: a.model ?? (own ? p.work_model : null), effort: a.effort ?? (own ? p.work_effort : null), status: 'queued', next_prompt: String(a.instructions), character_id: pickFace(this.store, pid), created_at: Date.now(), updated_at: Date.now(),
+      backend, model, effort, status: 'queued', next_prompt: String(a.instructions), character_id: pickFace(this.store, pid), created_at: Date.now(), updated_at: Date.now(),
     });
+    this.logTask(tid, 'origin', JSON.stringify({ backend, model, effort, explicit: !!(a.backend || a.model), preset: named === null && base.preset } satisfies Origin));
     this.logTask(tid, 'user', String(a.instructions));
     this.chains.set(tid, { ...START, hops });
     this.pump(pid);
@@ -529,6 +535,7 @@ export class Engine {
   async stopTask(t: Task): Promise<void> {
     this.store.update('tasks', { id: t.id }, { next_prompt: null, ...(t.status === 'queued' ? { status: 'stopped', updated_at: Date.now() } : {}) });
     this.quota.clear(t.id);
+    this.fallback.done(t.id);
     const run = this.store.one<RunRow>(`SELECT * FROM runs WHERE task_id=? AND status='running'`, t.id);
     if (run) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
@@ -541,6 +548,12 @@ export class Engine {
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
   }
   setQuota(p: { hold?: unknown; reserve?: unknown }): ReturnType<Quota['set']> { const now = this.quota.set(p); this.pumpAll(); return now; }
+  /** 사람이 이 작업을 다른 서비스로 옮기게 했다. 폴더가 비어 있으면 바로 시작한다. */
+  async approveSwitch(t: Task, b: unknown): Promise<void> {
+    await this.fallback.approve(t.id, b);
+    this.pumpAll(); // 프로젝트에서 늘 허용했으면 함께 기다리던 작업도 다시 본다
+    this.emit({ type: 'task', projectId: t.project_id, id: t.id });
+  }
   /** 화면이 한도를 새로 읽었다. */
   recheck(): void { for (const pid of this.quota.waiting(true)) this.pump(pid); }
   private wake(): void { for (const pid of this.quota.waiting()) this.pump(pid); }
@@ -549,11 +562,20 @@ export class Engine {
   /** 줄 선 작업을 시작한다. 쓰기가 되는 폴더에서는 한 번에 하나만 돌고, 사용량을 기다리는 작업은 폴더를 잡지 않는다. */
   private pump(pid: string): void {
     if (this.paused) return;
-    for (const t of this.store.all<Task>(`SELECT * FROM tasks WHERE project_id=? AND status='queued' ORDER BY id`, pid)) {
+    for (let t of this.store.all<Task>(`SELECT * FROM tasks WHERE project_id=? AND status='queued' ORDER BY id`, pid)) {
       if (!this.devices.online(t.device_id)) continue;
       const device = this.devices.get(t.device_id), access = device?.folders.find((f) => f.id === t.folder_id)?.access;
       if (access !== 'read' && this.store.one(`SELECT 1 FROM tasks WHERE status='running' AND device_id=? AND folder_id=?`, t.device_id, t.folder_id)) { this.quota.lapse(t.id); continue; }
-      if (this.quota.check(t) !== 'go') continue;
+      if (!this.fallback.vet(t)) continue;
+      t = this.store.task(t.id)!;
+      const state = this.quota.check(t);
+      if (state === 'wait') {
+        const to = this.fallback.consider(t);
+        if (!to) continue;
+        this.fallback.move(t, to, to.by);
+        t = this.store.task(t.id)!;
+      } else if (state !== 'go') continue;
+      this.fallback.done(t.id);
       const quota = this.quota.begin(t);
       this.store.update('tasks', { id: t.id }, { status: 'running', next_prompt: null, updated_at: Date.now() });
       const last = t.native_id ? null : this.store.one<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', t.id);
@@ -582,7 +604,8 @@ export class Engine {
     }
     const stopped = e.error === '중단됨', status = e.ok ? 'done' : stopped ? 'stopped' : e.blocked ? 'blocked' : 'failed', reply = parseReply(e.text), result = reply.body || e.error || '';
     this.store.update('tasks', { id: t.id }, { status: t.next_prompt ? 'queued' : status, native_id: why ? null : run.native_id ?? t.native_id, model: t.model ?? run.model, result, updated_at: Date.now() });
-    const chain: Chain = run.meta.chain ?? START, report = (note = ''): void => this.reportTask(run, e, status, result + note, chain);
+    const chain: Chain = run.meta.chain ?? START, asked = this.fallback.origin(t.id), moved = asked && asked.backend !== run.backend ? `\n\n(host: ran on ${[run.backend, run.model].filter(Boolean).join(' ')} instead of ${[asked.backend, asked.model].filter(Boolean).join(' ')}, as the person allowed, because the subscription was short)` : '';
+    const report = (note = ''): void => this.reportTask(run, e, status, result, chain, note + moved);
     if (e.ok && reply.actions.length + reply.errors.length) void this.actTask(t.id, reply.actions, reply.errors, chain).then((note) => { if (note !== null) report(note); }).catch((err) => log('작업 명령 처리 실패:', err));
     else report();
   }
@@ -604,12 +627,12 @@ export class Engine {
     return null;
   }
 
-  private reportTask(run: RunRow, e: Extract<RunEvent, { t: 'end' }>, status: string, result: string, chain: Chain): void {
+  private reportTask(run: RunRow, e: Extract<RunEvent, { t: 'end' }>, status: string, result: string, chain: Chain, note: string): void {
     const t = this.store.task(run.task_id!), stopped = status === 'stopped';
     // 이어질 지시가 있으면 그 결과까지 기다렸다가 한 번에 알린다. 사람이 멈춘 작업은 알리되 답을 재촉하지 않는다.
     if (!t || t.next_prompt || t.status === 'running') return;
     const mins = Math.round((Date.now() - run.started_at) / 60_000), face = this.store.character(t.character_id)?.name;
-    const report = clip(result, RESULT_CHARS, `\n… [cut; task.read ${t.id} for the full report]`);
+    const report = clip(result, RESULT_CHARS, `\n… [cut; task.read ${t.id} for the full report]`) + note;
     this.store.addMessage({ project_id: t.project_id, role: 'event', state: stopped ? 3 : 0, meta: { kind: 'task', taskId: t.id, status, hops: chain.hops },
       body: `task ${t.id} "${t.title}" (${t.label}) ${status} after ${mins || '<1'} min${e.error && e.text ? ` with error: ${e.error}` : ''}${face ? ` (the person sees this worker as ${JSON.stringify(face)})` : ''}\n${report}` });
     this.emit({ type: 'project', id: t.project_id });

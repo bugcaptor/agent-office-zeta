@@ -498,13 +498,36 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id);
-      return { task: { ...t, hold: c.hold(t), executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all('SELECT * FROM (SELECT * FROM task_log WHERE task_id=? ORDER BY id DESC LIMIT 400) ORDER BY id', t.id),
+      return { task: { ...t, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.origin(t.id)), executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.status === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind<>'origin' ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
     on('POST', '/tasks/:id/send', async (req, [tid]) => engine.sendTask(task(tid), String((await json(req)).text ?? '')));
     on('PATCH', '/tasks/:id', async (req, [tid]) => c.setTaskFace(task(tid), (await json(req)).character_id));
     on('POST', '/tasks/:id/run', (_r, [tid]) => engine.runTask(task(tid)));
+    // 다른 서비스로 옮기기. 허락은 사람이 승인 암호로 하고, 세션의 aoz 명령에는 없다.
+    const person = (req: IncomingMessage): void => { if (req.headers['x-aoz-run']) throw new HttpError(403, '작업 세션은 할 수 없습니다'); };
+    on('POST', '/tasks/:id/switch', async (req, [tid]) => {
+      person(req);
+      const b = await json(req), t = task(tid);
+      if (b.action === 'approve') return engine.approveSwitch(t, b);
+      if (b.action === 'check') return engine.fallback.check(t.id);
+      if (b.action !== 'wait' && b.action !== 'ask') throw new HttpError(400, 'action은 approve, check, wait, ask 중 하나입니다');
+      engine.fallback.wait(t.id, b.action === 'wait');
+      engine.recheck();
+    });
+    on('GET', '/fallback', () => engine.fallback.view());
+    on('PUT', '/fallback', async (req) => { person(req); const v = await engine.fallback.set(await json(req, 16_384)); engine.recheck(); return v; });
+    on('GET', '/fallback/models/:backend', (_r, [b]) => engine.fallback.models(backendId(b)));
+    on('PUT', '/fallback/pin', async (req) => {
+      person(req);
+      if (this.viaLan(req)) throw new HttpError(403, '이 컴퓨터나 tailnet의 화면에서만 바꿀 수 있습니다');
+      const b = await json(req, 4096);
+      // 이 허브가 시킨 작업과, 이 컴퓨터를 기기로 쓰는 다른 허브의 실행. 대화에는 도구가 없다.
+      engine.fallback.setPin(b.old, b.pin, !!store.one(`SELECT 1 FROM runs WHERE status='running' AND kind IN ('task','image')`) || device.active().some((r) => !store.runRow(r)));
+    });
+    on('GET', '/projects/:id/fallback', (_r, [pid]) => { this.project(pid); return engine.fallback.projectView(pid); });
+    on('PUT', '/projects/:id/fallback', async (req, [pid]) => { person(req); this.project(pid); const v = engine.fallback.setProject(pid, await json(req, 4096)); engine.recheck(); c.changed(pid); return v; });
     on('POST', '/tasks/:id/stop', (_r, [tid]) => engine.stopTask(task(tid)));
 
     // 사용량

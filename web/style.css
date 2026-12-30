@@ -132,6 +132,8 @@ fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 1re
 .list.tasks a { align-items: center; gap: .75rem; } .list.tasks a > div { min-width: 0; }
 .list .task-meta, .task-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem .5rem; overflow-wrap: anywhere; }
 .hold { display: grid; gap: .5rem; border: 1px solid var(--warm); border-radius: 8px; padding: .75rem .9rem; } .hold ul { margin: 0; padding: 0; list-style: none; display: grid; gap: .2rem; } .hold p { margin: 0; } .hold li, .held-text { overflow-wrap: anywhere; }
+.switch { border-top: 1px solid var(--line); padding-top: .7rem; } .switch .unfit { gap: 0; } .outside { padding-left: .75rem; border-left: 3px solid var(--warm); } .granted ul { display: grid; gap: .3rem; } .requested { font-size: .92rem; overflow-wrap: anywhere; } .log .switch { border-top: 0; padding: 0 0 0 .75rem; border-left: 3px solid var(--warm); font-size: .88rem; }
+.services { display: grid; } .service { display: grid; gap: .5rem; padding: .9rem 0; border-top: 1px solid var(--line); } .service .row { align-items: center; } .service .buttons { flex-wrap: nowrap; } .down .icon { rotate: 180deg; } .changes { padding: .9rem 1rem; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); }
 .task-machine { display: inline-flex; align-items: center; gap: .25rem; min-width: 0; max-width: 100%; padding: 0 .35rem; border-radius: 5px; background: var(--sunk); color: var(--soft); font-size: .8rem; }
 .task-machine .icon { width: .9rem; height: .9rem; } .task-machine > span { min-width: 0; }
 .tasks .task-machine > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

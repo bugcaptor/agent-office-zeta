@@ -1,6 +1,6 @@
 import { Component } from 'preact';
 import { useMemo } from 'preact/hooks';
-import { api, attempt, Bar, duration, faceOf, go, holdLimit, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
+import { api, attempt, Bar, canSwitch, duration, faceOf, go, holdLimit, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
 import { PAGE } from '/chat-history.js';
 import { LiveReply } from '/chat-live.js';
 import { useChatWindow } from '/chat-window.js';
@@ -92,7 +92,7 @@ function RunningTasks({ tasks, devices, url }) {
 
 /** 가장 먼저 맡긴 것 하나만 보인다. 나머지는 수로 알 수 있다. */
 function HeldTask({ task: t, url }) {
-  const now = useNow(30_000), text = t.hold.windows.map((w) => holdLimit(w, now)).join(', ');
+  const now = useNow(30_000), text = t.hold.windows.map((w) => holdLimit(w, now)).join(', ') + canSwitch(t);
   return html`<${Link} class="task-summary-item held" to=${`${url}/${t.id}`} title=${`${t.title}\n${text}`}><i class="dot held" aria-hidden="true" /><span>${t.title}</span><small>${text}</small><//>`;
 }
 

@@ -1,69 +1,17 @@
-import { FakeDevice, home } from './helpers.ts';
+import { home } from './helpers.ts';
+import { file, HOUR, LimitDevice, MIN, settle, setup, START, win } from './limit-device.ts';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { mock, test, type TestContext } from 'node:test';
-import type { BackendId, LimitWindow } from '../src/cli/types.ts';
+import { mock, test } from 'node:test';
+import type { BackendId } from '../src/cli/types.ts';
 import { saveConfig } from '../src/config.ts';
-import { Control } from '../src/hub/control.ts';
 import { Devices } from '../src/hub/devices.ts';
 import { Engine } from '../src/hub/engine.ts';
 import { applicable, estimate, judge } from '../src/hub/quota.ts';
-import { Store, type RunRow, type Task } from '../src/hub/store.ts';
+import { Store } from '../src/hub/store.ts';
 import { HttpHub } from '../src/server/http.ts';
 import { chromeSession, eventually } from './chat-chrome.ts';
-
-const MIN = 60_000, HOUR = 60 * MIN, START = Date.UTC(2026, 11, 30, 3);
-const file = join(home, 'quota.json');
-
-/** 한도를 시험이 정하는 가짜 기기. 실제 CLI처럼 5분 동안 읽은 값을 다시 쓴다. */
-class LimitDevice extends FakeDevice {
-  windows: Partial<Record<BackendId, LimitWindow[]>> = {};
-  account: Partial<Record<BackendId, string>> = { claude: 'acc', codex: 'acc' };
-  asked: { backend: BackendId; force: boolean }[] = [];
-  /** 실제로 CLI에 물어본 횟수 */
-  fetched = 0;
-  broken = false;
-  silent = false;
-  private cache = new Map<BackendId, any>();
-  info(): any { return { ...super.info(), backends: ['claude', 'codex', 'pi', 'agy', 'openrouter'].map((id) => ({ id, label: id, kind: 'cli', ready: true, detail: '1' })) }; }
-  async call(method: string, p: any): Promise<any> {
-    if (method !== 'limits.get') return super.call(method, p);
-    this.asked.push(p);
-    if (this.silent) return new Promise(() => {});
-    const old = this.cache.get(p.backend), now = Date.now();
-    if (!old || p.force || now - old.at >= 5 * MIN) {
-      this.fetched++;
-      this.cache.set(p.backend, this.broken ? { backend: p.backend, windows: old?.windows ?? [], error: '읽지 못함', at: now, read: old?.read, account: old?.account }
-        : { backend: p.backend, windows: structuredClone(this.windows[p.backend as BackendId] ?? []), account: this.account[p.backend as BackendId], at: now, read: now });
-    }
-    return { ...this.cache.get(p.backend), now };
-  }
-  /** 기기의 데몬을 다시 켠 것처럼 읽은 값을 잊는다. */
-  forget(): void { this.cache.clear(); }
-}
-
-const win = (name: string, usedPercent: number, resetsAt: number | null = START + 2 * HOUR): LimitWindow => ({ name, usedPercent, resetsAt });
-const settle = async (): Promise<void> => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); };
-
-function setup(t: TestContext, o: { keep?: boolean; store?: Store; dev?: LimitDevice } = {}) {
-  if (!o.keep) { rmSync(file, { force: true }); saveConfig({ quota: { hold: true, reserve: 5 }, setup: true }); mock.timers.reset(); mock.timers.enable({ apis: ['Date'], now: START }); t.after(() => mock.timers.reset()); }
-  const store = o.store ?? new Store(':memory:'), dev = o.dev ?? new LimitDevice(), devices = new Devices(store, dev as any), engine = new Engine(store, devices);
-  const control = new Control({ store, device: dev as any, devices, engine, link: { status: () => ({ url: null }) } as any }, { urls: () => [], access: async () => ({}), lan: () => ({}), setTailnet: async () => ({}) });
-  const project = (id: string, work_backend: BackendId = 'codex') => {
-    store.insert('projects', { id, name: id, device_id: dev.id, backend: 'pi', work_backend, created_at: 1 });
-    for (const [label, folder_id] of [['repo', 'f1'], ['docs', 'f2']]) store.insert('project_folders', { project_id: id, device_id: dev.id, folder_id, label });
-    return id;
-  };
-  const start = async (pid: string, a: object = {}) => { const id = engine.startTask(pid, { folder: 'docs', instructions: '일', ...a }); await settle(); return id; };
-  const task = (id: number): Task => store.task(id)!, hold = (id: number) => control.hold(task(id));
-  /** 시계를 옮기고 데몬의 20초 주기를 한 번 돌린다. */
-  const pass = async (ms: number) => { mock.timers.setTime(Date.now() + ms); (engine as any).wake(); await settle(); };
-  const runs = (id: number) => store.all<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY rowid', id);
-  const finish = async (id: number, session = `s${id}`) => { const r = runs(id).at(-1)!; dev.send(r.id, { t: 'session', id: session }); dev.end(r.id, '끝'); await settle(); };
-  const work = () => dev.specs.filter((s) => s.mode === 'work').length;
-  return { store, dev, devices, engine, control, project, start, task, hold, pass, runs, finish, work };
-}
 
 test('모델이 쓰는 한도만 고른다', () => {
   const names = (b: BackendId, m: string | null, ...w: string[]) => applicable(b, m, w.map((n) => win(n, 0))).map((x) => x.name);
@@ -253,7 +201,7 @@ test('함께 시작하는 작업: 필요량을 모르면 하나씩 여유를 더
   s.dev.windows.codex = [win('5시간', 88)];
   const ids = [s.engine.startTask(a, { folder: 'docs', instructions: '1' }), s.engine.startTask(b, { folder: 'docs', instructions: '2' }), s.engine.startTask(a, { folder: 'docs', instructions: '3' })];
   await settle();
-  assert.equal(s.dev.asked.length, 1, '같은 한도는 한 번만 읽는다');
+  assert.equal(s.dev.asked.filter((x) => x.backend === 'codex').length, 1, '같은 한도는 한 번만 읽는다');
   const waiting = ids.filter((i) => s.task(i).status === 'queued');
   assert.deepEqual([waiting.length, s.hold(waiting[0])?.others], [1, 2]);
   s.dev.windows.codex = [win('5시간', 90)];
@@ -394,14 +342,14 @@ for (const width of [1440, 390]) test(`Chrome 사용량 회복 대기 ${width}px
     await fits('.panel .tasks'); await shot('list');
     await js(`document.querySelector('.tasks a[href$="/${full}"]').click()`);
     await wait(`document.querySelector('.hold')?.textContent.includes('구독 한도를 다 써서')`, '다 쓴 한도');
-    assert.equal(await js(`!!document.querySelector('.hold button')`), false, '다 쓴 한도는 지금 실행할 수 없다');
+    assert.equal(await js(`[...document.querySelectorAll('.hold button')].some((b) => b.textContent === '지금 실행')`), false, '다 쓴 한도는 지금 실행할 수 없다');
     await js(`document.querySelector('.panel .backlink').click()`);
     await wait(`!!document.querySelector('.tasks a[href$="/${short}"]')`, '목록');
     await js(`document.querySelector('.tasks a[href$="/${short}"]').click()`);
     await wait(`document.querySelector('.hold')?.textContent.includes('모자랄 수 있어')`, '부족 예상');
     assert.equal(await js(`document.querySelector('.hold').textContent.includes('예상 필요량')`), false, '자료가 없으면 예상치를 보이지 않는다');
     await fits('.hold'); await shot('detail');
-    await js(`document.querySelector('.hold button').click()`);
+    await js(`[...document.querySelectorAll('.hold button')].find((b) => b.textContent === '지금 실행').click()`);
     await wait(`!document.querySelector('.hold') && !!document.querySelector('.log .waiting')`, '지금 실행');
     assert.equal(store.task(short)!.status, 'running');
 

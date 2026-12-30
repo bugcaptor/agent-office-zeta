@@ -10,6 +10,8 @@ import { RUN_END, type RunRow, type Store, type Task } from './store.ts';
 
 /** 구독 한도를 읽을 수 있는 백엔드. pi는 자체 구독이 없고 openrouter는 쓴 만큼 낸다. */
 const SUBSCRIPTIONS: BackendId[] = ['claude', 'codex', 'agy'];
+/** 쓴 만큼 내지만 키의 상태와 한도는 읽을 수 있다. 대신 맡길 곳으로 고를 때만 본다. */
+const READABLE: BackendId[] = [...SUBSCRIPTIONS, 'openrouter'];
 const MIN = 60_000, DAY = 24 * 60 * MIN;
 /** 같은 기기와 백엔드에 다시 물어보기까지의 간격. 기기도 읽은 값을 5분 동안 다시 쓴다. */
 const ASK_GAP = MIN;
@@ -42,6 +44,7 @@ export interface Hold {
   others?: number;
   since: number; read: number | null; next: number;
 }
+export interface Room { ok: boolean; why?: string; windows: HeldWindow[]; read: number | null }
 /** read: 값을 잰 때(허브의 시계). asked, forced: 마지막으로 물어본 때 */
 interface Reading { deviceId: string; limits: Limits; read: number | null; asked: number; forced: number }
 /** 실행에 남기는 기록. used는 시작과 끝의 실측값 차이이고, 믿을 수 있을 때만 있다. */
@@ -52,6 +55,7 @@ const FILLER = new Set(['and', 'or', 'only', 'model', 'models', 'other', 'limit'
 
 /** 이 모델이 쓰는 한도만 고른다. 모델별 한도는 모델 이름이 맞을 때만 보고, 뜻을 모르는 한도는 보지 않는다. */
 export function applicable(backend: BackendId, model: string | null, windows: LimitWindow[]): LimitWindow[] {
+  if (backend === 'openrouter') return windows; // 키 한도는 모델을 가리지 않는다
   const m = norm(model ?? ''), group = (w: LimitWindow): string => w.name.split(' ').slice(1).join(' ');
   const shared = windows.filter((w) => /^(\d+시간|주간|한도)$/.test(w.name));
   const own = !m ? [] : windows.filter((w) => {
@@ -201,11 +205,26 @@ export class Quota {
     return crowded && { ...crowded, others: runs };
   }
 
+  /** 이 작업을 지금 시작해도 되는지 엄격하게 본다. 대신 맡길 곳을 고를 때 쓰며, check와 달리 확인하지 못하면 안 된다고 한다. */
+  room(t: Task): Room {
+    const now = Date.now(), mine = this.reads.get(keyOf(t.device_id, t.backend)), seen = this.latest(t.device_id, t.backend), read = seen?.read ?? null;
+    if (!mine?.read || !read || now - mine.read > STALE || now - read > STALE || mine.limits.error) return { ok: false, why: '이 기기에서 로그인과 한도를 확인하지 못했습니다', windows: [], read };
+    const list = applicable(t.backend, t.model, seen!.limits.windows), paid = t.backend === 'openrouter' && !!mine.limits.account;
+    const windows = list.map((w): HeldWindow => ({ name: w.name, left: Math.max(0, 100 - w.usedPercent), resetsAt: w.resetsAt }));
+    if (!list.length && !paid) return { ok: false, why: '이 모델이 쓰는 한도를 확인하지 못했습니다', windows, read };
+    return this.weigh(t, false) ? { ok: false, why: '이 서비스의 한도도 모자랍니다', windows, read } : { ok: true, windows, read };
+  }
+  /** 대신 맡길 곳의 한도를 읽어 둔다. 1분 안에 물어보았으면 다시 묻지 않는다. */
+  async refresh(deviceId: string, backend: BackendId, force = false): Promise<void> {
+    const key = keyOf(deviceId, backend), r = this.reads.get(key);
+    if (this.asking.has(key) || !r || Date.now() - (force ? r.forced : r.asked) >= ASK_GAP) await this.ask(deviceId, backend, force);
+  }
+
   // ── 한도 읽기
 
   /** 화면이 읽은 값도 함께 쓴다. */
   learn(deviceId: string, l: (Limits & { now?: number }) | null): void {
-    if (!l || !SUBSCRIPTIONS.includes(l.backend)) return;
+    if (!l || !READABLE.includes(l.backend)) return;
     const now = Date.now(), key = keyOf(deviceId, l.backend), old = this.reads.get(key);
     const r: Reading = old ?? { deviceId, limits: { backend: l.backend, windows: [], at: 0 }, read: null, asked: 0, forced: 0 };
     r.asked = now;
