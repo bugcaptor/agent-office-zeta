@@ -1,12 +1,11 @@
 import { h, render } from 'preact';
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import htm from 'htm';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
 import { blocks } from './blocks.js';
 
 export const html = htm.bind(h);
-export { render, useCallback, useEffect, useRef, useState };
+export { render, useCallback, useEffect, useLayoutEffect, useRef, useState };
+export { Markdown } from './markdown.js';
 
 export async function api(method, path, body) {
   const raw = body instanceof Blob;
@@ -104,13 +103,6 @@ export function useBusy() {
 }
 
 // ── 표시
-marked.use({ gfm: true, breaks: true });
-DOMPurify.addHook('afterSanitizeAttributes', (n) => { if (n.tagName !== 'A') return;
-  // 기기의 파일 경로는 브라우저에서 열 수 없다. 글만 남긴다.
-  if (!/^(https?:|mailto:)/i.test(n.getAttribute('href') ?? '')) n.removeAttribute('href'); else { n.setAttribute('target', '_blank'); n.setAttribute('rel', 'noopener noreferrer'); } });
-export function Markdown({ text }) {
-  return html`<div class="md" dangerouslySetInnerHTML=${{ __html: DOMPurify.sanitize(marked.parse(text), { FORBID_TAGS: ['style', 'form', 'input', 'button'], FORBID_ATTR: ['style', 'id', 'class'] }) }} />`;
-}
 /** 답을 받는 도중의 글에서 명령 블록을 가린다. 마지막 줄이 막 시작한 블록일 수 있으면 그 줄도 가린다. */
 export function visible(t) {
   const cut = t.lastIndexOf('\n'), head = t.slice(0, Math.max(0, cut));

@@ -16,6 +16,7 @@ import type { Message, Project, Task } from '../hub/store.ts';
 import { projectDailyCost } from '../usage/daily.ts';
 import { clip, dataDir, errorText, HttpError, imageType, log, VERSION } from '../util.ts';
 import { Access, bare, isLoopback, tailnet, type TailState } from './access.ts';
+import { ChatMedia, sendMedia } from './chat-media.ts';
 import { certificate, front } from './front.ts';
 import { Browsers, COOKIE, lanCert, localName, networks, type LanCert } from './lan.ts';
 
@@ -309,7 +310,12 @@ export class HttpHub {
       if (!url.pathname.startsWith('/api/')) return this.asset(url.pathname, res);
       for (const [m, pattern, handler] of this.routes) {
         const hit = m === method ? pattern.exec(url.pathname) : null;
-        if (hit) return this.reply(res, await handler(req, hit.slice(1).map(decodeURIComponent), url.searchParams));
+        if (!hit) continue;
+        let params: string[];
+        try { params = hit.slice(1).map(decodeURIComponent); } catch { throw new HttpError(400, '주소가 올바르지 않습니다'); }
+        const value = await handler(req, params, url.searchParams);
+        if (value instanceof ChatMedia) return await value.reply(req, res);
+        return this.reply(res, value, method === 'HEAD');
       }
       throw new HttpError(404, '없는 주소입니다');
     } catch (e) {
@@ -328,9 +334,15 @@ export class HttpHub {
     this.broadcast({ type: 'devices' });
   }
 
-  private reply(res: ServerResponse, value: unknown): void {
+  private reply(res: ServerResponse, value: unknown, head = false): void {
     res.setHeader('cache-control', 'no-store');
-    if (value instanceof File) { res.setHeader('content-type', value.type); if (value.name) res.setHeader('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(value.name)}`); res.end(value.data); return; }
+    if (value instanceof File) {
+      res.setHeader('content-type', value.type);
+      res.setHeader('content-length', value.data.length);
+      if (value.name) res.setHeader('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(value.name)}`);
+      res.end(head ? undefined : value.data);
+      return;
+    }
     res.setHeader('content-type', 'application/json; charset=utf-8');
     res.end(JSON.stringify(value ?? null));
   }
@@ -406,6 +418,14 @@ export class HttpHub {
     // 대화
     on('GET', '/projects/:id/messages', (_r, [pid], q) => c.messages(pid, Number(q.get('before')) || undefined));
     on('POST', '/projects/:id/messages', async (req, [pid]) => { this.project(pid); return { id: engine.say(pid, String((await json(req)).text ?? '')) }; });
+    on('POST', '/projects/:id/media', (req, [pid], q) => {
+      this.project(pid);
+      return sendMedia(req, pid, q.get('name') ?? '', () => !!store.project(pid), (text) => engine.say(pid, text));
+    });
+    for (const method of ['GET', 'HEAD']) on(method, '/projects/:id/media/:key/:name', (_r, [pid, key, name]) => {
+      this.project(pid);
+      return new ChatMedia(pid, key, name);
+    });
     on('POST', '/projects/:id/retry', (_r, [pid]) => engine.retry(pid));
     on('POST', '/projects/:id/stop', (_r, [pid]) => engine.stopTurn(pid));
     on('POST', '/projects/:id/compact', (_r, [pid]) => engine.compact(pid));
@@ -425,14 +445,14 @@ export class HttpHub {
     on('GET', '/characters/:id', (_r, [cid]) => ({ character: chars.get(cid), drafts: engine.drafts(cid), kept: chars.kept(cid) }));
     on('PATCH', '/characters/:id', async (req, [cid]) => chars.update(cid, await json(req)));
     on('DELETE', '/characters/:id', (_r, [cid]) => chars.remove(cid));
-    on('GET', '/characters/:id/avatar', (_r, [cid]) => picture(chars.avatarFile(chars.get(cid).id)));
+    for (const method of ['GET', 'HEAD']) on(method, '/characters/:id/avatar', (_r, [cid]) => picture(chars.avatarFile(chars.get(cid).id)));
     on('PUT', '/characters/:id/avatar', async (req, [cid]) => chars.setAvatar(cid, await readBody(req, 5 * 1024 * 1024)));
     on('DELETE', '/characters/:id/avatar', (_r, [cid]) => chars.setAvatar(cid, null));
     on('POST', '/characters/:id/drafts', async (req, [cid]) => {
       const b = await json(req);
       return { id: engine.draw(chars.get(cid).id, backendId(b.backend), String(b.device_id ?? device.id), String(b.prompt ?? '')) };
     });
-    on('GET', '/characters/:id/drafts/:run', (_r, [cid, run]) => picture(engine.draftFile(chars.get(cid).id, run)));
+    for (const method of ['GET', 'HEAD']) on(method, '/characters/:id/drafts/:run', (_r, [cid, run]) => picture(engine.draftFile(chars.get(cid).id, run)));
     on('DELETE', '/characters/:id/drafts/:run', (_r, [cid, run]) => engine.dropDraft(chars.get(cid).id, run));
     // 기존 Agent Office와 주고받는 파일
     on('POST', '/character-files/read', async (req, _p, q) => readCharacters(q.get('name') || 'character.json', await readBody(req, 128 * 1024 * 1024)));

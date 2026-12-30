@@ -252,6 +252,50 @@ test('지키는 데몬은 죽으면 다시 켜지고, 그만두라고 하면 꺼
   await assert.rejects(hub('GET', '/state'));
 });
 
+test('대화 미디어: 선택 파일을 이 프로젝트에 저장하고 기록·HEAD·범위 요청으로 연다', { timeout: 20_000 }, async () => {
+  const port = 23590 + (process.pid % 1000), hub = client(port);
+  daemon('media', port);
+  await waitFor(() => hub('GET', '/state'), '미디어 데몬');
+  const { id: pid } = await hub('POST', '/projects', { name: '미디어' });
+  const { id: other } = await hub('POST', '/projects', { name: '별도 프로젝트' });
+  const url = (path: string): string => `http://127.0.0.1:${port}${path}`;
+  const img = readFileSync(join(ROOT, 'web/default-avatar.jpg'));
+  const upload = `/projects/${pid}/media?name=${encodeURIComponent('사진 (1).jpg')}`;
+  assert.equal((await fetch(url(`/api${upload}`), { method: 'POST', body: img })).status, 403);
+  await assert.rejects(hub('POST', upload, new TextEncoder().encode('<html>내용 불일치</html>')), /415/);
+  const sent = await hub('POST', upload, img);
+  const list = await hub('GET', `/projects/${pid}/messages`);
+  const message = list.find((m: any) => m.id === sent.id);
+  assert.equal(message.role, 'user');
+  const path = /<([^>]+)>/.exec(message.body)![1];
+  assert.match(path, new RegExp(`/api/projects/${pid}/media/[a-f0-9]{32}/`));
+  assert.equal(decodeURIComponent(path.split('/').at(-1)!), '사진 (1).jpg');
+  assert.deepEqual((await hub('GET', `/projects/${pid}`)).messages.find((m: any) => m.id === sent.id).body, message.body);
+
+  const head = await fetch(url(path), { method: 'HEAD' });
+  assert.equal(head.status, 200); assert.equal(head.headers.get('content-length'), String(img.length));
+  assert.equal(head.headers.get('content-type'), 'image/jpeg'); assert.equal(head.headers.get('accept-ranges'), 'bytes');
+  const partial = await fetch(url(path), { headers: { range: 'bytes=2-11' } });
+  assert.equal(partial.status, 206); assert.equal(partial.headers.get('content-range'), `bytes 2-11/${img.length}`);
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()), img.subarray(2, 12));
+  const invalid = await fetch(url(path), { headers: { range: `bytes=${img.length}-` } });
+  assert.equal(invalid.status, 416); assert.equal(invalid.headers.get('content-range'), `bytes */${img.length}`);
+  for (const missing of [path.replace(pid, other), path.slice(0, path.lastIndexOf('/') + 1) + '..%2Fdefault-avatar.jpg']) {
+    assert.equal((await fetch(url(missing))).status, 404);
+  }
+  const svg = await hub('POST', `/projects/${pid}/media?name=그림.svg`, new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>'));
+  const m = (await hub('GET', `/projects/${pid}/messages`)).find((m: any) => m.id === svg.id);
+  const safe = await fetch(url(/<([^>]+)>/.exec(m.body)![1]));
+  assert.equal(safe.status, 200);
+  assert.equal(safe.headers.get('content-disposition'), 'attachment');
+  assert.equal(safe.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(safe.headers.get('content-security-policy')!, /sandbox; default-src 'none'/);
+  assert.match(await safe.text(), /^<svg/);
+  await waitFor(async () => !(await hub('GET', `/projects/${pid}`)).status.running, '응답 완료');
+  await hub('DELETE', `/projects/${pid}`);
+  assert.equal((await fetch(url(path))).status, 404);
+});
+
 const lans = networks();
 test('LAN: 등록한 브라우저와 연결한 기기만 HTTPS로 들어온다', { timeout: 40_000, skip: !lans.length && '붙어 있는 LAN이 없다' }, async () => {
   const port = 20990 + (process.pid % 90), hub = client(port), dev = client(port + 100);
@@ -277,6 +321,12 @@ test('LAN: 등록한 브라우저와 연결한 기기만 HTTPS로 들어온다',
   assert.equal((await call('/api/login', { ...post, body: JSON.stringify({ code }) })).status, 403, '코드는 한 번만');
   const cookie = login.cookie.split(';')[0], mine = { ca, headers: { cookie } };
   assert.equal(JSON.parse((await call('/api/state', mine)).text).lan, true);
+  const { id: pid } = await hub('POST', '/projects', { name: 'LAN 미디어' });
+  const { id: mid } = await hub('POST', `/projects/${pid}/media?name=lan.svg`, new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>'));
+  const m = (await hub('GET', `/projects/${pid}/messages`)).find((m: any) => m.id === mid);
+  const file = /<([^>]+)>/.exec(m.body)![1];
+  assert.equal((await call(file, { ca, method: 'HEAD' })).status, 401);
+  assert.equal((await call(file, { ...mine, method: 'HEAD' })).status, 200);
   assert.equal((await call('/api/lan/code', { ...post, headers: { ...post.headers, cookie } })).status, 403, '등록된 브라우저가 다른 브라우저를 들이지 못한다');
   const [b] = (await hub('GET', '/lan')).browsers;
   await hub('DELETE', `/browsers/${b.id}`);

@@ -1,5 +1,6 @@
 import { ACCESS, api, attempt, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, html, Icon, LABEL, Link, Markdown, money, Portrait, STATUS, toast, tokens, useBusy, useData, useEffect, useRef, useState, when } from '/lib.js';
 import { LeadTab } from '/character.js';
+import { MediaScope } from '/media.js';
 
 export function Panel({ pid, tab, taskId, view, state, onClose }) {
   const go2 = (t) => go(`/p/${pid}/${t}`);
@@ -36,8 +37,11 @@ function TaskView({ pid, id, state }) {
       ${t.requestedPermissionMode && html`<p class="dim">${t.status === 'queued' ? '이전 실행 ' : ''}Claude 권한: 요청 ${t.requestedPermissionMode} · 보고 ${t.permissionMode ?? '확인되지 않음'}</p>`}
       ${u.runs > 0 && html`<p class="dim">토큰 ${tokens(u.input + u.cache_read + u.cache_write)} 읽음 (캐시 ${hitRate(u)}%), ${tokens(u.output)} 씀, ${u.unpriced ? '비용 알 수 없음' : `약 ${money(u.cost)}`}</p>`}
       ${state.characters.length > 0 && html`<select class="bare" aria-label="이 작업의 얼굴" value=${t.character_id ?? ''} onChange=${(e) => attempt(() => api('PATCH', `/tasks/${id}`, { character_id: e.target.value || null }))}><option value="">얼굴 없음</option>${state.characters.map((c) => html`<option value=${c.id}>${c.name}</option>`)}</select>`}</div></div>
-    <ol class="log">${log.map((l) => html`<li key=${l.id} class=${l.kind}>${l.kind === 'text' ? html`<${Markdown} text=${l.body} />` : l.kind === 'tool' ? html`<code>${l.body}</code>` : html`<p>${l.body}</p>`}</li>`)}
-      ${t.status === 'running' && html`<li class="waiting">일하고 있습니다</li>`}</ol>
+    <${MediaScope} pid=${pid} className="stack">
+      <ol class="log">${log.map((l) => html`<li key=${l.id} class=${l.kind}>${l.kind === 'text' || l.kind === 'user' ? html`<${Markdown} text=${l.body} plain=${l.kind === 'user'} />` : l.kind === 'tool' ? html`<code>${l.body}</code>` : html`<p>${l.body}</p>`}</li>`)}
+        ${t.status === 'running' && html`<li class="waiting">일하고 있습니다</li>`}</ol>
+      ${!active && t.result && !log.some((l) => l.kind === 'text' && l.body.trim() === t.result.trim()) && html`<details><summary>작업 결과</summary><${Markdown} text=${t.result} /></details>`}
+    <//>
     <form class="stack" onSubmit=${send}><textarea rows="3" aria-label="이 작업에 이어서 지시" placeholder="이 작업에 이어서 지시" value=${text} onInput=${(e) => set(e.target.value)} />
       <div class="buttons"><button class="primary" disabled=${!text.trim() || busy}>지시하기</button>${active && html`<button type="button" class="quiet" onClick=${() => attempt(() => api('POST', `/tasks/${id}/stop`))}>작업 중단</button>`}</div></form></div>`;
 }
