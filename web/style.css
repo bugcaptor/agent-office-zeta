@@ -17,6 +17,8 @@ small { font-size: .82rem; color: var(--soft); line-height: 1.45; }
 a { color: var(--tie); text-underline-offset: 3px; }
 .dim { color: var(--soft); font-size: .92rem; } .bad-text { color: var(--bad); } .run .warn-text { color: var(--warm); }
 .icon { width: 1.25rem; height: 1.25rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.backend-badge { display: inline-grid; place-items: center; flex: none; width: 1.4rem; height: 1rem; margin-inline-end: .28rem; vertical-align: .08em; border: 1px solid currentColor; border-radius: .25rem; background: var(--tint); color: var(--tie); font-size: .65rem; font-weight: 750; line-height: 1; }
+.backend-badge::before { content: attr(data-mark); }
 :focus-visible { outline: 2px solid var(--tie); outline-offset: 2px; }
 
 button, input, select, textarea { font: inherit; color: inherit; }
@@ -82,8 +84,10 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .chat-model summary::-webkit-details-marker { display: none; }
 .chat-model summary::after { content: ''; width: .35rem; height: .35rem; border: solid currentColor; border-width: 0 1px 1px 0; rotate: 45deg; align-self: center; flex: none; }
 .chat-model[open] summary::after { rotate: 225deg; }
+.chat-model summary > .backend-badge { margin-inline-end: 0; }
 .chat-model-name { color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
 .chat-model-source { margin-inline-start: auto; font-size: .75rem; }
+@media (max-width: 400px) { .chat-model-source { white-space: normal; word-break: keep-all; } }
 .chat-model-details { position: absolute; z-index: 3; bottom: 100%; inset-inline-end: 0; width: max-content; max-width: 100%; padding: .45rem .65rem; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); overflow-wrap: anywhere; }
 .inputbox { display: flex; align-items: flex-end; gap: .25rem; padding: .35rem; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); } .inputbox:focus-within { border-color: var(--tie); } .inputbox textarea { border: 0; background: none; resize: none; outline: none; padding: .4rem .6rem; font-size: max(1rem, var(--edit-font-min, 0px)); max-height: 240px; } .round { width: 2.4rem; min-height: 2.4rem; padding: 0; border-radius: 10px; flex: none; }
 

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { FakeDevice, home } from './helpers.ts';
+import { API_IDS, CLI_IDS, type BackendId } from '../src/cli/types.ts';
 import { saveConfig } from '../src/config.ts';
 import { Devices } from '../src/hub/devices.ts';
 import { Engine } from '../src/hub/engine.ts';
@@ -42,6 +43,45 @@ async function fixture(t: TestContext) {
   const port = (hub['servers'].get('127.0.0.1')!.server.address() as { port: number }).port;
   return { store, ids, done, second, running, short, addTask, log, changed, origin: `http://127.0.0.1:${port}` };
 }
+
+test('Chrome 작업 배지: 실제 CLI/API, 이전 실행 분리, 기존 얼굴과 기기 표시', { skip: !chrome, timeout: 25_000 }, async (t) => {
+  const f = await fixture(t);
+  const names = { claude: ['CC', 'Claude Code'], codex: ['CX', 'Codex'], agy: ['AG', 'Antigravity'], pi: ['Pi', 'Pi'], openrouter: ['OR', 'OpenRouter API'] } satisfies Record<BackendId, [string, string]>;
+  const backends = [...CLI_IDS, ...API_IDS];
+  const ids = backends.map((backend) => {
+    const id = f.addTask(pid, `배지 ${backend}`, backend === 'agy' ? 'queued' : 'done');
+    f.store.update('tasks', { id }, { backend, model: 'anthropic/claude-model' });
+    return id;
+  });
+  const queued = ids[backends.indexOf('agy')], pi = ids[backends.indexOf('pi')];
+  f.store.insert('runs', { id: 'previous', project_id: pid, task_id: queued, kind: 'task', backend: 'codex', status: 'done', device_id: 'dev_a', started_at: 2 });
+  await chromeSession(chrome!, join(home, 'task-backend-badge'), async ({ send, js, errors }) => {
+    const link = (id: number) => `.tasks a[href$="/tasks/${id}"]`;
+    const data = `(s) => [...document.querySelectorAll(s + ' .backend-badge')].map(b => [b.dataset.mark, b.title, b.getAttribute('aria-hidden'), getComputedStyle(b, '::before').content])`;
+    const badge = (b: BackendId) => [...names[b], 'true', JSON.stringify(names[b][0])];
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await send('Page.navigate', { url: `${f.origin}/p/${pid}/tasks` });
+    await eventually(() => js(`!!document.querySelector('${link(pi)} .backend-badge')`), '작업 목록 배지');
+    for (const [i, b] of backends.entries()) assert.deepEqual(await js(`(${data})('${link(ids[i])}')`), [badge(b)]);
+    assert.equal(await js(`!!document.querySelector('${link(pi)} .portrait') && document.querySelector('${link(pi)} .task-machine').textContent === 'dev_a'`), true);
+    const { root } = await send('DOM.getDocument');
+    const { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector: link(pi) });
+    const { nodes } = await send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false });
+    assert.equal(nodes[0].role.value, 'link');
+    assert.equal(nodes[0].name.value.match(/\bPi\b/g)?.length, 1, '접근성 링크 이름에 CLI가 한 번만 들어간다');
+    await js(`document.querySelector('${link(queued)}').click()`);
+    await eventually(() => js(`document.querySelectorAll('.panel .lead .backend-badge').length === 2`), '다음 실행과 이전 실행의 배지');
+    assert.deepEqual(await js(`(${data})('.panel .lead')`), [badge('agy'), badge('codex')]);
+    await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 760, deviceScaleFactor: 1, mobile: true });
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+    assert.ok(await js(`[...document.querySelectorAll('.panel .lead .backend-badge')].every(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= innerWidth; })`));
+    await js(`document.querySelector('.panel .backlink').click()`);
+    await eventually(() => js(`!!document.querySelector('${link(pi)}')`), '모바일 목록');
+    await js(`document.querySelector('${link(pi)}').click()`);
+    await eventually(() => js(`document.querySelector('.panel .lead .backend-badge')?.title === 'Pi'`), '실행 이력이 없는 상세의 배지');
+    assert.deepEqual(errors, []);
+  });
+});
 
 const pane = `document.querySelector('.panel > .scroll')`;
 const top = `${pane}.scrollTop`;

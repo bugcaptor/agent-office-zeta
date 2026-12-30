@@ -1,4 +1,5 @@
 import { api, Dialog, Field, html, Icon, LABEL, RECEIVER, toast, useData, useState, when } from '/lib.js';
+import { BackendBadge } from '/backend-badge.js';
 import { brainName } from '/fallback.js';
 
 export function ExecutionEditor({ task: t, online, onSaved }) {
@@ -61,5 +62,5 @@ export function ExecutionLog({ body }) {
 
 export function LastExecution({ run, queued }) {
   if (!run) return null;
-  return html`<p class="dim task-meta">${queued ? '이전 실행' : '최근 실행'} (${when(run.startedAt)}): ${LABEL[run.backend]} ${run.model ?? '(모델 기록 없음)'} · Effort: ${run.effort === undefined ? '기록 없음' : run.effort ?? 'CLI 기본값 사용'}</p>`;
+  return html`<p class="dim task-meta"><span>${queued ? '이전 실행' : '최근 실행'} (${when(run.startedAt)}): <${BackendBadge} backend=${run.backend} />${LABEL[run.backend]} ${run.model ?? '(모델 기록 없음)'} · Effort: ${run.effort === undefined ? '기록 없음' : run.effort ?? 'CLI 기본값 사용'}</span></p>`;
 }
