@@ -1,0 +1,86 @@
+import { api, attempt, Bar, duration, faceOf, go, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, tokens, useBus, useEffect, useNow, useRef, useState, visible, when } from '/lib.js';
+
+const DID = { 'task.start': '작업 시작', 'task.send': '작업에 이어서 지시', 'task.stop': '작업 중단', 'task.read': '작업 결과 읽기', 'memory.save': '기억함', 'memory.read': '기억 읽기', 'memory.forget': '기억 지움', 'log.search': '지난 대화 찾기', 'log.read': '지난 대화 읽기', aoz: '데몬 명령' };
+const did = (a) => { const i = a.indexOf(' '); const k = i < 0 ? a : a.slice(0, i); return `${DID[k] ?? k}${i < 0 ? '' : `: ${a.slice(i + 1)}`}`; };
+
+function Message({ m, lead, worker, pid }) {
+  if (m.role === 'user') return html`<article class="msg user"><div class="bubble">${m.body}</div>
+    <footer>${m.state === 0 ? '전달 대기 중' : m.state === 2 ? '답을 받지 못함' : when(m.created_at)}</footer></article>`;
+  if (m.role === 'assistant') return html`<article class="msg"><${Portrait} who=${lead} size="small" /><div class="said">${m.body && html`<${Markdown} text=${m.body} />`}
+    ${m.meta.actions?.length > 0 && html`<ul class="did">${m.meta.actions.map((a) => html`<li>${did(a)}</li>`)}</ul>`}<footer>${when(m.created_at)}</footer></div></article>`;
+  if (m.role === 'notice') return html`<article class="notice"><${Markdown} text=${m.body} />${m.meta.retry && html`<button onClick=${() => attempt(() => api('POST', `/projects/${pid}/retry`))}>다시 시도</button>`}</article>`;
+  if (m.meta.kind === 'task') {
+    const [head, ...rest] = m.body.split('\n'), title = /"(.*)" \(/.exec(head)?.[1] ?? '';
+    return html`<details class="event"><summary>${worker && html`<${Portrait} who=${worker} size="tiny" />`}<i class=${'dot ' + m.meta.status} />${worker ? `${worker.name}, ` : ''}작업 ${m.meta.taskId} ${STATUS[m.meta.status]}: ${title}</summary>
+      <${Markdown} text=${rest.join('\n')} /><${Link} to=${`/p/${pid}/tasks/${m.meta.taskId}`}>작업 기록 보기<//></details>`;
+  }
+  return html`<details class="event"><summary>${m.meta.kind === 'message' ? `온 메시지: ${m.meta.from}` : m.meta.kind === 'error' ? '명령을 처리하지 못해 다시 알림' : '찾아본 내용'}</summary><pre>${m.body}</pre></details>`;
+}
+
+function Gauge({ status, project }) {
+  const now = useNow(10000), s = status.session;
+  const running = status.running?.kind === 'compact';
+  if (!s) return html`<div class="gauge"><small>다음 말부터 새 대화로 엽니다${status.summary ? '. 요약과 최근 대화를 이어받습니다' : ''}</small></div>`;
+  const left = s.warmUntil - now, whole = Math.max(1, s.warmUntil - s.lastUsedAt);
+  const warm = left > 0 ? `캐시 ${duration(left)} 남음` : s.next.fresh ? '캐시가 식어 새로 엽니다' : '캐시가 남아 있을 수 있음';
+  return html`<div class="gauge" title=${`${LABEL[s.backend]} ${s.model ?? ''}\n이 대화 ${s.turns}턴\n다음 말: ${s.next.reason}${s.summarized ? '\n요약해 둠' : ''}`}>
+    <div class="row"><span>문맥 ${tokens(s.tokens)} / ${tokens(s.maxContext)}</span><span class=${left > 0 ? 'warmth' : 'dim'}>${running ? '대화를 정리하는 중' : warm}</span></div>
+    <${Bar} value=${(left / whole) * 100} tone="warm" /></div>`;
+}
+
+export function Chat({ pid, view, state, reload, onPanel }) {
+  const { project, status } = view, lead = faceOf(state, project);
+  const worker = (m) => m.meta.kind === 'task' && faceOf(state, view.tasks.find((t) => t.id === m.meta.taskId));
+  const [older, setOlder] = useState([]), [ended, setEnded] = useState(false), [live, setLive] = useState('');
+  const scroller = useRef(null), stick = useRef(true), run = status.running, runId = run?.id;
+  useEffect(() => { setOlder([]); setEnded(false); stick.current = true; }, [pid]);
+  useEffect(() => { setLive((t) => (run && run.text.length >= t.length ? run.text : run ? t : '')); }, [runId, run?.text]);
+  useBus((e) => {
+    if (e.type !== 'delta' || e.projectId !== pid) return;
+    setLive((t) => { if (e.runId !== runId || e.at > t.length) { reload(); return t; } return t.slice(0, e.at) + e.text; });
+  });
+  const first = view.messages[0]?.id;
+  const messages = [...older.filter((m) => m.id < first), ...view.messages];
+  useEffect(() => { const s = scroller.current; if (s && stick.current) s.scrollTop = s.scrollHeight; }, [view.messages, live, pid]);
+  const more = async () => {
+    const s = scroller.current, before = s.scrollHeight;
+    await attempt(async () => { const list = await api('GET', `/projects/${pid}/messages?before=${messages[0].id}`); if (list.length < 60) setEnded(true); setOlder([...list, ...older]); });
+    requestAnimationFrame(() => { s.scrollTop += s.scrollHeight - before; });
+  };
+  const text = visible(live), talking = run && run.kind !== 'compact';
+  return html`<main class="chat">
+    <header class="top"><button class="ghost only-small" aria-label="프로젝트 목록" onClick=${() => go('/')}><${Icon} name="back" /></button>
+      <button class="face" title=${project.solo ? '캐릭터' : '총괄 캐릭터'} aria-label=${project.solo ? '캐릭터 보기' : '총괄 캐릭터 고르기'} onClick=${() => go(!project.solo ? `/p/${pid}/character` : lead ? `/characters/${lead.id}` : '/characters')}><${Portrait} who=${lead} /></button><div class="who"><h1>${project.name}</h1><small>${[project.solo ? '' : lead?.name, lead?.role].filter(Boolean).join(', ') || LABEL[project.backend]}</small></div>
+      <${Gauge} status=${status} project=${project} /><button class="ghost only-medium" aria-label=${project.solo ? '기억과 설정' : '작업과 설정'} onClick=${onPanel}><${Icon} name="panel" /></button></header>
+    <div class="scroll" ref=${scroller} onScroll=${(e) => { const s = e.currentTarget; stick.current = s.scrollHeight - s.scrollTop - s.clientHeight < 80; }}>
+      <div class="thread">
+        ${view.messages.length >= 60 && !ended && html`<button class="quiet center" onClick=${more}>이전 대화 더 보기</button>`}
+        ${messages.length === 0 && html`<div class="empty"><${Portrait} who=${lead} size="large" /><p>${project.solo ? '무엇이든 이야기해 보세요. 이 대화는 계속 이어지고, 오래 지킬 것은 스스로 기억합니다.' : '무엇을 할지 말해 보세요. 폴더에서 할 일은 작업으로 나눠 맡깁니다.'}</p>
+          ${!project.solo && view.folders.length === 0 && html`<p class="dim">아직 연결한 폴더가 없습니다. 설정에서 폴더를 고르면 그 안에서 일할 수 있습니다.</p>`}
+          ${!lead && !project.solo && html`<button onClick=${() => go(`/p/${pid}/character`)}>총괄 캐릭터 고르기</button>`}</div>`}
+        ${messages.map((m) => html`<${Message} key=${m.id} m=${m} lead=${lead} worker=${worker(m)} pid=${pid} />`)}
+        ${talking && html`<article class="msg"><${Portrait} who=${lead} size="small" /><div class="said">${text ? html`<${Markdown} text=${text} />` : html`<p class="waiting">답을 준비하고 있습니다</p>`}</div></article>`}
+      </div>
+    </div>
+    <${Composer} pid=${pid} running=${talking} offline=${status.waitingForDevice} onSend=${() => { stick.current = true; }} />
+  </main>`;
+}
+
+function Composer({ pid, running, offline, onSend }) {
+  const key = `draft:${pid}`, box = useRef(null), [text, set] = useState(''), [busy, setBusy] = useState(false);
+  useEffect(() => { set(localStorage.getItem(key) ?? ''); }, [pid]);
+  useEffect(() => { const b = box.current; b.style.height = 'auto'; b.style.height = `${Math.min(b.scrollHeight, 240)}px`; }, [text]);
+  const change = (v) => { set(v); try { v ? localStorage.setItem(key, v) : localStorage.removeItem(key); } catch { /* 저장 공간이 없어도 보낼 수는 있다 */ } };
+  const send = async () => {
+    if (!text.trim() || busy) return;
+    setBusy(true); onSend();
+    if (await attempt(() => api('POST', `/projects/${pid}/messages`, { text }))) change('');
+    setBusy(false); box.current?.focus();
+  };
+  return html`<form class="composer" onSubmit=${(e) => { e.preventDefault(); send(); }}>
+    ${offline && html`<p class="dim">대화를 맡은 기기가 꺼져 있습니다. 보낸 말은 다시 연결되면 전달됩니다.</p>`}
+    <div class="inputbox"><textarea ref=${box} rows="1" aria-label="메시지" placeholder="메시지 입력" value=${text} onInput=${(e) => change(e.target.value)}
+      onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && matchMedia('(pointer: fine)').matches) { e.preventDefault(); send(); } }} />
+      ${running && html`<button type="button" class="ghost" aria-label="답변 멈추기" onClick=${() => attempt(() => api('POST', `/projects/${pid}/stop`))}><${Icon} name="stop" /></button>`}
+      <button class="primary round" aria-label="보내기" disabled=${!text.trim() || busy}><${Icon} name="send" /></button></div></form>`;
+}

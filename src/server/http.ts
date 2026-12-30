@@ -1,0 +1,501 @@
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer as createSecure, type Server as SecureServer } from 'node:https';
+import type { Server as NetServer, Socket } from 'node:net';
+import { extname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { capture } from '../cli/process.ts';
+import { readConfig, saveConfig } from '../config.ts';
+import { backendId } from '../device/device.ts';
+import { readCharacters, zip, zipName } from '../hub/character.ts';
+import { Control, type Parts } from '../hub/control.ts';
+import { IMAGE_BACKENDS, type BusEvent } from '../hub/engine.ts';
+import type { Message, Project, Task } from '../hub/store.ts';
+import { clip, dataDir, errorText, HttpError, imageType, log, VERSION } from '../util.ts';
+import { Access, bare, isLoopback, tailnet, type TailState } from './access.ts';
+import { certificate, front } from './front.ts';
+import { Browsers, COOKIE, lanCert, localName, networks, type LanCert } from './lan.ts';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const WEB = join(ROOT, 'web');
+/** 빌드 단계 없이 브라우저가 바로 읽는 라이브러리 */
+const VENDOR: Record<string, string> = {
+  'preact.js': 'preact/dist/preact.mjs', 'hooks.js': 'preact/hooks/dist/hooks.mjs', 'htm.js': 'htm/dist/htm.mjs',
+  'marked.js': 'marked/lib/marked.esm.js', 'purify.js': 'dompurify/dist/purify.es.mjs',
+};
+const TYPES: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.jpg': 'image/jpeg', '.webmanifest': 'application/manifest+json' };
+const INDEX = readFileSync(join(WEB, 'index.html'), 'utf8');
+/** import map은 인라인일 수밖에 없어 그 내용만 해시로 허용한다. */
+const MAP_HASH = createHash('sha256').update(/<script type="importmap">([\s\S]*?)<\/script>/.exec(INDEX)![1]).digest('base64');
+const HEADERS = {
+  'content-security-policy': `default-src 'self'; script-src 'self' 'sha256-${MAP_HASH}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+  'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cross-origin-resource-policy': 'same-origin',
+};
+/** 화면에서 기기에 바로 부를 수 있는 요청. 실행은 프로젝트를 거쳐서만 한다. */
+const DEVICE_CALLS = new Set(['folders.add', 'folders.update', 'folders.remove', 'dirs.list', 'models.list', 'secrets.set', 'device.rename', 'device.refresh']);
+
+type Handler = (req: IncomingMessage, params: string[], query: URLSearchParams) => unknown;
+
+/** 응답을 직접 쓰는 결과 */
+class File { data: Buffer; type: string; name?: string; constructor(data: Buffer, type: string, name?: string) { this.data = data; this.type = type; this.name = name; } }
+
+async function readBody(req: IncomingMessage, max: number): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) { size += c.length; if (size > max) throw new HttpError(413, '보낸 내용이 너무 큽니다'); parts.push(c); }
+  return Buffer.concat(parts);
+}
+async function json(req: IncomingMessage, max = 1024 * 1024): Promise<any> {
+  const text = (await readBody(req, max)).toString('utf8');
+  if (!text) return {};
+  try { const v = JSON.parse(text); if (v && typeof v === 'object') return v; } catch { /* 아래에서 알린다 */ }
+  throw new HttpError(400, 'JSON이 아닙니다');
+}
+
+/** 다른 컴퓨터에 설치할 때 보여 줄 저장소 주소. 주소에 든 비밀번호는 뺀다. */
+async function cloneUrl(): Promise<string | null> {
+  const url = await capture('git', ['config', '--get', 'remote.origin.url'], { cwd: ROOT, timeout: 5_000 }).then((r) => r.out.trim(), () => '');
+  if (/^[\w.-]+@[\w.-]+:[^\s]+$/.test(url)) return url;
+  try {
+    const u = new URL(url);
+    if (!/^(https?|ssh):$/.test(u.protocol)) return null;
+    u.password = '';
+    if (u.protocol !== 'ssh:') u.username = '';
+    return u.href;
+  } catch { return null; }
+}
+
+export class HttpHub {
+  readonly access = new Access();
+  private p: Parts;
+  private control: Control;
+  private port: number;
+  private servers = new Map<string, { server: NetServer; sockets: Set<Socket>; lan: boolean }>();
+  private plain: Server;
+  private secure: SecureServer | null = null;
+  /** 인증서. next: 다시 받아 볼 때 */
+  private tls: { name: string; error: string | null; next: number; busy: Promise<void> | null } = { name: '', error: null, next: 0, busy: null };
+  private tail: { open: boolean; state: TailState; error: string | null } = { open: readConfig().tailnet, state: 'stopped', error: null };
+  /** LAN. 열기로 한 네트워크에 붙어 있을 때만 연다. */
+  private lan: { nets: string[]; cert: LanCert | null; server: SecureServer | null; error: string | null } = { nets: readConfig().lan, cert: null, server: null, error: null };
+  private lanTurn: Promise<void> = Promise.resolve();
+  private browsers: Browsers;
+  private repo: string | null = null;
+  private wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
+  private routes: [string, RegExp, Handler][] = [];
+  /** 이벤트를 받는 화면. 값은 LAN 브라우저의 id */
+  private streams = new Map<ServerResponse, string | null>();
+  private measuring = false;
+  private timers: NodeJS.Timeout[] = [];
+
+  constructor(parts: Parts, port: number) {
+    this.p = parts;
+    this.port = port;
+    this.browsers = new Browsers(parts.store);
+    this.control = new Control(parts, { urls: () => this.urls(), access: () => this.accessView(), lan: () => this.lanView(), setTailnet: (open) => this.setTailnet(open) });
+    this.plain = this.wire(createServer());
+    this.define();
+    parts.engine.bus.on('event', (e: BusEvent) => this.broadcast(e));
+    this.timers.push(setInterval(() => { for (const s of this.streams.keys()) s.write(': \n\n'); }, 20_000));
+    this.timers.push(setInterval(() => void this.measure(), 5_000));
+  }
+
+  // ── 열기
+
+  async listen(): Promise<void> {
+    await this.bind('127.0.0.1');
+    await this.bind('::1').catch(() => {}); // IPv6가 꺼진 컴퓨터
+    this.repo = await cloneUrl();
+    if (this.tail.open) await this.follow();
+    await this.followLan();
+    // Tailscale을 나중에 켜거나 LAN 주소가 바뀌어도 따라간다.
+    this.timers.push(setInterval(() => { if (this.tail.open) void this.follow(); void this.followLan(); }, 30_000));
+  }
+
+  /** Tailscale 상태를 다시 보고, 열기로 했으면 그 주소에서 연다. */
+  private async follow(): Promise<void> {
+    const { state, net } = await tailnet(), before = this.urls().length;
+    this.tail.state = state;
+    if (this.tail.open) {
+      this.access.net = net;
+      let error: string | null = null;
+      for (const ip of net?.ips ?? []) await this.bind(ip).catch((e) => { error = e.code === 'EADDRINUSE' ? `${this.port}번 포트를 다른 프로그램이 쓰고 있습니다` : e.message; });
+      if (error && error !== this.tail.error) log('tailnet에 열지 못했습니다:', error);
+      this.tail.error = error;
+    }
+    if (!this.tail.open) this.shut(); // 확인하는 사이에 닫았다
+    else if (net) this.certify(net.names[0]);
+    if (this.urls().length !== before) this.broadcast({ type: 'devices' });
+  }
+
+  /** 인증서를 받아 같은 포트에서 HTTPS도 받는다. 처음 받을 때는 오래 걸리므로 기다리지 않는다. */
+  private certify(name: string | undefined, now = false): void {
+    if (!name || this.tls.busy || (this.tls.name === name && this.tls.next > Date.now() && !(now && this.tls.error))) return;
+    if (this.tls.name !== name) this.secure = null;
+    this.tls.busy = certificate(name).then((pem) => {
+      if (this.secure) this.secure.setSecureContext(pem);
+      else { this.secure = this.wire(createSecure(pem)); log(`https://${name}:${this.port}`); }
+      this.tls = { name, error: null, next: Date.now() + 12 * 3_600_000, busy: null };
+    }, (e) => {
+      if (this.tls.error !== errorText(e)) log(errorText(e));
+      this.tls = { name, error: errorText(e), next: Date.now() + 10 * 60_000, busy: null };
+    }).then(() => this.broadcast({ type: 'devices' }));
+  }
+
+  private shut(): void {
+    this.access.net = null;
+    this.tail.error = null;
+    for (const [ip, { lan }] of this.servers) if (!isLoopback(ip) && !lan) this.unbind(ip);
+  }
+  private unbind(ip: string): void {
+    const { server, sockets } = this.servers.get(ip)!;
+    this.servers.delete(ip);
+    server.close();
+    for (const s of sockets) s.destroy();
+  }
+
+  /** 열기로 한 네트워크의 지금 주소에 HTTPS로 열고, 떠난 주소는 닫는다. */
+  private followLan(): Promise<void> { return (this.lanTurn = this.lanTurn.then(() => this.openLan())); }
+  private async openLan(): Promise<void> {
+    const ips = networks().filter((n) => this.lan.nets.includes(n.net)).flatMap((n) => n.ips), before = this.urls().join();
+    for (const [ip, { lan }] of this.servers) if (lan && !ips.includes(ip)) this.unbind(ip);
+    let error: string | null = null;
+    if (ips.length) try {
+      const cert = lanCert(ips), name = localName();
+      if (!this.lan.server) this.lan.server = this.wire(createSecure(cert.tls));
+      else if (cert.fingerprint !== this.lan.cert?.fingerprint) this.lan.server.setSecureContext(cert.tls);
+      this.lan.cert = cert;
+      this.access.lan = name ? [...ips, name] : ips;
+      for (const ip of ips) await this.bind(ip, true);
+    } catch (e: any) { error = e.code === 'EADDRINUSE' ? `${this.port}번 포트를 다른 프로그램이 쓰고 있습니다` : errorText(e); }
+    if (error && error !== this.lan.error) log('LAN에 열지 못했습니다:', error);
+    this.lan.error = error;
+    if (this.urls().join() !== before) this.broadcast({ type: 'devices' });
+  }
+  private async setLan(net: string | null, open: boolean): Promise<unknown> {
+    if (net && open && !networks().some((n) => n.net === net)) throw new HttpError(400, `이 컴퓨터가 붙어 있는 LAN이 아닙니다: ${net}`);
+    const rest = net ? this.lan.nets.filter((n) => n !== net) : [];
+    this.lan.nets = !open ? rest : [...rest, ...(net ? [net] : networks().map((n) => n.net))];
+    if (open && !this.lan.nets.length) throw new HttpError(400, '열 수 있는 LAN이 없습니다. Wi-Fi나 유선 네트워크에 연결되어 있는지 보세요');
+    saveConfig({ lan: this.lan.nets });
+    await this.followLan();
+    this.broadcast({ type: 'devices' });
+    return this.lanView();
+  }
+  private lanUrls(): { net: string; url: string }[] {
+    return networks().flatMap((n) => { const ip = n.ips.find((x) => this.servers.get(x)?.lan); return ip ? [{ net: n.net, url: `https://${ip}:${this.port}` }] : []; });
+  }
+  private lanView(): object {
+    const urls = this.lanUrls(), open = urls.length > 0;
+    return { networks: networks().map(({ net, name }) => ({ net, name, open: this.lan.nets.includes(net), url: urls.find((u) => u.net === net)?.url ?? null })),
+      away: this.lan.nets.filter((n) => !networks().some((x) => x.net === n)), error: this.lan.error, fingerprint: open ? this.lan.cert!.fingerprint : null, browsers: this.browsers.list() };
+  }
+  /** 다른 컴퓨터가 허브로 넣을 주소. LAN 주소에는 허브의 인증서를 알아볼 값을 붙인다. */
+  private hubs(): { kind: 'tailnet' | 'lan'; url: string }[] {
+    const tail = this.tailUrl();
+    return [...(tail ? [{ kind: 'tailnet' as const, url: tail }] : []), ...this.lanUrls().map((u) => ({ kind: 'lan' as const, url: `${u.url}/pin/${this.lan.cert!.pin}` }))];
+  }
+
+  private async accessView(retry = false): Promise<unknown> {
+    await this.follow();
+    if (retry && this.tail.open) this.certify(this.access.net?.names[0], true);
+    const url = this.tailUrl();
+    return { ...this.tail, url, https: !url ? null : this.secure ? 'on' : this.tls.busy ? 'pending' : 'off', httpsError: url && !this.secure ? this.tls.error : null };
+  }
+  private async setTailnet(open: boolean): Promise<unknown> {
+    saveConfig({ tailnet: open });
+    this.tail.open = open;
+    if (!open) { this.shut(); log('tailnet에서 닫았습니다'); }
+    await this.follow();
+    if (open) {
+      this.certify(this.access.net?.names[0], true);
+      // 받아 둔 인증서면 바로 끝난다. 처음이면 화면은 먼저 답을 받고 나중에 바뀐다.
+      await Promise.race([this.tls.busy, new Promise((r) => setTimeout(r, 8_000).unref())]);
+    }
+    const view = await this.accessView();
+    this.broadcast({ type: 'devices' });
+    return view;
+  }
+
+  private wire<T extends Server | SecureServer>(server: T): T {
+    server.on('request', (req, res) => void this.serve(req, res));
+    server.on('clientError', (_e: Error, socket: Socket) => { socket.destroy(); });
+    server.on('upgrade', (req, socket, head) => {
+      const refuse = (code: number): void => { socket.end(`HTTP/1.1 ${code} Refused\r\nConnection: close\r\n\r\n`); };
+      const url = new URL(req.url ?? '/', 'http://x'), device = String(req.headers['x-aoz-device'] ?? ''), token = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
+      socket.on('error', () => {});
+      if (url.pathname !== '/device') return refuse(404);
+      const lan = this.viaLan(req);
+      if (!this.access.hostAllowed(req.headers.host, req.socket.remoteAddress ?? '', lan) || (lan && !('encrypted' in req.socket))) return refuse(403);
+      // 페어링 때 받은 토큰이 곧 신원이다. 태그가 붙은 서버도 기기로 붙을 수 있다.
+      if (!this.p.devices.authorize(device, token)) return refuse(401);
+      this.wss.handleUpgrade(req, socket, head, (ws) => this.p.devices.attach(device, ws));
+    });
+    return server;
+  }
+
+  private bind(ip: string, lan = false): Promise<void> {
+    if (this.servers.has(ip)) return Promise.resolve();
+    const server = front(this.plain, () => (isLoopback(ip) ? null : lan ? this.lan.server : this.secure)), sockets = new Set<Socket>();
+    server.on('connection', (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
+    return new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen({ host: ip, port: this.port }, () => {
+        this.servers.set(ip, { server, sockets, lan });
+        server.on('error', (e) => log('HTTP 오류:', e.message));
+        log(`${lan ? 'https' : 'http'}://${ip.includes(':') ? `[${ip}]` : ip}:${this.port}`);
+        resolve();
+      });
+    });
+  }
+
+  close(): void {
+    this.timers.forEach(clearInterval);
+    for (const s of this.streams.keys()) s.end();
+    for (const c of this.wss.clients) c.terminate();
+    for (const { server, sockets } of this.servers.values()) { server.close(); for (const s of sockets) s.destroy(); }
+  }
+
+  private tailUrl(): string | null {
+    const n = this.access.net;
+    return n ? `${this.secure ? 'https' : 'http'}://${n.names[0] ?? n.ips[0]}:${this.port}` : null;
+  }
+  urls(): string[] { return [`http://localhost:${this.port}`, this.tailUrl() ?? [], this.lanUrls().map((u) => u.url)].flat(); }
+  /** LAN 주소로 들어온 요청인지. 상대 주소가 아니라 이쪽이 받은 주소로 가린다. */
+  private viaLan(req: IncomingMessage): boolean { return !!this.servers.get(bare(req.socket.localAddress ?? ''))?.lan; }
+
+  // ── 요청
+
+  private async serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    for (const [k, v] of Object.entries(HEADERS)) res.setHeader(k, v);
+    const url = new URL(req.url ?? '/', 'http://x'), method = req.method ?? 'GET';
+    try {
+      const peer = req.socket.remoteAddress ?? '', lan = this.viaLan(req), page = method === 'GET' && !url.pathname.startsWith('/api/') && !extname(url.pathname);
+      if (!this.access.hostAllowed(req.headers.host, peer, lan)) throw new HttpError(403, '허용되지 않은 주소입니다');
+      // LAN에서는 암호화하지 않은 요청을 받지 않는다. 화면 주소만 https로 옮겨 준다.
+      if (lan && !('encrypted' in req.socket)) {
+        if (!page) throw new HttpError(403, 'https로 접속하세요');
+        return this.move(res, `https://${req.headers.host}${url.pathname}${url.search}`);
+      }
+      if (method !== 'GET' && method !== 'HEAD') {
+        // 다른 사이트의 폼이나 스크립트는 이 헤더를 붙일 수 없다.
+        if (req.headers['x-aoz'] !== '1') throw new HttpError(403, 'x-aoz 헤더가 없습니다');
+        if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw new HttpError(403, '다른 사이트에서 온 요청입니다');
+      }
+      if (url.pathname === '/pair' && method === 'POST') {
+        const b = await json(req);
+        const name = lan && localName();
+        return this.reply(res, { ...this.p.devices.pair(String(b.code ?? ''), b.info), ...(name ? { alt: `https://${name}:${this.port}` } : {}) });
+      }
+      // 화면은 https로 옮겨 보낸다. 먼저 http로 연결한 기기와 aoz --hub는 그대로 받는다.
+      if (page && !lan && this.secure && !('encrypted' in req.socket) && !isLoopback(peer)) return this.move(res, `https://${this.tls.name}:${this.port}${url.pathname}${url.search}`);
+      let browser: string | null = null;
+      if (lan) {
+        // 화면 파일은 공개된 코드라 그냥 준다. 내용은 모두 /api에 있고, 등록한 브라우저만 쓴다.
+        if (url.pathname === '/api/login' && method === 'POST') {
+          res.setHeader('set-cookie', COOKIE(this.browsers.enroll(String((await json(req)).code ?? '').replace(/\D/g, ''), req.headers['user-agent'] ?? '', bare(peer))));
+          this.broadcast({ type: 'devices' });
+          return this.reply(res, null);
+        }
+        browser = this.browsers.check(req.headers.cookie, bare(peer));
+        if (!browser && url.pathname.startsWith('/api/')) throw new HttpError(401, '등록하지 않은 브라우저입니다');
+      } else if (!(await this.access.sameUser(peer, req.socket.remotePort ?? 0))) throw new HttpError(403, '같은 Tailscale 사용자의 기기에서만 열 수 있습니다');
+      if (url.pathname === '/ca.crt' && method === 'GET' && this.lan.cert) return this.reply(res, new File(Buffer.from(this.lan.cert.ca), 'application/x-x509-ca-cert', 'agent-office-zeta-lan.crt'));
+      if (url.pathname === '/api/logout' && method === 'POST' && browser) { res.setHeader('set-cookie', COOKIE('')); this.forget(browser); return this.reply(res, null); }
+      if (url.pathname === '/api/events' && method === 'GET') return this.stream(res, browser);
+      if (!url.pathname.startsWith('/api/')) return this.asset(url.pathname, res);
+      for (const [m, pattern, handler] of this.routes) {
+        const hit = m === method ? pattern.exec(url.pathname) : null;
+        if (hit) return this.reply(res, await handler(req, hit.slice(1).map(decodeURIComponent), url.searchParams));
+      }
+      throw new HttpError(404, '없는 주소입니다');
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) log(`${method} ${url.pathname}:`, e);
+      if (!res.headersSent) { res.statusCode = status; res.setHeader('content-type', 'application/json; charset=utf-8'); res.setHeader('connection', 'close'); }
+      res.end(JSON.stringify({ error: errorText(e) }));
+    }
+  }
+
+  private move(res: ServerResponse, location: string): void { res.writeHead(307, { location, 'cache-control': 'no-store' }); res.end(); }
+  /** 등록을 풀고 열려 있는 화면도 끊는다. */
+  private forget(browser: string): void {
+    this.browsers.remove(browser);
+    for (const [s, owner] of this.streams) if (owner === browser) s.destroy();
+    this.broadcast({ type: 'devices' });
+  }
+
+  private reply(res: ServerResponse, value: unknown): void {
+    res.setHeader('cache-control', 'no-store');
+    if (value instanceof File) { res.setHeader('content-type', value.type); if (value.name) res.setHeader('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(value.name)}`); res.end(value.data); return; }
+    res.setHeader('content-type', 'application/json; charset=utf-8');
+    res.end(JSON.stringify(value ?? null));
+  }
+
+  private asset(path: string, res: ServerResponse): void {
+    const vendor = path.startsWith('/vendor/') ? VENDOR[path.slice(8)] : undefined;
+    let file = vendor ? join(ROOT, 'node_modules', vendor) : resolve(WEB, `.${decodeURIComponent(path)}`);
+    if (!vendor && file !== WEB && !file.startsWith(WEB + sep)) throw new HttpError(404, '없는 파일입니다');
+    // 확장자가 없는 주소는 화면 안의 경로다.
+    if (!vendor && !extname(file)) file = join(WEB, 'index.html');
+    let data: Buffer;
+    try { data = readFileSync(file); } catch { throw new HttpError(404, '없는 파일입니다'); }
+    const type = TYPES[extname(file)] ?? 'application/octet-stream';
+    res.setHeader('content-type', /^(text|application\/manifest)/.test(type) ? `${type}; charset=utf-8` : type);
+    res.setHeader('cache-control', 'no-cache');
+    res.end(data);
+  }
+
+  /** 보고 있는 화면이 있을 때만 기기들의 CPU와 메모리를 재서 알린다. */
+  private async measure(): Promise<void> {
+    if (!this.streams.size || this.measuring) return;
+    this.measuring = true;
+    try { this.broadcast({ type: 'load', loads: await this.p.devices.loads() }); } finally { this.measuring = false; }
+  }
+  private stream(res: ServerResponse, browser: string | null): void {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store' });
+    res.write('retry: 2000\n\n');
+    this.streams.set(res, browser);
+    void this.measure();
+    res.on('close', () => this.streams.delete(res));
+    res.on('error', () => this.streams.delete(res));
+  }
+  broadcast(e: BusEvent): void {
+    const line = `data: ${JSON.stringify(e)}\n\n`;
+    for (const s of this.streams.keys()) {
+      if (s.writableLength > 4 * 1024 * 1024) { s.destroy(); this.streams.delete(s); continue; } // 받지 못하는 화면은 다시 붙어 새로 읽는다
+      s.write(line);
+    }
+  }
+
+  // ── API
+
+  private project(pid: string): Project {
+    const p = this.p.store.project(pid);
+    if (!p) throw new HttpError(404, '없는 프로젝트입니다');
+    return p;
+  }
+
+  private card(p: Project): unknown {
+    const s = this.p.store, last = s.one<Message>(`SELECT * FROM messages WHERE project_id=? AND role IN ('user','assistant') ORDER BY id DESC LIMIT 1`, p.id);
+    return { id: p.id, name: p.name, character_id: p.character_id, solo: !!p.solo, archived: !!p.archived, last: last ? { role: last.role, body: clip(last.body, 100), at: last.created_at } : null,
+      busy: !!this.p.engine.conversationRun(p.id), tasks: s.one<{ n: number }>(`SELECT count(*) n FROM tasks WHERE project_id=? AND status IN ('queued','running')`, p.id)!.n };
+  }
+
+  private define(): void {
+    const { store, devices, engine, link, device } = this.p, c = this.control;
+    const on = (method: string, path: string, handler: Handler): void => { this.routes.push([method, new RegExp(`^/api${path.replace(/:[a-z]+/g, '([^/]+)')}$`), handler]); };
+
+    on('GET', '/state', (req) => ({ version: VERSION, pid: process.pid, dataDir: dataDir(), setup: readConfig().setup, here: isLoopback(req.socket.remoteAddress ?? ''), lan: this.viaLan(req), repo: this.repo, entry: join(ROOT, 'bin', 'aoz.mjs'), urls: this.urls(), devices: devices.list(), link: link.status(), imageBackends: IMAGE_BACKENDS, characters: c.characters.list(),
+      projects: store.all<Project>('SELECT * FROM projects ORDER BY created_at').map((p) => this.card(p)) }));
+
+    // 프로젝트
+    on('POST', '/chats', async (req) => { const b = await json(req); return c.openChat(c.characters.get(String(b.character_id)), b); });
+    on('POST', '/projects', async (req) => c.createProject(await json(req)));
+    on('GET', '/projects/:id', (_r, [pid]) => {
+      const p = this.project(pid);
+      return { project: p, folders: store.folders(pid), status: engine.status(p), messages: c.messages(pid),
+        tasks: store.all<Task>('SELECT id,project_id,device_id,folder_id,label,title,backend,model,effort,status,character_id,created_at,updated_at FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 50', pid) };
+    });
+    on('PATCH', '/projects/:id', async (req, [pid]) => c.updateProject(this.project(pid), await json(req)));
+    on('DELETE', '/projects/:id', (_r, [pid]) => c.deleteProject(this.project(pid)));
+    on('PUT', '/projects/:id/folders', async (req, [pid]) => { this.project(pid); c.setFolders(pid, (await json(req)).folders); });
+
+    // 대화
+    on('GET', '/projects/:id/messages', (_r, [pid], q) => c.messages(pid, Number(q.get('before')) || undefined));
+    on('POST', '/projects/:id/messages', async (req, [pid]) => { this.project(pid); return { id: engine.say(pid, String((await json(req)).text ?? '')) }; });
+    on('POST', '/projects/:id/retry', (_r, [pid]) => engine.retry(pid));
+    on('POST', '/projects/:id/stop', (_r, [pid]) => engine.stopTurn(pid));
+    on('POST', '/projects/:id/compact', (_r, [pid]) => engine.compact(pid));
+    on('POST', '/projects/:id/fresh', (_r, [pid]) => c.freshSession(pid));
+
+    // 기억
+    on('GET', '/projects/:id/memory', (_r, [pid]) => { this.project(pid); return engine.memory(pid).list(); });
+    on('PUT', '/projects/:id/memory/:key', async (req, [pid, key]) => { this.project(pid); const n = engine.memory(pid).save({ ...(await json(req)), key }); c.changed(pid); return n; });
+    on('DELETE', '/projects/:id/memory/:key', (_r, [pid, key]) => { this.project(pid); engine.memory(pid).forget(key); c.changed(pid); });
+
+    // 캐릭터
+    const chars = c.characters;
+    const picture = (file: string): File => {
+      try { const data = readFileSync(file); return new File(data, imageType(data) ?? 'application/octet-stream'); } catch { throw new HttpError(404, '사진이 없습니다'); }
+    };
+    on('POST', '/characters', async (req) => ({ id: chars.create(await json(req)).id }));
+    on('GET', '/characters/:id', (_r, [cid]) => ({ character: chars.get(cid), drafts: engine.drafts(cid), kept: chars.kept(cid) }));
+    on('PATCH', '/characters/:id', async (req, [cid]) => chars.update(cid, await json(req)));
+    on('DELETE', '/characters/:id', (_r, [cid]) => chars.remove(cid));
+    on('GET', '/characters/:id/avatar', (_r, [cid]) => picture(chars.avatarFile(chars.get(cid).id)));
+    on('PUT', '/characters/:id/avatar', async (req, [cid]) => chars.setAvatar(cid, await readBody(req, 5 * 1024 * 1024)));
+    on('DELETE', '/characters/:id/avatar', (_r, [cid]) => chars.setAvatar(cid, null));
+    on('POST', '/characters/:id/drafts', async (req, [cid]) => {
+      const b = await json(req);
+      return { id: engine.draw(chars.get(cid).id, backendId(b.backend), String(b.device_id ?? device.id), String(b.prompt ?? '')) };
+    });
+    on('GET', '/characters/:id/drafts/:run', (_r, [cid, run]) => picture(engine.draftFile(chars.get(cid).id, run)));
+    on('DELETE', '/characters/:id/drafts/:run', (_r, [cid, run]) => engine.dropDraft(chars.get(cid).id, run));
+    // 기존 Agent Office와 주고받는 파일
+    on('POST', '/character-files/read', async (req, _p, q) => readCharacters(q.get('name') || 'character.json', await readBody(req, 128 * 1024 * 1024)));
+    on('POST', '/character-files/import', async (req, _p, q) => ({ id: chars.import(await json(req, 9 * 1024 * 1024), q.get('over') || undefined).id }));
+    on('POST', '/character-files/export', async (req) => {
+      const { items, bundle } = await json(req, 64 * 1024 * 1024);
+      if (!Array.isArray(items) || !items.length) throw new HttpError(400, '내보낼 캐릭터를 고르세요');
+      const files = items.map((x: any) => chars.export(String(x.id), x.portrait));
+      return bundle ? new File(zip(files), 'application/zip', zipName()) : new File(files[0].data, 'application/json', files[0].name);
+    });
+
+    // 작업
+    const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
+    on('GET', '/tasks/:id', (_r, [tid]) => {
+      const t = task(tid), run = store.one<{ id: string }>(`SELECT id FROM runs WHERE task_id=? AND status='running'`, t.id);
+      return { task: t, live: run ? engine.liveText(run.id) : '', log: store.all('SELECT * FROM (SELECT * FROM task_log WHERE task_id=? ORDER BY id DESC LIMIT 400) ORDER BY id', t.id),
+        usage: c.taskUsage(t.id) };
+    });
+    on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
+    on('POST', '/tasks/:id/send', async (req, [tid]) => engine.sendTask(task(tid), String((await json(req)).text ?? '')));
+    on('PATCH', '/tasks/:id', async (req, [tid]) => c.setTaskFace(task(tid), (await json(req)).character_id));
+    on('POST', '/tasks/:id/stop', (_r, [tid]) => engine.stopTask(task(tid)));
+
+    // 사용량
+    on('GET', '/usage', (_r, _p, q) => c.usage(q.get('project'), q.get('days')));
+    on('GET', '/limits', (_r, _p, q) => c.limits(q.get('force') === '1'));
+
+    // aoz 명령
+    on('POST', '/control', async (req) => { const b = await json(req); return c.run(String(b.op), b.params ?? {}, c.caller(b.run)); });
+
+    // 기기
+    on('POST', '/devices/:id/call', async (req, [did]) => {
+      const b = await json(req);
+      if (!DEVICE_CALLS.has(b.method)) throw new HttpError(400, '부를 수 없는 요청입니다');
+      return devices.call(did, b.method, b.params ?? {});
+    });
+    on('DELETE', '/devices/:id', (_r, [did]) => devices.remove(did));
+    // 접속과 처음 설정
+    on('GET', '/access', (_r, _p, q) => this.accessView(q.get('retry') === '1'));
+    on('PUT', '/access', async (req) => {
+      // tailnet으로 들어온 화면에서 닫으면 다시 열 길이 없다.
+      if (!isLoopback(req.socket.remoteAddress ?? '')) throw new HttpError(403, '이 컴퓨터의 localhost 화면에서만 바꿀 수 있습니다');
+      return this.setTailnet((await json(req)).open === true);
+    });
+    // LAN. 등록된 브라우저가 다른 브라우저를 들이거나 내보내지는 못한다.
+    const trusted = (req: IncomingMessage): void => { if (this.viaLan(req)) throw new HttpError(403, '이 컴퓨터나 tailnet의 화면에서만 바꿀 수 있습니다'); };
+    on('GET', '/lan', () => this.lanView());
+    on('PUT', '/lan', async (req) => {
+      if (!isLoopback(req.socket.remoteAddress ?? '')) throw new HttpError(403, '이 컴퓨터의 localhost 화면에서만 바꿀 수 있습니다');
+      const b = await json(req);
+      return this.setLan(b.net ? String(b.net) : null, b.open === true);
+    });
+    on('POST', '/lan/code', (req) => {
+      trusted(req);
+      if (!this.lanUrls().length) throw new HttpError(409, 'LAN에 열려 있지 않습니다');
+      const name = localName(); // 이름으로 열면 공유기가 주소를 바꿔도 등록이 남는다
+      return { ...this.browsers.code.make(), urls: [...(name ? [`https://${name}:${this.port}`] : []), ...this.lanUrls().map((u) => u.url)], fingerprint: this.lan.cert!.fingerprint };
+    });
+    on('DELETE', '/browsers/:id', (req, [bid]) => { trusted(req); this.forget(bid); });
+    on('POST', '/setup', async (req) => { saveConfig({ setup: (await json(req)).done === true }); this.broadcast({ type: 'devices' }); });
+
+    on('POST', '/pair-code', () => ({ ...devices.newCode(), hubs: this.hubs() }));
+    on('POST', '/link', async (req) => { const b = await json(req); await link.pair(String(b.url ?? '').trim(), String(b.code ?? '')); saveConfig({ setup: true }); return link.status(); });
+    on('DELETE', '/link', () => { link.unlink(); return link.status(); });
+  }
+}

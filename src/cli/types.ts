@@ -1,0 +1,76 @@
+export const CLI_IDS = ['claude', 'codex', 'pi', 'agy'] as const;
+export const API_IDS = ['openrouter'] as const;
+export type CliId = (typeof CLI_IDS)[number];
+export type ApiId = (typeof API_IDS)[number];
+export type BackendId = CliId | ApiId;
+export const isApi = (b: BackendId): b is ApiId => (API_IDS as readonly string[]).includes(b);
+export type Access = 'read' | 'work' | 'full';
+
+export interface RunSpec {
+  runId: string;
+  backend: BackendId;
+  model?: string;
+  effort?: string;
+  /** chat: 도구 없는 오케스트레이터. work: 폴더에서 일하는 작업. image: 빈 폴더에서 그림 한 장. */
+  mode: 'chat' | 'work' | 'image';
+  /** work에서만 쓴다. 등록된 폴더의 id. */
+  folderId?: string;
+  /** chat에서만 쓴다. CLI가 돌 빈 디렉터리의 이름. */
+  projectId?: string;
+  /** 이어 갈 세션. 없으면 새로 연다. */
+  session?: string;
+  system?: string;
+  prompt: string;
+}
+
+export interface Tokens {
+  /** 캐시에서 읽지도 쓰지도 않은 입력 */
+  input: number;
+  cacheRead: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+  output: number;
+}
+
+export interface LimitWindow { name: string; usedPercent: number; resetsAt: number | null }
+
+export type RunEvent =
+  | { t: 'session'; id: string; model?: string }
+  | { t: 'text'; delta: string }
+  | { t: 'tool'; name: string; detail: string }
+  | { t: 'limits'; windows: LimitWindow[] }
+  | {
+      t: 'usage';
+      tokens: Tokens;
+      /** 세션 누적값이면 허브가 직전 값과의 차이를 쓴다. */
+      cumulative: boolean;
+      costUsd?: number;
+      costCumulative?: boolean;
+      /** 마지막 API 요청의 문맥 크기 */
+      context?: number;
+      /** 모델의 문맥 한도 */
+      window?: number;
+      model?: string;
+      ttl?: '5m' | '1h';
+    }
+  /** base64로 담은 그림 파일 */
+  | { t: 'image'; data: string }
+  | { t: 'end'; ok: boolean; text: string; error?: string };
+
+export const noTokens = (): Tokens => ({ input: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 0 });
+
+export interface Launch { args: string[]; stdin: string; env?: Record<string, string> }
+
+/** 한 번의 실행에서 나온 stdout 줄을 이벤트로 바꾼다. */
+export interface Parser {
+  line(json: any): RunEvent[];
+  /** 프로세스가 끝난 뒤 한 번. 끝 이벤트를 만들 결과. */
+  result(): { text: string; error?: string; done: boolean };
+}
+
+export interface Adapter {
+  id: CliId;
+  label: string;
+  launch(spec: RunSpec, ctx: { access: Access; systemFile: string | null; newSession: string }): Launch;
+  parser(spec: RunSpec, newSession: string): Parser;
+}

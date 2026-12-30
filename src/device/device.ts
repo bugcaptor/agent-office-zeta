@@ -1,0 +1,306 @@
+import { access } from 'node:fs/promises';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { homedir, platform } from 'node:os';
+import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { ADAPTERS } from '../cli/adapters.ts';
+import { track } from '../cli/orphans.ts';
+import { capture, childEnv, eachLine, kill, launch, which } from '../cli/process.ts';
+import { API_IDS, CLI_IDS, isApi, type Access, type BackendId, type RunEvent, type RunSpec } from '../cli/types.ts';
+import { listModels, runApi } from '../api/openrouter.ts';
+import { secretSource, setSecret } from '../api/secrets.ts';
+import { LoadMeter } from './load.ts';
+import { codexRpc, LimitsCache } from '../usage/limits.ts';
+import { clip, dataDir, errorText, HttpError, id, imageType, log, machineName, VERSION, writeAtomic } from '../util.ts';
+
+export interface Folder { id: string; name: string; path: string; access: Access }
+/** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
+export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null }
+/** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[] }
+
+const ROOT = resolve(import.meta.dirname, '../..');
+type Sink = (runId: string, seq: number, event: RunEvent) => void;
+interface Run { abort: AbortController; events: RunEvent[]; stopped: boolean; ended: boolean }
+
+/** 이 컴퓨터에서 CLI를 실행하고 폴더 목록을 관리한다. 허브가 이 컴퓨터든 다른 컴퓨터든 같다. */
+export class Device {
+  readonly limits = new LimitsCache();
+  private meter = new LoadMeter();
+  private identity: { id: string; name: string };
+  private folders: Folder[];
+  /** 최근 등록한 경로. 등록을 풀어도 남아 다시 고를 수 있다. */
+  private recent: string[];
+  private backends: BackendInfo[] = [];
+  private runs = new Map<string, Run>();
+  private models = new Map<BackendId, { at: number; list: string[] }>();
+  private piWindows = new Map<string, number>();
+  onEvent: Sink = () => {};
+  onChange: () => void = () => {};
+
+  constructor() {
+    const file = join(dataDir(), 'device.json');
+    let saved: any = {};
+    try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { /* 처음 실행 */ }
+    this.identity = { id: saved.id ?? id('dev'), name: saved.name ?? machineName() };
+    this.folders = saved.folders ?? [];
+    this.recent = saved.recent ?? this.folders.map((f) => f.path).reverse();
+    if (!saved.id) this.save();
+  }
+
+  private save(): void {
+    writeAtomic(join(dataDir(), 'device.json'), JSON.stringify({ ...this.identity, folders: this.folders, recent: this.recent }, null, 2));
+  }
+
+  get id(): string { return this.identity.id; }
+
+  info(): DeviceInfo {
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders };
+  }
+
+  async detect(): Promise<void> {
+    const clis = await Promise.all(CLI_IDS.map(async (cli): Promise<BackendInfo> => {
+      const ready = !!which(cli);
+      const detail = ready ? await capture(cli, ['--version'], { timeout: 10_000 }).then((r) => /\d+\.\d+[\w.-]*/.exec(r.out + r.err)?.[0] ?? null, () => null) : null;
+      return { id: cli, label: ADAPTERS[cli].label, kind: 'cli', ready, detail };
+    }));
+    const apis = API_IDS.map((api): BackendInfo => ({ id: api, label: 'OpenRouter API', kind: 'api', ready: !!secretSource(api), detail: secretSource(api) }));
+    this.backends = [...clis, ...apis];
+    this.onChange();
+  }
+
+  // ── 허브가 부르는 요청. 원격이면 WebSocket을 거쳐 온다.
+  async call(method: string, p: any): Promise<unknown> {
+    switch (method) {
+      case 'run.start': return this.start(p);
+      case 'run.stop': return this.stop(p.runId);
+      case 'run.ack': return this.ack(p.runId);
+      case 'folders.add': return this.addFolder(p);
+      case 'folders.update': return this.updateFolder(p);
+      case 'folders.remove': return this.removeFolder(p.id);
+      case 'dirs.list': return p.start ? this.startDirs() : this.listDirs(p.path, !!p.hidden);
+      case 'limits.get': return this.limits.get(backendId(p.backend), !!p.force);
+      case 'load.get': return this.meter.get();
+      case 'models.list': return this.listModels(backendId(p.backend));
+      case 'secrets.set': setSecret(backendId(p.backend), String(p.key ?? '').trim()); await this.detect(); return this.info();
+      case 'device.rename': this.identity.name = clip(String(p.name).trim(), 60, '') || machineName(); this.save(); this.onChange(); return this.info();
+      case 'device.refresh': await this.detect(); return this.info();
+      default: throw new HttpError(400, `모르는 요청: ${method}`);
+    }
+  }
+
+  addFolder(p: { path: string; name?: string; access?: Access }): Folder {
+    const path = this.realDir(p.path);
+    if (this.folders.some((f) => f.path === path)) throw new HttpError(409, '이미 등록된 폴더입니다');
+    const folder: Folder = { id: id('dir'), path, name: clip((p.name || basename(path) || path).trim(), 60, ''), access: accessOf(p.access) };
+    this.folders.push(folder);
+    this.recent = [path, ...this.recent.filter((r) => r !== path)].slice(0, 8);
+    this.save(); this.onChange();
+    return folder;
+  }
+
+  updateFolder(p: { id: string; name?: string; access?: Access }): Folder {
+    const f = this.folder(p.id);
+    if (p.name?.trim()) f.name = clip(p.name.trim(), 60, '');
+    if (p.access) f.access = accessOf(p.access);
+    this.save(); this.onChange();
+    return f;
+  }
+
+  removeFolder(fid: string): null {
+    this.folders = this.folders.filter((f) => f.id !== fid);
+    this.save(); this.onChange();
+    return null;
+  }
+
+  private folder(fid: string | undefined): Folder {
+    const f = this.folders.find((x) => x.id === fid);
+    if (!f) throw new HttpError(404, '이 기기에 등록되지 않은 폴더입니다');
+    return f;
+  }
+
+  private realDir(path: string): string {
+    const full = path?.startsWith('~') ? join(homedir(), path.slice(1)) : path;
+    if (!full || !isAbsolute(full)) throw new HttpError(400, '절대 경로를 입력하세요');
+    try {
+      const real = realpathSync(resolve(full));
+      if (statSync(real).isDirectory()) return real;
+    } catch { /* 아래에서 알린다 */ }
+    throw new HttpError(400, `폴더를 찾을 수 없습니다: ${path}`);
+  }
+
+  /** 폴더 고르기를 여는 자리. 마지막에 등록한 폴더의 옆에서 시작한다. */
+  private async startDirs(): Promise<unknown> {
+    const recent = this.recent.filter(isDir), near = recent.length ? dirname(recent[0]) : homedir();
+    // 끊긴 네트워크 드라이브는 오래 답하지 않는다.
+    const there = (d: string): Promise<boolean> => Promise.race([access(d).then(() => true, () => false), new Promise<boolean>((r) => setTimeout(r, 700, false).unref())]);
+    const drives = platform() === 'win32' ? [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map((c) => `${c}:\\`) : [];
+    const up = await Promise.all(drives.map(there));
+    let at: ReturnType<Device['listDirs']>;
+    try { at = this.listDirs(near, true); } catch { at = this.listDirs(homedir(), true); }
+    return { ...at, recent, roots: drives.filter((_, i) => up[i]) };
+  }
+
+  listDirs(path?: string, hidden = false): { path: string; parent: string | null; dirs: string[] } {
+    const at = this.realDir(path || homedir());
+    let dirs: string[] = [];
+    try {
+      dirs = readdirSync(at, { withFileTypes: true })
+        .filter((d) => (hidden || !d.name.startsWith('.')) && (d.isDirectory() || (d.isSymbolicLink() && isDir(join(at, d.name))))).map((d) => d.name).sort((a, b) => a.localeCompare(b));
+    } catch (e) { throw new HttpError(403, `폴더를 읽을 수 없습니다: ${errorText(e)}`); }
+    return { path: at, parent: at === parse(at).root ? null : dirname(at), dirs };
+  }
+
+  async listModels(cli: BackendId): Promise<string[]> {
+    const old = this.models.get(cli);
+    if (old && Date.now() - old.at < 3_600_000) return old.list;
+    let list: string[] = [];
+    if (cli === 'claude') list = ['fable', 'opus', 'sonnet', 'haiku'];
+    else if (cli === 'codex') list = ((await codexRpc('model/list')).data ?? []).map((m: any) => m.id);
+    else if (cli === 'agy') list = (await capture('agy', ['models'])).out.split('\n').map((l) => l.split('\t')).filter((c) => c.length > 1).map((c) => c[0].trim());
+    else if (cli === 'openrouter') list = await listModels();
+    else {
+      const rows = (await capture('pi', ['--list-models'])).out.split('\n').slice(1).map((l) => l.trim().split(/\s+/)).filter((c) => c.length > 3);
+      list = rows.map((c) => `${c[0]}/${c[1]}`);
+      this.piWindows = new Map(rows.map((c) => [`${c[0]}/${c[1]}`, readSize(c[2])]));
+    }
+    this.models.set(cli, { at: Date.now(), list });
+    return list;
+  }
+
+  /** codex는 쓰는 모델을 출력하지 않는다. 비용을 셀 수 있도록 기본 모델을 알아내 지정한다. */
+  private async codexModel(mode: RunSpec['mode']): Promise<string | undefined> {
+    try {
+      if (mode === 'work') { const c = await codexRpc('config/read', { includeLayers: false }); if (c.config?.model) return c.config.model; }
+      return ((await codexRpc('model/list')).data ?? []).find((m: any) => m.isDefault)?.id;
+    } catch { return undefined; }
+  }
+
+  start(spec: RunSpec): null {
+    if (this.runs.has(spec.runId)) return null; // 재접속으로 두 번 온 요청
+    const run: Run = { abort: new AbortController(), events: [], stopped: false, ended: false };
+    const folder = spec.mode === 'work' ? this.folder(spec.folderId) : null;
+    this.runs.set(spec.runId, run);
+    void this.execute(spec, run, folder).catch((e) => this.end(spec.runId, run, { t: 'end', ok: false, text: '', error: errorText(e) }));
+    return null;
+  }
+
+  private emit(runId: string, run: Run, event: RunEvent): void {
+    if (run.ended) return;
+    run.events.push(event);
+    if (event.t === 'end') run.ended = true;
+    this.onEvent(runId, run.events.length, event);
+  }
+
+  private end(runId: string, run: Run, event: RunEvent): void { this.emit(runId, run, event); }
+
+  private async execute(spec: RunSpec, run: Run, folder: Folder | null): Promise<void> {
+    if (isApi(backendId(spec.backend))) {
+      const r = await runApi(spec, folder, run.abort.signal, (e) => this.emit(spec.runId, run, e));
+      this.end(spec.runId, run, { t: 'end', ok: !r.error, text: r.text, error: run.stopped ? '중단됨' : r.error });
+      return;
+    }
+    const cli = spec.backend as Exclude<BackendId, 'openrouter'>;
+    const adapter = ADAPTERS[cli];
+    const file = which(cli);
+    if (!file) throw new Error(`이 기기에 ${adapter.label}(${cli})가 설치되어 있지 않습니다`);
+    if (cli === 'codex' && !spec.model) spec = { ...spec, model: await this.codexModel(spec.mode) };
+    if (run.stopped) throw new Error('중단됨');
+
+    const drawing = spec.mode === 'image';
+    if (drawing) spec = { ...spec, prompt: `${spec.prompt.trim()}\n${IMAGE_CONTRACT}` };
+    const cwd = folder?.path ?? (drawing ? join(dataDir(), 'tmp', safeName(spec.runId)) : join(dataDir(), 'chat', safeName(spec.projectId ?? 'default')));
+    if (!folder) mkdirSync(cwd, { recursive: true });
+    const newSession = randomUUID();
+    let systemFile: string | null = null;
+    if (spec.system) {
+      systemFile = join(dataDir(), 'tmp', `${safeName(spec.runId)}.md`);
+      mkdirSync(dirname(systemFile), { recursive: true });
+      writeFileSync(systemFile, spec.system, { mode: 0o600 });
+    }
+    const { args, stdin } = adapter.launch(spec, { access: drawing ? 'work' : folder?.access ?? 'read', systemFile, newSession });
+    const parser = adapter.parser(spec, newSession);
+    const before = Date.now(), child = launch(file, args, cwd, childEnv({ AOZ_RUN: spec.runId }));
+    track(child, spec.runId, before);
+    run.abort.signal.addEventListener('abort', () => { kill(child); setTimeout(() => kill(child, true), 5000).unref(); }, { once: true });
+    let stderr = '';
+    child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr = (stderr + d).slice(-4000); });
+    child.stdin!.on('error', () => {});
+    child.stdin!.end(stdin);
+    let unread = 0;
+    const linesClosed = eachLine(child.stdout!, (line) => {
+      if (!line.startsWith('{')) return;
+      let json: unknown;
+      try { json = JSON.parse(line); } catch { unread++; return; }
+      for (const e of parser.line(json)) {
+        if (e.t === 'usage' && cli === 'pi') e.window = this.piWindows.get(e.model ?? '') || undefined;
+        if (e.t === 'limits') this.limits.observe(cli, e.windows);
+        else this.emit(spec.runId, run, e);
+      }
+    });
+    if (cli === 'pi') void this.listModels('pi').catch(() => {}); // 문맥 한도를 알려 줄 수 있게 받아 둔다
+    const code = await new Promise<number | null>((res, rej) => { child.on('error', rej); child.on('close', res); });
+    await linesClosed;
+    if (systemFile) try { unlinkSync(systemFile); } catch { /* 이미 없음 */ }
+    const r = parser.result();
+    // 읽지 못한 줄에 답이 있었을 수 있다. 빈 답을 성공으로 넘기지 않는다.
+    if (unread) log(`run ${spec.runId} ${cli}: 읽지 못한 출력 ${unread}줄`);
+    if (unread && !drawing && !r.text.trim()) r.error ??= `CLI의 답을 읽지 못했습니다 (깨진 출력 ${unread}줄)`;
+    if (drawing) {
+      const image = readImage(join(cwd, IMAGE_NAME));
+      rmSync(cwd, { recursive: true, force: true });
+      if (image) this.emit(spec.runId, run, { t: 'image', data: image });
+      else if (!run.stopped) r.error ??= `그림 파일을 만들지 않았습니다: ${clip(r.text.trim(), 300)}`;
+    }
+    const error = run.stopped ? '중단됨' : r.error ?? (r.done ? undefined : clip(stderr.trim() || `CLI가 코드 ${code}로 끝났습니다`, 1000));
+    if (error && !run.stopped) log(`run ${spec.runId} ${cli} 실패:`, error);
+    this.end(spec.runId, run, { t: 'end', ok: !error, text: r.text, error });
+  }
+
+  stop(runId: string): null {
+    const run = this.runs.get(runId);
+    if (!run || run.ended) return null;
+    run.stopped = true;
+    run.abort.abort();
+    return null;
+  }
+
+  /** 허브가 끝 이벤트까지 받았다. 더 들고 있을 필요가 없다. */
+  ack(runId: string): null {
+    if (this.runs.get(runId)?.ended) this.runs.delete(runId);
+    return null;
+  }
+
+  /** 다시 붙은 허브에 `seq` 다음 이벤트부터 보낸다. 모르는 실행이면 데몬이 재시작된 것이다. */
+  replay(runId: string, seq: number): void {
+    const run = this.runs.get(runId);
+    if (!run) { this.onEvent(runId, seq + 1, { t: 'end', ok: false, text: '', error: '기기의 데몬이 재시작되어 실행이 끊겼습니다' }); return; }
+    run.events.slice(seq).forEach((e, i) => this.onEvent(runId, seq + i + 1, e));
+  }
+
+  busy(): boolean { return [...this.runs.values()].some((r) => !r.ended); }
+  stopAll(): void { for (const r of this.runs.values()) if (!r.ended) { r.stopped = true; r.abort.abort(); } }
+}
+
+/** pi의 모델 표에 적힌 크기. 예: 200K, 1.0M */
+export function readSize(s: string): number {
+  const m = /^([\d.]+)([KM]?)$/i.exec(s);
+  return m ? Math.round(Number(m[1]) * ({ K: 1000, M: 1_000_000 }[m[2].toUpperCase()] ?? 1)) : 0;
+}
+
+const IMAGE_NAME = 'out.png';
+const IMAGE_CONTRACT = `Generate the image with your image generation tool and save the final image as ./${IMAGE_NAME} in the current working directory. Do nothing else: do not write any other file and do not ask questions.`;
+function readImage(file: string): string | null {
+  try {
+    if (statSync(file).size > 20 * 1024 * 1024) return null;
+    const data = readFileSync(file);
+    return imageType(data) ? data.toString('base64') : null;
+  } catch { return null; }
+}
+const isDir = (p: string): boolean => { try { return statSync(p).isDirectory(); } catch { return false; } };
+const safeName = (s: string): string => s.replace(/[^\w-]/g, '_');
+const accessOf = (a: unknown): Access => (a === 'read' || a === 'full' ? a : 'work');
+export function backendId(v: unknown): BackendId {
+  if (![...CLI_IDS, ...API_IDS].includes(v as BackendId)) throw new HttpError(400, `지원하지 않는 백엔드: ${v}`);
+  return v as BackendId;
+}

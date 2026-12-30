@@ -1,0 +1,31 @@
+{
+  "name": "agent-office-zeta",
+  "version": "0.4.8",
+  "description": "AI CLI를 백엔드로 쓰는 프로젝트 오케스트레이터 데몬",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "aoz": "bin/aoz.mjs"
+  },
+  "scripts": {
+    "start": "node bin/aoz.mjs serve",
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "dompurify": "^3.5.2",
+    "htm": "^3.1.1",
+    "marked": "^18.4.5",
+    "preact": "^11.3.0",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.1.2"
+  }
+}

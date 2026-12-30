@@ -1,0 +1,146 @@
+import { randomBytes, randomInt } from 'node:crypto';
+import type { WebSocket } from 'ws';
+import type { RunEvent } from '../cli/types.ts';
+import type { Device, DeviceInfo } from '../device/device.ts';
+import type { Load } from '../device/load.ts';
+import { HttpError, log, sha256 } from '../util.ts';
+import type { Store } from './store.ts';
+
+/** 허브와 기기가 서로 다른 버전일 때 알아볼 수 있게 한다. */
+export const PROTOCOL = 1;
+const CALL_TIMEOUT = 30_000;
+const PAIR_MS = 10 * 60_000;
+
+/** 화면에서 읽어 다른 기기에 넣는 여덟 자리. 한 번만, 10분 동안, 다섯 번 틀릴 때까지 쓴다. */
+export class OneTimeCode {
+  private what: string;
+  private now: { value: string; until: number; tries: number } | null = null;
+  constructor(what: string) { this.what = what; }
+  make(): { code: string; until: number } {
+    const value = String(randomInt(0, 1e8)).padStart(8, '0'), until = Date.now() + PAIR_MS;
+    this.now = { value, until, tries: 0 };
+    return { code: value, until };
+  }
+  use(code: string): void {
+    const c = this.now;
+    if (!c || Date.now() > c.until) throw new HttpError(403, `${this.what}가 없거나 만료되었습니다`);
+    if (code !== c.value) { if (++c.tries >= 5) this.now = null; throw new HttpError(403, `${this.what}가 맞지 않습니다`); }
+    this.now = null;
+  }
+}
+
+interface Remote { ws: WebSocket; calls: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>; alive: boolean }
+export interface DeviceView extends DeviceInfo { online: boolean; self: boolean; lastSeen: number }
+
+/** 이 컴퓨터와 페어링한 기기를 같은 모양으로 부른다. */
+export class Devices {
+  private store: Store;
+  readonly local: Device;
+  private remotes = new Map<string, Remote>();
+  private code = new OneTimeCode('페어링 코드');
+  private nextCall = 1;
+  onEvent: (deviceId: string, runId: string, seq: number, event: RunEvent) => void = () => {};
+  /** 기기가 붙었다. 돌던 실행을 이어 받을 때다. */
+  onOnline: (deviceId: string) => void = () => {};
+  onChange: () => void = () => {};
+
+  constructor(store: Store, local: Device) {
+    this.store = store;
+    this.local = local;
+    local.onEvent = (runId, seq, event) => this.onEvent(local.id, runId, seq, event);
+    local.onChange = () => this.onChange();
+    setInterval(() => this.heartbeat(), 25_000).unref();
+  }
+
+  list(): DeviceView[] {
+    const remote = this.store.all<{ id: string; info: DeviceInfo; last_seen: number }>('SELECT id,info,last_seen FROM devices ORDER BY id')
+      .map((d) => ({ ...d.info, id: d.id, online: this.remotes.has(d.id), self: false, lastSeen: d.last_seen }));
+    return [{ ...this.local.info(), online: true, self: true, lastSeen: Date.now() }, ...remote];
+  }
+  get(id: string): DeviceView | null { return this.list().find((d) => d.id === id) ?? null; }
+  online(id: string): boolean { return id === this.local.id || this.remotes.has(id); }
+
+  async call(id: string, method: string, params: unknown): Promise<any> {
+    if (id === this.local.id) return this.local.call(method, params);
+    const remote = this.remotes.get(id);
+    if (!remote) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
+    const n = this.nextCall++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { remote.calls.delete(n); reject(new HttpError(504, '기기가 응답하지 않습니다')); }, CALL_TIMEOUT);
+      const done = <T>(fn: (v: T) => void) => (v: T): void => { clearTimeout(timer); fn(v); };
+      remote.calls.set(n, { resolve: done(resolve), reject: done(reject) });
+      remote.ws.send(JSON.stringify({ t: 'call', n, method, params }));
+    });
+  }
+
+  /** 켜져 있는 기기들의 CPU와 메모리. 재지 못했거나 이 기능이 없는 옛 버전이면 null */
+  async loads(): Promise<Record<string, Load | null>> {
+    const late = new Promise<null>((r) => { setTimeout(r, 4_000, null).unref(); });
+    return Object.fromEntries(await Promise.all(this.list().filter((d) => d.online).map(async (d) => [d.id, await Promise.race([this.call(d.id, 'load.get', {}).catch(() => null), late])])));
+  }
+
+  replay(id: string, runId: string, seq: number): void {
+    if (id === this.local.id) this.local.replay(runId, seq);
+    else this.remotes.get(id)?.ws.send(JSON.stringify({ t: 'replay', runId, seq }));
+  }
+
+  // ── 페어링
+  newCode(): { code: string; until: number } { return this.code.make(); }
+
+  pair(code: string, info: DeviceInfo): { token: string } {
+    if (!info?.id || info.id === this.local.id) throw new HttpError(400, '자기 자신과는 페어링할 수 없습니다');
+    this.code.use(code);
+    const token = randomBytes(32).toString('base64url');
+    this.store.insert('devices', { id: info.id, token_hash: sha256(token), info, last_seen: Date.now() }, 'INSERT OR REPLACE');
+    this.onChange();
+    return { token };
+  }
+
+  authorize(id: string, token: string): boolean {
+    const row = this.store.one<{ token_hash: string }>('SELECT token_hash FROM devices WHERE id=?', id);
+    return !!row && row.token_hash === sha256(token);
+  }
+
+  remove(id: string): void {
+    this.store.run('DELETE FROM devices WHERE id=?', id);
+    this.remotes.get(id)?.ws.close(4001, 'unpaired');
+    this.onChange();
+  }
+
+  /** 토큰을 확인한 뒤에만 부른다. */
+  attach(id: string, ws: WebSocket): void {
+    this.remotes.get(id)?.ws.close(4000, 'replaced');
+    const remote: Remote = { ws, calls: new Map(), alive: true };
+    this.remotes.set(id, remote);
+    ws.on('pong', () => { remote.alive = true; });
+    ws.on('error', (e) => log(`기기 ${id} 연결 오류:`, e.message));
+    ws.on('close', () => {
+      for (const c of remote.calls.values()) c.reject(new HttpError(503, '기기 연결이 끊겼습니다'));
+      if (this.remotes.get(id) !== remote) return;
+      this.remotes.delete(id);
+      this.store.update('devices', { id }, { last_seen: Date.now() });
+      this.onChange();
+    });
+    ws.on('message', (data) => {
+      let m: any;
+      try { m = JSON.parse(String(data)); } catch { return; }
+      if (m.t === 'info') { this.store.update('devices', { id }, { info: { ...m.info, id }, last_seen: Date.now() }); this.onChange(); }
+      else if (m.t === 'event') this.onEvent(id, m.runId, m.seq, m.event);
+      else if (m.t === 'result') {
+        const c = remote.calls.get(m.n);
+        remote.calls.delete(m.n);
+        if (m.error) c?.reject(new HttpError(m.status ?? 500, m.error)); else c?.resolve(m.value);
+      }
+    });
+    this.onChange();
+    this.onOnline(id);
+  }
+
+  private heartbeat(): void {
+    for (const r of this.remotes.values()) {
+      if (!r.alive) { r.ws.terminate(); continue; }
+      r.alive = false;
+      r.ws.ping();
+    }
+  }
+}

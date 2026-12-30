@@ -1,0 +1,204 @@
+import { clip } from '../util.ts';
+import { noTokens, type Adapter, type CliId, type LimitWindow, type RunEvent, type RunSpec } from './types.ts';
+
+const CHAT_ONLY = '이 대화에서는 도구를 쓰지 않는다. 답은 글과 aoz 블록으로만 한다.';
+
+/** 시스템 프롬프트 통로가 없는 CLI는 새 세션의 첫 메시지 앞에 싣는다. */
+const inline = (spec: RunSpec): string =>
+  spec.system && !spec.session ? `<system>\n${spec.system}\n${spec.mode === 'chat' ? CHAT_ONLY : ''}\n</system>\n\n${spec.prompt}` : spec.prompt;
+
+function toolDetail(input: any): string {
+  if (!input || typeof input !== 'object') return clip(String(input ?? ''), 200);
+  const v = input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.query ?? input.url ?? input.description ?? input.prompt;
+  return clip(typeof v === 'string' ? v : JSON.stringify(v ?? input), 200);
+}
+
+const WINDOW_NAMES: Record<string, string> = { five_hour: '5시간', seven_day: '주간', seven_day_opus: '주간 Opus', seven_day_sonnet: '주간 Sonnet' };
+
+const claude: Adapter = {
+  id: 'claude', label: 'Claude Code',
+  launch(spec, { access, systemFile, newSession }) {
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
+    args.push(...(spec.session ? ['--resume', spec.session] : ['--session-id', newSession]));
+    if (spec.model) args.push('--model', spec.model);
+    if (spec.effort) args.push('--effort', spec.effort);
+    if (spec.mode === 'chat') {
+      args.push('--setting-sources', '', '--strict-mcp-config', '--tools', '');
+      if (systemFile) args.push('--system-prompt-file', systemFile);
+    } else if (access === 'read') {
+      const tools = 'Read,Grep,Glob,WebSearch,WebFetch';
+      args.push('--tools', tools, '--allowedTools', tools, '--permission-mode', 'dontAsk');
+    } else if (access === 'full') args.push('--permission-mode', 'bypassPermissions');
+    else args.push('--permission-mode', 'auto', '--permission-prompts', 'none');
+    return { args, stdin: spec.mode === 'work' ? inline(spec) : spec.prompt };
+  },
+  parser() {
+    let text = '', final: string | null = null, error: string | undefined, done = false, context = 0, model: string | undefined;
+    return {
+      line(m) {
+        const out: RunEvent[] = [];
+        // 하위 에이전트가 낸 줄은 문맥 크기나 본문이 아니다.
+        const main = !m.parent_tool_use_id;
+        if (m.type === 'system' && m.subtype === 'init') { model = m.model; out.push({ t: 'session', id: m.session_id, model }); }
+        else if (m.type === 'stream_event' && main && m.event?.type === 'content_block_delta' && m.event.delta?.type === 'text_delta') {
+          text += m.event.delta.text; out.push({ t: 'text', delta: m.event.delta.text });
+        } else if (m.type === 'stream_event' && main && m.event?.type === 'message_start' && text && !text.endsWith('\n\n')) {
+          text += '\n\n'; out.push({ t: 'text', delta: '\n\n' });
+        } else if (m.type === 'assistant' && main) {
+          const u = m.message?.usage;
+          if (u) context = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
+          for (const b of m.message?.content ?? []) if (b.type === 'tool_use') out.push({ t: 'tool', name: b.name, detail: toolDetail(b.input) });
+        } else if (m.type === 'rate_limit_event') {
+          const windows: LimitWindow[] = Object.entries(m.rate_limit_info?.unifiedWindows ?? {}).map(([k, w]: [string, any]) => ({
+            name: WINDOW_NAMES[k] ?? k, usedPercent: Math.round((w.utilization ?? 0) * 100), resetsAt: w.resetsAt ? w.resetsAt * 1000 : null }));
+          if (windows.length) out.push({ t: 'limits', windows });
+        } else if (m.type === 'result') {
+          done = true;
+          const u = m.usage ?? {};
+          const c = u.cache_creation ?? {};
+          const w1h = c.ephemeral_1h_input_tokens ?? 0;
+          const w5m = c.ephemeral_5m_input_tokens ?? Math.max(0, (u.cache_creation_input_tokens ?? 0) - w1h);
+          out.push({ t: 'usage', cumulative: false, costUsd: m.total_cost_usd, costCumulative: true, context: context || undefined, window: m.modelUsage?.[model ?? '']?.contextWindow, model,
+            ttl: w1h ? '1h' : w5m ? '5m' : undefined,
+            tokens: { input: u.input_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite5m: w5m, cacheWrite1h: w1h, output: u.output_tokens ?? 0 } });
+          if (m.is_error || m.subtype !== 'success') error = m.result || m.errors?.join('\n') || m.subtype;
+          else final = m.result ?? '';
+        }
+        return out;
+      },
+      result: () => ({ text: final || text.trim(), error, done }),
+    };
+  },
+};
+
+const codex: Adapter = {
+  id: 'codex', label: 'Codex',
+  launch(spec, { access }) {
+    const args = ['exec'];
+    if (spec.mode === 'chat' || access === 'read') args.push('-s', 'read-only');
+    else if (access === 'full') args.push('--dangerously-bypass-approvals-and-sandbox');
+    else args.push('--approve-for-me');
+    args.push('--json', '--skip-git-repo-check');
+    if (spec.mode === 'chat') args.push('--ignore-user-config', '--ignore-rules');
+    if (spec.model) args.push('-m', spec.model);
+    if (spec.effort) args.push('--effort', spec.effort);
+    args.push(...(spec.session ? ['resume', spec.session, '-'] : ['-']));
+    return { args, stdin: inline(spec) };
+  },
+  parser(spec) {
+    let text = '', last = '', error: string | undefined, done = false;
+    return {
+      line(m) {
+        const out: RunEvent[] = [];
+        if (m.type === 'thread.started') out.push({ t: 'session', id: m.thread_id, model: spec.model });
+        else if (m.type === 'item.completed' && m.item?.type === 'agent_message') {
+          last = m.item.text; const delta = (text ? '\n\n' : '') + last; text += delta; out.push({ t: 'text', delta });
+        } else if (m.type === 'item.started' && m.item && !['agent_message', 'reasoning', 'tool_call'].includes(m.item.type)) {
+          out.push({ t: 'tool', name: m.item.type, detail: clip(m.item.command ?? m.item.query ?? m.item.tool ?? '', 200) });
+        } else if (m.type === 'item.completed' && m.item?.type === 'file_change') {
+          out.push({ t: 'tool', name: 'file_change', detail: clip((m.item.changes ?? []).map((c: any) => c.path).join(', '), 200) });
+        } else if (m.type === 'turn.completed') {
+          done = true;
+          const u = m.usage ?? {};
+          const cached = u.cached_input_tokens ?? 0, write = u.cache_write_input_tokens ?? 0;
+          out.push({ t: 'usage', cumulative: true, model: spec.model,
+            tokens: { ...noTokens(), input: Math.max(0, (u.input_tokens ?? 0) - cached - write), cacheRead: cached, cacheWrite5m: write, output: u.output_tokens ?? 0 } });
+        } else if (m.type === 'turn.failed') error = m.error?.message ?? '실패';
+        else if (m.type === 'error') error = m.message;
+        return out;
+      },
+      result: () => ({ text: last.trim(), error: done ? undefined : error, done }),
+    };
+  },
+};
+
+const pi: Adapter = {
+  id: 'pi', label: 'Pi',
+  launch(spec, { access, systemFile, newSession }) {
+    const args = ['-p', '--mode', 'json', '--session-id', spec.session ?? newSession];
+    if (spec.model) args.push('--model', spec.model);
+    if (spec.effort) args.push('--thinking', spec.effort);
+    if (spec.mode === 'chat') {
+      args.push('--no-tools', '--no-extensions', '--no-skills', '--no-context-files', '--no-prompt-templates', '--no-mcp');
+      if (systemFile) args.push('--system-prompt', systemFile);
+    } else if (access === 'read') args.push('--tools', 'read,grep,find,ls', '--no-mcp');
+    return { args, stdin: spec.mode === 'work' ? inline(spec) : spec.prompt };
+  },
+  parser(spec, newSession) {
+    let text = '', last = '', error: string | undefined, done = false, context = 0, cost = 0, model: string | undefined, named = false;
+    const sum = noTokens();
+    return {
+      line(m) {
+        const out: RunEvent[] = [];
+        if (!named) { named = true; out.push({ t: 'session', id: spec.session ?? newSession }); }
+        if (m.type === 'message_update' && m.assistantMessageEvent?.type === 'text_delta') {
+          text += m.assistantMessageEvent.delta; out.push({ t: 'text', delta: m.assistantMessageEvent.delta });
+        } else if (m.type === 'tool_execution_start') out.push({ t: 'tool', name: m.toolName, detail: toolDetail(m.args) });
+        else if (m.type === 'message_end' && m.message?.role === 'assistant') {
+          const a = m.message, u = a.usage ?? {};
+          model = `${a.provider}/${a.model}`;
+          sum.input += u.input ?? 0; sum.cacheRead += u.cacheRead ?? 0; sum.output += u.output ?? 0;
+          sum.cacheWrite1h += u.cacheWrite1h ?? 0; sum.cacheWrite5m += (u.cacheWrite ?? 0) - (u.cacheWrite1h ?? 0);
+          cost += u.cost?.total ?? 0;
+          context = u.totalTokens || context;
+          last = (a.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('') || last;
+          error = a.stopReason === 'error' || a.stopReason === 'aborted' ? a.errorMessage ?? a.stopReason : undefined;
+          if (text && !text.endsWith('\n\n')) { text += '\n\n'; out.push({ t: 'text', delta: '\n\n' }); }
+        } else if (m.type === 'agent_end') {
+          done = true;
+          out.push({ t: 'usage', cumulative: false, tokens: { ...sum }, costUsd: cost || undefined, context: context || undefined, model });
+        }
+        return out;
+      },
+      result: () => ({ text: last || text.trim(), error, done }),
+    };
+  },
+};
+
+const agy: Adapter = {
+  id: 'agy', label: 'Antigravity',
+  launch(spec, { access }) {
+    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
+    if (spec.session) args.push('--conversation', spec.session);
+    if (spec.model) args.push('--model', spec.model);
+    if (spec.effort) args.push('--effort', spec.effort);
+    if (spec.mode === 'chat') args.push('--sandbox', '--disable-slash-commands');
+    else if (access === 'read') args.push('--mode', 'plan', '--sandbox');
+    else if (access === 'full') args.push('--dangerously-skip-permissions');
+    else args.push('--mode', 'auto');
+    return { args, stdin: JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text: inline(spec) }] } }) + '\n' };
+  },
+  parser(spec) {
+    let text = '', last = '', error: string | undefined, done = false, context = 0;
+    const sum = noTokens();
+    return {
+      line(m) {
+        const out: RunEvent[] = [];
+        if (m.event === 'init') out.push({ t: 'session', id: m.conversation_id, model: spec.model });
+        else if (m.event === 'step_update') {
+          const s = m.step_update ?? {};
+          if (s.step_type === 'agent_response') {
+            if (s.text_delta) { last += s.text_delta; text += s.text_delta; out.push({ t: 'text', delta: s.text_delta }); }
+            if (s.usage) {
+              sum.input += s.usage.input_tokens ?? 0; sum.cacheRead += s.usage.cache_read_tokens ?? 0; sum.output += s.usage.output_tokens ?? 0;
+              context = (s.usage.input_tokens ?? 0) + (s.usage.cache_read_tokens ?? 0) + (s.usage.output_tokens ?? 0);
+            }
+          } else if (s.step_type === 'tool' && s.state === 'ACTIVE') {
+            last = '';
+            out.push({ t: 'tool', name: s.tool_name ?? 'tool', detail: toolDetail(Object.values(s.tool_info?.parameters ?? {})[0] ?? '') });
+          }
+        } else if (m.event === 'result') {
+          done = true;
+          const r = m.result ?? {};
+          // result의 usage는 대화 누적이라 단계별 값의 합을 쓴다.
+          out.push({ t: 'usage', cumulative: false, model: spec.model, tokens: { ...sum }, context: context || undefined });
+          if (r.status !== 'SUCCESS') error = r.error || r.status;
+        }
+        return out;
+      },
+      result: () => ({ text: (last || text).trim(), error, done }),
+    };
+  },
+};
+
+export const ADAPTERS: Record<CliId, Adapter> = { claude, codex, pi, agy };

@@ -1,0 +1,115 @@
+import { ACCESS, api, attempt, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, html, Icon, LABEL, Link, Markdown, money, Portrait, STATUS, toast, tokens, useBusy, useData, useEffect, useRef, useState, when } from '/lib.js';
+import { LeadTab } from '/character.js';
+
+export function Panel({ pid, tab, taskId, view, state, onClose }) {
+  const go2 = (t) => go(`/p/${pid}/${t}`);
+  const active = view.tasks.filter((t) => t.status === 'running' || t.status === 'queued').length;
+  return html`<aside class="panel"><nav class="tabs" role="tablist">
+      ${(view.project.solo ? [['memory', '기억'], ['settings', '설정']] : [['tasks', `작업${active ? ` ${active}` : ''}`], ['memory', '기억'], ['character', '캐릭터'], ['settings', '설정']]).map(([k, label]) => html`<button role="tab" aria-selected=${tab === k} onClick=${() => go2(k)}>${label}</button>`)}
+      <button class="ghost only-medium" aria-label="닫기" onClick=${onClose}><${Icon} name="close" /></button></nav>
+    <div class="scroll">${tab === 'memory' ? html`<${MemoryTab} key=${pid} pid=${pid} />` : tab === 'character' ? html`<${LeadTab} key=${pid} project=${view.project} state=${state} />` : tab === 'settings' ? html`<${Settings} key=${pid} view=${view} state=${state} />`
+      : taskId ? html`<${TaskView} key=${taskId} pid=${pid} id=${taskId} state=${state} />` : html`<${TaskList} pid=${pid} view=${view} state=${state} />`}</div></aside>`;
+}
+
+function TaskList({ pid, view, state }) {
+  if (!view.tasks.length) return html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>`;
+  return html`<ul class="list tasks">${view.tasks.map((t) => { const who = faceOf(state, t); return html`<li key=${t.id}><${Link} to=${`/p/${pid}/tasks/${t.id}`}><${Portrait} who=${who} /><div><b>${t.title}</b>
+    <small><i class=${'dot ' + t.status} />${who ? `${who.name}, ` : ''}${STATUS[t.status]} ${when(t.updated_at)}</small><small>${t.label}, ${LABEL[t.backend]}</small></div><//></li>`; })}</ul>`;
+}
+
+function TaskView({ pid, id, state }) {
+  const { data, error } = useData(`/tasks/${id}`, (e) => e.type === 'task' && e.id === Number(id));
+  const [text, set] = useState(''), [busy, run] = useBusy();
+  if (error && !data) return html`<p class="pad bad-text">${error}</p>`;
+  if (!data) return html`<p class="pad dim">불러오는 중</p>`;
+  const { task: t, log, usage: u } = data, active = t.status === 'running' || t.status === 'queued';
+  const send = (e) => { e.preventDefault(); run(() => api('POST', `/tasks/${id}/send`, { text })).then((ok) => ok && set('')); };
+  return html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
+    <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim"><i class=${'dot ' + t.status} />${STATUS[t.status]}, ${t.label}, ${LABEL[t.backend]} ${t.model ?? ''}</p>
+      ${u.runs > 0 && html`<p class="dim">토큰 ${tokens(u.input + u.cache_read + u.cache_write)} 읽음 (캐시 ${hitRate(u)}%), ${tokens(u.output)} 씀, ${u.unpriced ? '비용 알 수 없음' : `약 ${money(u.cost)}`}</p>`}
+      ${state.characters.length > 0 && html`<select class="bare" aria-label="이 작업의 얼굴" value=${t.character_id ?? ''} onChange=${(e) => attempt(() => api('PATCH', `/tasks/${id}`, { character_id: e.target.value || null }))}><option value="">얼굴 없음</option>${state.characters.map((c) => html`<option value=${c.id}>${c.name}</option>`)}</select>`}</div></div>
+    <ol class="log">${log.map((l) => html`<li key=${l.id} class=${l.kind}>${l.kind === 'text' ? html`<${Markdown} text=${l.body} />` : l.kind === 'tool' ? html`<code>${l.body}</code>` : html`<p>${l.body}</p>`}</li>`)}
+      ${t.status === 'running' && html`<li class="waiting">일하고 있습니다</li>`}</ol>
+    <form class="stack" onSubmit=${send}><textarea rows="3" aria-label="이 작업에 이어서 지시" placeholder="이 작업에 이어서 지시" value=${text} onInput=${(e) => set(e.target.value)} />
+      <div class="buttons"><button class="primary" disabled=${!text.trim() || busy}>지시하기</button>${active && html`<button type="button" class="quiet" onClick=${() => attempt(() => api('POST', `/tasks/${id}/stop`))}>작업 중단</button>`}</div></form></div>`;
+}
+
+const TYPES = { rule: '규칙', decision: '결정', fact: '사실', reference: '참고' };
+function MemoryTab({ pid }) {
+  const { data, error, reload } = useData(`/projects/${pid}/memory`, (e) => e.type === 'project' && e.id === pid);
+  const [edit, setEdit] = useState(null), [busy, run] = useBusy();
+  if (!data) return html`<p class="pad dim">${error ?? '불러오는 중'}</p>`;
+  if (edit) {
+    const set = (k) => (e) => setEdit({ ...edit, [k]: e.target.value });
+    const save = async (e) => { e.preventDefault(); const { key, type, description, body } = edit; if (await run(() => api('PUT', `/projects/${pid}/memory/${encodeURIComponent(key.trim())}`, { type, description, body }), '기억을 저장했습니다')) { setEdit(null); reload(); } };
+    return html`<form class="pad stack" onSubmit=${save}>
+      <${Field} label="이름" hint="글자, 숫자, -, _"><input required disabled=${!edit.isNew} value=${edit.key} onInput=${set('key')} /><//>
+      <${Field} label="종류" hint=${edit.type === 'rule' ? '규칙은 전문을 늘 보여 줍니다.' : '설명만 늘 보여 주고 본문은 필요할 때 읽습니다.'}><select value=${edit.type} onChange=${set('type')}>${Object.entries(TYPES).map(([k, v]) => html`<option value=${k}>${v}</option>`)}</select><//>
+      <${Field} label="설명"><input value=${edit.description} onInput=${set('description')} /><//><${Field} label="본문"><textarea required rows="10" value=${edit.body} onInput=${set('body')} /><//>
+      <div class="buttons"><button class="primary" disabled=${busy}>저장</button><button type="button" class="quiet" onClick=${() => setEdit(null)}>취소</button>
+        ${!edit.isNew && html`<${Confirm} type="button" label="지우기" again="정말 지우기" onConfirm=${async () => { if (await run(() => api('DELETE', `/projects/${pid}/memory/${encodeURIComponent(edit.key)}`))) { setEdit(null); reload(); } }} />`}</div></form>`;
+  }
+  return html`<div class="pad"><button onClick=${() => setEdit({ isNew: true, key: '', type: 'rule', description: '', body: '' })}><${Icon} name="plus" />기억 추가</button></div>
+    ${data.length === 0 ? html`<p class="pad dim">기억이 없습니다. 대화 중에 오래 지킬 것이 나오면 스스로 적습니다.</p>` : html`<ul class="list">${data.map((n) => html`<li key=${n.key}><button class="item" onClick=${() => setEdit({ ...n })}><span class="tag">${TYPES[n.type]}</span><div><b>${n.key}</b><small>${n.description}</small></div></button></li>`)}</ul>`}`;
+}
+
+/** 모델 목록은 기기에서 읽는다. 목록에 없는 이름도 직접 쓸 수 있다. */
+function ModelInput({ deviceId, backend, value, onInput }) {
+  const [list, set] = useState([]), id = `models-${deviceId}-${backend}`;
+  useEffect(() => { let on = true; set([]); device(deviceId, 'models.list', { backend }).then((l) => on && set(l), () => {}); return () => { on = false; }; }, [deviceId, backend]);
+  return html`<input list=${id} placeholder=${backend === 'openrouter' ? '모델을 고르세요' : '기본 모델'} value=${value ?? ''} onInput=${(e) => onInput(e.target.value)} /><datalist id=${id}>${list.map((m) => html`<option value=${m} />`)}</datalist>`;
+}
+function Brain({ title, hint, deviceId, state, form, set, prefix }) {
+  const b = form[prefix + 'backend'], own = state.devices.find((d) => d.id === deviceId)?.backends ?? [];
+  return html`<fieldset><legend>${title}</legend>${hint && html`<p class="dim">${hint}</p>`}
+    <${Field} label="백엔드"><select value=${b} onChange=${(e) => set({ [prefix + 'backend']: e.target.value, [prefix + 'model']: '', [prefix + 'effort']: '' })}>${own.map((x) => html`<option value=${x.id}>${x.label}${x.ready ? '' : x.kind === 'api' ? ' (키 없음)' : ' (설치 안 됨)'}</option>`)}</select><//>
+    <div class="two"><${Field} label="모델"><${ModelInput} deviceId=${deviceId} backend=${b} value=${form[prefix + 'model']} onInput=${(v) => set({ [prefix + 'model']: v })} /><//>
+      <${Field} label="생각 깊이"><select value=${form[prefix + 'effort'] ?? ''} onChange=${(e) => set({ [prefix + 'effort']: e.target.value })}><option value="">기본</option>${EFFORTS[b].map((x) => html`<option>${x}</option>`)}</select><//></div></fieldset>`;
+}
+
+const KEYS = ['name', 'instructions', 'device_id', 'backend', 'model', 'effort', 'work_backend', 'work_model', 'work_effort', 'max_context'];
+function Settings({ view, state }) {
+  const { project: p, folders } = view, pid = p.id;
+  const [edits, setEdits] = useState({}), [busy, run] = useBusy();
+  const form = { ...Object.fromEntries(KEYS.map((k) => [k, p[k]])), ...edits }, set = (o) => setEdits((e) => ({ ...e, ...o }));
+  const bind = (k) => ({ value: form[k] ?? '', onInput: (e) => set({ [k]: e.target.value }) });
+  const dirty = KEYS.some((k) => String(form[k] ?? '') !== String(p[k] ?? ''));
+  const save = async (e) => { e.preventDefault(); if (await run(() => api('PATCH', `/projects/${pid}`, edits), '설정을 저장했습니다')) setEdits({}); };
+  const convo = !!view.status.running;
+  return html`<form class="pad stack settings" onSubmit=${save}>
+    <fieldset><legend>${p.solo ? '대화' : '프로젝트'}</legend>${!p.solo && html`<${Field} label="프로젝트 이름"><input required ...${bind('name')} /><//>`}
+      <${Field} label="지침" hint=${p.solo ? '이 대화에서 늘 지킬 것입니다.' : '이 프로젝트의 모든 대화가 따릅니다.'}><textarea rows="6" ...${bind('instructions')} /><//></fieldset>
+    ${!p.solo && html`<${Folders} pid=${pid} linked=${folders} state=${state} />`}
+    <${Brain} title=${p.solo ? '맡을 AI' : '대화'} hint=${p.solo ? '' : '사람과 이야기하고 작업을 나눕니다.'} deviceId=${form.device_id} state=${state} form=${form} set=${set} prefix="" />
+    ${!p.solo && html`<${Brain} title="작업" hint="폴더 안에서 실제로 일합니다." deviceId=${folders[0]?.device_id ?? form.device_id} state=${state} form=${form} set=${set} prefix="work_" />`}
+    <fieldset><legend>대화 관리</legend>
+      ${state.devices.length > 1 && html`<${Field} label="대화를 실행할 기기"><select value=${form.device_id} onChange=${(e) => set({ device_id: e.target.value })}>${state.devices.map((d) => html`<option value=${d.id}>${d.name}${d.online ? '' : ' (꺼짐)'}</option>`)}</select><//>`}
+      <${Field} label="문맥 상한 (토큰)" hint="넘으면 요약과 최근 대화만 들고 새로 엽니다."><input type="number" min="20000" max="1000000" step="1000" ...${bind('max_context')} /><//>
+      ${view.status.summary && html`<details><summary>지금 요약 (${when(view.status.summary.created_at)})</summary><${Markdown} text=${view.status.summary.body} /></details>`}
+      <div class="buttons"><button type="button" disabled=${!view.status.session || convo} onClick=${() => run(() => api('POST', `/projects/${pid}/compact`), '대화를 정리하기 시작했습니다')}>지금 요약하기</button>
+        <button type="button" class="quiet" disabled=${!view.status.session || convo} onClick=${() => run(() => api('POST', `/projects/${pid}/fresh`), '다음 말부터 새로 엽니다')}>새로 열기</button></div></fieldset>
+    <fieldset><legend>${p.solo ? '대화 정리' : '프로젝트 정리'}</legend><div class="buttons">
+      <button type="button" class="quiet" onClick=${() => run(() => api('PATCH', `/projects/${pid}`, { archived: !p.archived }), p.archived ? '다시 꺼냈습니다' : '보관했습니다')}>${p.archived ? '보관 풀기' : '보관하기'}</button>
+      <${Confirm} type="button" label=${p.solo ? '대화 지우기' : '프로젝트 지우기'} again="대화와 기억까지 모두 지우기" onConfirm=${async () => { if (await run(() => api('DELETE', `/projects/${pid}`), p.solo ? '대화를 지웠습니다' : '프로젝트를 지웠습니다')) go('/'); }} /></div></fieldset>
+    ${dirty && html`<div class="savebar"><span>저장하지 않은 변경이 있습니다</span><button type="button" class="quiet" onClick=${() => setEdits({})}>되돌리기</button><button class="primary" disabled=${busy}>저장</button></div>`}
+  </form>`;
+}
+
+function Folders({ pid, linked, state }) {
+  const all = state.devices.flatMap((d) => d.folders.map((f) => ({ ...f, device: d })));
+  const find = (l) => all.find((f) => f.id === l.folder_id && f.device.id === l.device_id);
+  const free = all.filter((f) => !linked.some((l) => l.folder_id === f.id && l.device_id === f.device.id));
+  const put = (folders) => attempt(() => api('PUT', `/projects/${pid}/folders`, { folders }));
+  const add = (key) => {
+    const f = free.find((x) => `${x.device.id} ${x.id}` === key);
+    if (!f) return;
+    put([...linked, { device_id: f.device.id, folder_id: f.id }]);
+  };
+  return html`<fieldset><legend>폴더</legend>
+    ${linked.length === 0 && html`<p class="dim">연결한 폴더가 없으면 대화만 할 수 있습니다.</p>`}
+    <ul class="linked">${linked.map((l) => { const f = find(l); return html`<li key=${l.label}><${Icon} name="folder" /><div><b>${l.label}</b><small>${f ? `${f.device.name}${f.device.online ? '' : ' (꺼짐)'}, ${f.path}, ${ACCESS[f.access]}` : '기기에서 등록이 풀린 폴더'}</small>
+      <input aria-label=${`${l.label} 설명`} placeholder="무엇이 있는 폴더인지 (선택)" value=${l.note} onChange=${(e) => put(linked.map((x) => (x === l ? { ...x, note: e.target.value } : x)))} /></div>
+      <button type="button" class="ghost" aria-label=${`${l.label} 연결 풀기`} onClick=${() => put(linked.filter((x) => x !== l))}><${Icon} name="close" /></button></li>`; })}</ul>
+    ${free.length > 0 && html`<select aria-label="폴더 연결" value="" onChange=${(e) => { add(e.target.value); e.target.value = ''; }}><option value="">폴더 연결하기</option>${free.map((f) => html`<option value=${`${f.device.id} ${f.id}`}>${f.name} (${f.device.name}, ${f.path})</option>`)}</select>`}
+    <p class="dim">여기에 없는 폴더는 <${Link} to="/devices">기기<//>에서 먼저 등록하세요.</p></fieldset>`;
+}

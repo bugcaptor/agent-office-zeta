@@ -1,0 +1,623 @@
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { noTokens, type BackendId, type RunEvent, type RunSpec, type Tokens } from '../cli/types.ts';
+import { backendId } from '../device/device.ts';
+import type { Load } from '../device/load.ts';
+import { cacheProfile, costOf } from '../usage/pricing.ts';
+import { bytes, clip, dataDir, errorText, HttpError, id, log } from '../util.ts';
+import { parseReply, type Action } from './actions.ts';
+import { compactDue, decide, DEFAULT_OPEN_TOKENS, guessTokens, hitChance, roomIn, type Choice, type State } from './continuity.ts';
+import type { Devices } from './devices.ts';
+import { pickFace } from './characters.ts';
+import { broken, windowIn } from './failure.ts';
+import { Memory } from './memory.ts';
+import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, turn, WINDOW_BYTES, WORKER_PREFACE, type FolderView } from './prompt.ts';
+import type { Message, Project, RunKind, RunRow, Session, Store, Task } from './store.ts';
+
+/** 사람이나 작업 결과 없이 조회만 이어지는 턴의 상한 */
+const MAX_READ_TURNS = 8;
+/** 사람의 말 없이 세션끼리 주고받을 수 있는 메시지의 상한 */
+const MAX_HOPS = 8;
+const RESULT_CHARS = 6_000;
+const READ_BYTES = 24 * 1024;
+/** 잇따라 이만큼 실패하면 요약을 포기하고 새로 연다. */
+const COMPACT_TRIES = 3;
+
+export type BusEvent =
+  | { type: 'project'; id: string }
+  /** at: 이 조각이 시작하는 위치. 화면이 놓친 조각을 알아차린다. */
+  | { type: 'delta'; projectId: string; runId: string; at: number; text: string }
+  | { type: 'task'; projectId: string; id: number }
+  | { type: 'devices' }
+  | { type: 'load'; loads: Record<string, Load | null> };
+
+/** 그림을 만들 수 있는 CLI. claude와 pi에는 이미지 생성 도구가 없다. */
+export const IMAGE_BACKENDS: BackendId[] = ['codex', 'agy'];
+
+/** 이 턴이 무엇에서 이어졌는지. person: 사람의 말에서 바로 이어진 턴이다. */
+export interface Chain { depth: number; hops: number; person: boolean }
+const START: Chain = { depth: 0, hops: 0, person: false };
+/** 데몬 명령을 부른 쪽. 무엇까지 할 수 있는지가 다르다. */
+export type Caller = { kind: 'cli' } | { kind: 'project'; project: Project; chain: Chain } | { kind: 'task'; task: Task; chain: Chain };
+
+interface Live { seq: number; text: string }
+
+/** 프로젝트 대화와 작업을 돌린다. 진행 상태는 모두 DB에 있어 허브가 재시작해도 이어진다. */
+export class Engine {
+  readonly bus = new EventEmitter<{ event: [BusEvent] }>();
+  private store: Store;
+  private devices: Devices;
+  private live = new Map<string, Live>();
+  /** 요약에 실패한 지점과 잇따른 횟수. 새 말이 오가기 전에는 거듭 시도하지 않는다. */
+  private failedCompacts = new Map<string, { at: number; n: number }>();
+  /** 새로 연 것마저 한도를 넘어, 앞 대화를 줄여 한 번 더 열 프로젝트 */
+  private smaller = new Set<string>();
+  /** 모델의 문맥 한도 */
+  private windows = new Map<string, number | null>();
+  private timer: NodeJS.Timeout | null = null;
+  /** 줄 선 작업이 다음 실행에 물려줄 것 */
+  private chains = new Map<number, Chain>();
+  /** 세션이 부른 데몬 명령. Control이 채운다. */
+  daemon: (name: string, args: any, by: Caller) => Promise<unknown> = async () => { throw new Error('daemon commands are not available'); };
+
+  constructor(store: Store, devices: Devices) {
+    this.store = store;
+    this.devices = devices;
+    this.bus.setMaxListeners(0);
+    devices.onEvent = (_device, runId, seq, event) => this.onEvent(runId, seq, event);
+    devices.onOnline = (deviceId) => this.resume(deviceId);
+  }
+
+  start(): void {
+    this.resume(this.devices.local.id);
+    this.timer = setInterval(() => this.compactIdle(), 20_000);
+  }
+  stop(): void { if (this.timer) clearInterval(this.timer); }
+
+  private emit(e: BusEvent): void { this.bus.emit('event', e); }
+  memory(projectId: string): Memory { return new Memory(join(dataDir(), 'projects', projectId, 'memory')); }
+
+  /** 기기가 (다시) 붙었다. 돌던 실행의 놓친 이벤트를 받고, 기다리던 일을 시작한다. */
+  private resume(deviceId: string): void {
+    for (const r of this.store.all<RunRow>(`SELECT * FROM runs WHERE status='running' AND device_id=?`, deviceId)) this.devices.replay(deviceId, r.id, this.live.get(r.id)?.seq ?? r.seq);
+    for (const p of this.store.all<Project>('SELECT * FROM projects WHERE archived=0')) { this.tick(p.id); this.pump(p.id); }
+  }
+
+  folderViews(projectId: string): FolderView[] {
+    return this.store.folders(projectId).map((f) => {
+      const d = this.devices.get(f.device_id), dir = d?.folders.find((x) => x.id === f.folder_id);
+      return { label: f.label, device: d?.name ?? '(없는 기기)', platform: d?.platform ?? '?', path: dir?.path ?? '(등록 해제된 폴더)', access: dir?.access ?? 'none', online: !!d?.online, note: f.note };
+    });
+  }
+
+  // ── 대화
+
+  say(projectId: string, text: string): number {
+    const body = text.trim();
+    if (!body) throw new HttpError(400, '빈 메시지입니다');
+    if (bytes(body) > 200_000) throw new HttpError(413, '메시지가 너무 깁니다. 파일로 두고 작업에서 읽게 하세요.');
+    const mid = this.store.addMessage({ project_id: projectId, role: 'user', body, state: 0 });
+    this.emit({ type: 'project', id: projectId });
+    this.tick(projectId);
+    return mid;
+  }
+
+  retry(projectId: string): void {
+    // 마지막으로 실패한 턴의 입력만 되살린다. 오래전에 실패한 채 남은 말까지 보내지 않는다.
+    const last = this.store.one<RunRow>(`SELECT * FROM runs WHERE project_id=? AND status='failed' AND kind IN ('chat','event') ORDER BY started_at DESC, rowid DESC LIMIT 1`, projectId);
+    for (const i of (last?.meta.inputs ?? []) as number[]) this.store.run('UPDATE messages SET state=0 WHERE id=? AND state=2', i);
+    this.tick(projectId);
+    this.emit({ type: 'project', id: projectId });
+  }
+
+  conversationRun(projectId: string): RunRow | null {
+    return this.store.one(`SELECT * FROM runs WHERE project_id=? AND status='running' AND kind IN ('chat','event','compact')`, projectId);
+  }
+  liveText(runId: string): string { return this.live.get(runId)?.text ?? ''; }
+
+  async stopTurn(projectId: string): Promise<void> {
+    const run = this.conversationRun(projectId);
+    if (run) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
+  }
+
+  /** 지금 대화를 이어 갈지 정하는 데 쓰는 값 */
+  state(project: Project, session: Session, incoming = 0): State {
+    const covered = this.store.summary(project.id)?.through_id ?? 0, failed = this.failedCompacts.get(project.id), window = this.window(session.backend, session.model);
+    const raw = slidingWindow(this.store, project.id, covered);
+    const cache = cacheProfile(session.backend, session.model, session.ttl);
+    const idleMs = Date.now() - session.last_used_at;
+    if (cache.maybeMs > cache.sureMs) {
+      const seen = this.store.one<{ n: number; hit: number }>(
+        `SELECT count(*) n, sum(cache_read > input + cache_write_5m + cache_write_1h) hit FROM (SELECT * FROM runs WHERE backend=? AND model IS ? AND status='done' AND idle_ms>=? AND idle_ms<? ORDER BY started_at DESC LIMIT 20)`,
+        session.backend, session.model, cache.sureMs, cache.maybeMs);
+      if (seen && seen.n >= 3) cache.maybe = seen.hit / seen.n;
+    }
+    return { tokens: session.context_tokens, openTokens: session.open_tokens || DEFAULT_OPEN_TOKENS, incoming, idleMs, summarized: covered >= session.last_message_id, complete: !raw.gap && !raw.cut,
+      failed: !!failed && failed.at >= session.last_message_id, gaveUp: !!failed && failed.n >= COMPACT_TRIES, maxContext: Math.min(project.max_context, window === null ? Infinity : roomIn(window)), window, cache };
+  }
+
+  /** 모델의 문맥 한도. 실행이 알려 준 값이나 초과 오류에 적힌 값 가운데 최근 것이다. */
+  private window(backend: BackendId, model: string | null): number | null {
+    const key = `${backend} ${model}`;
+    if (!this.windows.has(key)) this.windows.set(key, this.store.one<{ w: number }>(`SELECT json_extract(meta,'$.window') w FROM runs WHERE backend=? AND model IS ? AND json_extract(meta,'$.window') IS NOT NULL ORDER BY started_at DESC LIMIT 1`, backend, model)?.w ?? null);
+    return this.windows.get(key)!;
+  }
+  /** 한도를 넘었다는 오류에서 한도를 배운다. */
+  private learnWindow(run: RunRow, error: string): void {
+    const window = windowIn(error);
+    if (!window) return;
+    this.store.update('runs', { id: run.id }, { meta: { ...run.meta, window } });
+    this.windows.set(`${run.backend} ${run.model}`, window);
+  }
+
+  /** 이 실행의 세션을 더 쓸 수 없는지. 저장한 대화를 제공자가 거절하는 400은 문구로 알 수 없어, 같은 세션에서 잇따르면 그렇게 본다. */
+  private brokenSession(run: RunRow, error: string | null | undefined): 'overflow' | 'lost' | null {
+    const why = broken(error), rejected = /^OpenRouter 400:/;
+    if (why === 'overflow') this.learnWindow(run, error!);
+    if (why || !run.native_id || !rejected.test(error ?? '')) return why;
+    const before = this.store.one<RunRow>('SELECT * FROM runs WHERE native_id=? AND id<>? ORDER BY started_at DESC, rowid DESC LIMIT 1', run.native_id, run.id);
+    return before?.status === 'failed' && rejected.test(before.error ?? '') ? 'lost' : null;
+  }
+
+  private usable(p: Project, s: Session | null): s is Session {
+    return !!s && s.backend === p.backend && s.device_id === p.device_id && s.seen.model === p.model;
+  }
+
+  tick(projectId: string): void {
+    const project = this.store.project(projectId);
+    if (!project || project.archived || this.conversationRun(projectId)) return;
+    const inputs = this.store.all<Message>('SELECT * FROM messages WHERE project_id=? AND state=0 ORDER BY id', projectId);
+    if (!inputs.length || !this.devices.online(project.device_id)) return;
+    // 답을 받지 못한 입력과 재촉하지 않는 소식은 다음 턴에 함께 싣는다. 0.4.0까지 실패한 말은 멈춘 것인지 알 수 없고 이미 지난 일이라 싣지 않는다.
+    const late = this.store.all<Message>('SELECT * FROM messages WHERE project_id=? AND (state=3 OR (state=2 AND json_extract(meta,\'$.unanswered\') IS NOT NULL)) ORDER BY id', projectId), ids = [...late, ...inputs].map((m) => m.id);
+
+    const session = this.store.session(projectId), memory = this.memory(projectId), folders = this.folderViews(projectId);
+    const keep = this.usable(project, session);
+    const choice: Choice = keep ? decide(this.state(project, session, guessTokens(inputs.reduce((n, m) => n + bytes(m.body), 0)))) : { fresh: true, reason: session ? '백엔드나 모델이 바뀜' : '첫 대화' };
+    if (choice.compact) { this.compact(projectId); return; } // 요약이 끝나면 tick이 다시 온다
+    const settings = settingsBlock(project, folders), marks = memory.marks();
+    const seen = { model: project.model, settings, memory: marks };
+    const small = this.smaller.delete(projectId);
+    let prompt: string, system: string | undefined, past = { text: '', gap: false };
+    if (choice.fresh) {
+      system = systemPrompt(project, folders, memory);
+      past = opening(this.store, projectId, ids, small);
+      prompt = past.text + turn(inputs, [], late);
+    } else {
+      const notes = memory.changes(session!.seen.memory ?? {}).map((c) => `memory ${c}`);
+      if (settings !== session!.seen.settings) notes.push(`project settings are now:\n${settings}`);
+      prompt = turn(inputs, notes, late);
+      system = undefined;
+    }
+    // pi는 시스템 프롬프트를 세션에 저장하지 않으므로 매번 처음과 같은 글을 준다.
+    if (!choice.fresh && project.backend === 'pi') system = session!.seen.system;
+    this.launch(project, choice.fresh ? null : session!, inputs.some((m) => m.role === 'user') ? 'chat' : 'event', prompt, system,
+      { inputs: ids, late: late.map((m) => m.id), fresh: choice.fresh, small, opening: bytes(past.text), gap: past.gap, reason: choice.reason, seen: { ...seen, ...(project.backend === 'pi' ? { system } : {}) } });
+  }
+
+  private launch(p: Project, session: Session | null, kind: RunKind, prompt: string, system: string | undefined, meta: any): void {
+    this.begin({
+      row: { project_id: p.id, task_id: null, kind, backend: p.backend, model: p.model, device_id: p.device_id, idle_ms: session ? Date.now() - session.last_used_at : null, native_id: session?.native_id ?? null, meta },
+      spec: { backend: p.backend, model: p.model ?? undefined, effort: p.effort ?? undefined, mode: 'chat', projectId: p.id, session: session?.native_id, system, prompt },
+    });
+    this.emit({ type: 'project', id: p.id });
+  }
+
+  private begin(o: { row: Partial<RunRow>; spec: Omit<RunSpec, 'runId'> }): string {
+    const runId = id('run');
+    this.store.insert('runs', { ...o.row, id: runId, status: 'running', started_at: Date.now() });
+    this.live.set(runId, { seq: 0, text: '' });
+    this.devices.call(o.row.device_id!, 'run.start', { ...o.spec, runId }).catch((e) => {
+      // 연결이 막 끊겼다면 기기가 받았을 수도 있다. 다시 붙으면 replay가 가려 준다.
+      if (this.devices.online(o.row.device_id!)) this.onEvent(runId, 1, { t: 'end', ok: false, text: '', error: errorText(e) });
+    });
+    return runId;
+  }
+
+  // ── 실행 이벤트
+
+  private onEvent(runId: string, seq: number, e: RunEvent): void {
+    const run = this.store.runRow(runId);
+    if (!run || run.status !== 'running') { if (e.t === 'end' && run) void this.ack(run); return; }
+    let live = this.live.get(runId);
+    if (!live) this.live.set(runId, (live = { seq: run.seq, text: '' }));
+    if (seq <= live.seq) return;
+    live.seq = seq;
+    try {
+      if (e.t === 'text') {
+        live.text += e.delta;
+        if (run.kind === 'chat' || run.kind === 'event') this.emit({ type: 'delta', projectId: run.project_id, runId, at: live.text.length - e.delta.length, text: e.delta });
+        return;
+      }
+      if (e.t === 'session') this.store.update('runs', { id: runId }, { native_id: e.id, model: e.model ?? run.model, seq });
+      else if (e.t === 'usage') this.account(run, e, seq);
+      else if (e.t === 'tool') {
+        if (run.task_id !== null) { this.flushTaskText(run.task_id, live); this.logTask(run.task_id, 'tool', `${e.name} ${e.detail}`.trim()); }
+        this.store.update('runs', { id: runId }, { seq });
+      } else if (e.t === 'image') { this.saveDraft(run, e.data); this.store.update('runs', { id: runId }, { seq }); }
+      else if (e.t === 'end') this.finish(this.store.runRow(runId)!, live, e);
+      if (run.task_id !== null) this.emit({ type: 'task', projectId: run.project_id, id: run.task_id });
+    } catch (err) {
+      log(`run ${runId} 이벤트 처리 실패:`, err);
+      if (e.t === 'end') this.store.update('runs', { id: runId }, { status: 'failed', ended_at: Date.now(), error: errorText(err) });
+    }
+  }
+
+  private async ack(run: RunRow): Promise<void> { await this.devices.call(run.device_id, 'run.ack', { runId: run.id }).catch(() => {}); }
+
+  /** 누적으로 보고하는 CLI는 직전 값과의 차이를 이번 실행의 몫으로 한다. */
+  private account(run: RunRow, e: Extract<RunEvent, { t: 'usage' }>, seq: number): void {
+    const model = e.model ?? run.model;
+    let tokens = e.tokens, cost = e.costUsd ?? null;
+    if ((e.cumulative || e.costCumulative) && run.native_id) {
+      const old = JSON.parse(this.store.one<{ body: string }>('SELECT body FROM cumulative WHERE native_id=?', run.native_id)?.body ?? '{}') as { tokens?: Tokens; cost?: number };
+      if (e.cumulative && old.tokens && e.tokens.output >= old.tokens.output) tokens = Object.fromEntries(Object.keys(noTokens()).map((k) => [k, Math.max(0, (e.tokens as any)[k] - ((old.tokens as any)[k] ?? 0))])) as unknown as Tokens;
+      if (e.costCumulative && cost !== null && old.cost !== undefined && cost >= old.cost) cost -= old.cost;
+      this.store.insert('cumulative', { native_id: run.native_id, body: JSON.stringify({ tokens: e.cumulative ? e.tokens : undefined, cost: e.costCumulative ? e.costUsd : undefined }) }, 'INSERT OR REPLACE');
+    }
+    const context = e.context ?? tokens.input + tokens.cacheRead + tokens.cacheWrite5m + tokens.cacheWrite1h + tokens.output;
+    this.store.update('runs', { id: run.id }, {
+      seq, model, input: tokens.input, cache_read: tokens.cacheRead, cache_write_5m: tokens.cacheWrite5m, cache_write_1h: tokens.cacheWrite1h, output: tokens.output,
+      context, cost_usd: cost ?? costOf(model, tokens), meta: { ...run.meta, ttl: e.ttl, window: e.window },
+    });
+    if (e.window) this.windows.set(`${run.backend} ${model}`, e.window);
+  }
+
+  private finish(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
+    this.store.update('runs', { id: run.id }, { status: e.ok ? 'done' : 'failed', ended_at: Date.now(), error: e.error, seq: live.seq });
+    if (run.task_id !== null) this.finishTask(run, live, e);
+    else if (run.kind === 'compact') this.finishCompact(run, e);
+    else if (run.kind !== 'image') this.finishTurn(run, live, e);
+    this.live.delete(run.id);
+    void this.ack(run);
+    this.emit({ type: 'project', id: run.project_id });
+    this.tick(run.project_id);
+    this.pump(run.project_id);
+  }
+
+  private finishTurn(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
+    const pid = run.project_id, inputs = run.meta.inputs as number[];
+    const given = inputs.map((i) => this.store.one<Message>('SELECT * FROM messages WHERE id=?', i)!);
+    const mark = (state: number, meta: object = {}): void => { for (const m of given) this.store.update('messages', { id: m.id }, { state, meta: { ...m.meta, ...meta } }); };
+    if (!e.ok) {
+      const why = this.brokenSession(run, e.error), stopped = e.error === '중단됨';
+      // 입력의 상태를 그대로 두고 돌아가면 tick이 새 세션으로 다시 연다. 새로 연 것도 넘으면 앞 대화를 줄여 한 번 더 한다.
+      if (why && !run.meta.fresh) { this.store.run('DELETE FROM sessions WHERE project_id=?', pid); return; }
+      if (why === 'overflow' && !run.meta.small && run.meta.opening > SMALL_BYTES) { this.smaller.add(pid); return; }
+      mark(2, { unanswered: stopped ? 'stopped' : 'failed', ...(why === 'overflow' ? { tooLong: true } : {}) });
+      const partial = parseReply(live.text).body;
+      this.store.addMessage({ project_id: pid, role: 'notice', body: `${stopped ? '답변을 중단했습니다.' : why === 'overflow' ? `보낸 내용이 모델의 문맥 한도를 넘어 답변하지 못했습니다. 나눠 보내거나 파일로 두고 읽게 하세요.\n\n${e.error}` : `답변하지 못했습니다: ${e.error}`}${partial ? `\n\n여기까지 받은 글:\n\n${partial}` : ''}`, meta: { runId: run.id, retry: true } });
+      return;
+    }
+    mark(1);
+    // 한도를 넘어 줄여 실은 말은 전해진 것이 아니다. 다시 싣지는 않되, 모델을 바꾼 뒤 다시 시도할 수 있게 둔다.
+    for (const m of given) if (m.meta.tooLong && (run.meta.late ?? []).includes(m.id)) this.store.update('messages', { id: m.id }, { state: 2, meta: { ...m.meta, unanswered: undefined } });
+    const reply = parseReply(e.text);
+    // 사람이 멈춘 말을 다시 실은 것은 사람이 지금 한 말이 아니다.
+    const late = (run.meta.late ?? []) as number[], spoke = given.some((m) => m.role === 'user' && !(m.meta.unanswered === 'stopped' && late.includes(m.id))), most = (k: 'depth' | 'hops'): number => (spoke ? 0 : Math.max(0, ...given.map((m) => m.meta[k] ?? 0)));
+    const chain: Chain = { depth: most('depth'), hops: most('hops'), person: spoke || given.every((m) => m.meta.person === true) };
+    if (run.meta.fresh) this.failedCompacts.delete(pid);
+    if (run.meta.gap) this.store.addMessage({ project_id: pid, role: 'notice', body: '앞 대화의 오래된 부분을 요약하지 못한 채 새 세션으로 이어 갑니다. 기록은 그대로 남아 있어, 필요하면 찾아 읽습니다.' });
+    const messageId = this.store.addMessage({ project_id: pid, role: 'assistant', body: reply.body, meta: { runId: run.id, actions: reply.actions.map(brief) } });
+    this.remember(run, messageId);
+    void this.act(pid, reply.actions, reply.errors, chain).catch((err) => log('명령 처리 실패:', err));
+  }
+
+  private remember(run: RunRow, lastMessage: number): void {
+    const old = run.meta.fresh ? null : this.store.session(run.project_id);
+    this.store.insert('sessions', {
+      project_id: run.project_id, native_id: run.native_id, backend: run.backend, model: run.model, device_id: run.device_id,
+      opened_at: old?.opened_at ?? Date.now(), last_used_at: Date.now(), context_tokens: run.context, open_tokens: old?.open_tokens ?? run.context,
+      turns: (old?.turns ?? 0) + 1, ttl: run.meta.ttl ?? old?.ttl ?? null, last_message_id: lastMessage, seen: run.meta.seen ?? old?.seen,
+    }, 'INSERT OR REPLACE');
+  }
+
+  // ── 요약
+
+  private compactIdle(): void {
+    for (const p of this.store.all<Project>('SELECT * FROM projects WHERE archived=0')) {
+      const s = this.store.session(p.id);
+      if (this.usable(p, s) && this.devices.online(p.device_id) && !this.conversationRun(p.id) && compactDue(this.state(p, s))) this.compact(p.id);
+    }
+  }
+
+  compact(projectId: string): void {
+    const p = this.store.project(projectId), s = this.store.session(projectId);
+    if (!p || !this.usable(p, s)) throw new HttpError(409, '정리할 대화가 없습니다');
+    if (this.conversationRun(projectId)) throw new HttpError(409, '답변 중에는 정리할 수 없습니다');
+    this.launch(p, s, 'compact', COMPACT_REQUEST, p.backend === 'pi' ? s.seen.system : undefined, { through: s.last_message_id });
+  }
+
+  private finishCompact(run: RunRow, e: Extract<RunEvent, { t: 'end' }>): void {
+    const s = this.store.session(run.project_id);
+    if (!s) return;
+    const reply = parseReply(e.ok ? e.text : '');
+    if (e.ok) {
+      this.store.update('sessions', { project_id: run.project_id }, { last_used_at: Date.now(), context_tokens: run.context });
+      this.keepMemory(run.project_id, reply);
+    }
+    if (reply.summary) this.failedCompacts.delete(run.project_id);
+    if (reply.summary) this.store.insert('summaries', { project_id: run.project_id, body: clip(reply.summary, 6000), through_id: run.meta.through, created_at: Date.now() }, 'INSERT OR REPLACE');
+    else { log(`요약하지 못함 ${run.project_id}:`, e.error ?? '요약 블록 없음'); this.failedCompacts.set(run.project_id, { at: run.meta.through, n: (this.failedCompacts.get(run.project_id)?.n ?? 0) + 1 }); }
+    if (!e.ok && this.brokenSession(run, e.error)) this.store.run('DELETE FROM sessions WHERE project_id=?', run.project_id);
+  }
+
+  /** 요약하며 옮긴 기억. 저장하지 못한 것은 요약에도 빠졌을 수 있으므로 내용까지 다음 턴에 알린다. */
+  private keepMemory(pid: string, { actions, errors, body }: ReturnType<typeof parseReply>): void {
+    const attempt = (a: Action): string | null => { try { this.memoryAction(pid, a); return null; } catch (e) { return errorText(e); } };
+    const key = (a: Action): string => String(a.key ?? '').normalize('NFC').trim();
+    // 자리를 비우는 명령이 뒤에 올 수 있어, 거절된 것은 끝에 한 번 더 해 본다. 같은 노트를 뒤에서 고쳐 썼으면 그것이 맞다.
+    let again: Action[] = [];
+    for (const a of actions) {
+      if (a.do !== 'memory.save' && a.do !== 'memory.forget') continue;
+      if (attempt(a) === null) again = again.filter((x) => key(x) !== key(a)); else if (a.do === 'memory.save') again.push(a);
+    }
+    const lost = [...again.flatMap((a) => { const why = attempt(a); return why === null ? [] : [`${brief(a)} was refused: ${why}\n${clip(JSON.stringify(a), 6_000)}`]; }), ...errors, ...(errors.length && /`{3}\s*aoz/i.test(body) ? [clip(body, 6_000)] : [])];
+    if (!lost.length) return;
+    log(`요약 중 기억을 저장하지 못함 ${pid}: ${lost.length}건`);
+    this.store.addMessage({ project_id: pid, role: 'event', state: 3, meta: { kind: 'error' }, body: `While the conversation was being summarized, these notes were NOT saved to memory, even if the summary says they were. Save what still matters again, shorter or after merging or forgetting old notes.\n\n${lost.join('\n\n')}` });
+  }
+
+  // ── 명령
+
+  /** 데몬 명령이 없으면 기다리는 일 없이 끝나, 바로 다음 tick이 결과를 본다. */
+  private async act(pid: string, actions: Action[], errors: string[], chain: Chain): Promise<void> {
+    const results: string[] = errors.map((e) => `action error: ${e}`), { depth } = chain;
+    let reads = false, late = false;
+    for (const a of actions) {
+      try {
+        let r: string | null;
+        if (a.do === 'aoz') { late = true; r = await this.command(a, { kind: 'project', project: this.store.project(pid)!, chain }); } else r = this.action(pid, a, chain);
+        if (r !== null) { results.push(`${brief(a)} →\n${r}`); reads = true; }
+      } catch (e) { results.push(`${brief(a)} failed: ${errorText(e)}`); }
+    }
+    if (!results.length || !this.store.project(pid)) return;
+    if (depth >= MAX_READ_TURNS) {
+      this.store.addMessage({ project_id: pid, role: 'notice', body: `조회나 오류 처리가 ${MAX_READ_TURNS}번 이어져 멈췄습니다. 계속하려면 메시지를 보내세요.` });
+      return;
+    }
+    const left = MAX_READ_TURNS - depth - 1;
+    this.store.addMessage({ project_id: pid, role: 'event', state: 0, body: results.join('\n\n') + (left < 3 ? `\n\n(${left} more lookups allowed before you must answer)` : ''), meta: { ...chain, kind: reads ? 'lookup' : 'error', depth: depth + 1 } });
+    if (late) { this.emit({ type: 'project', id: pid }); this.tick(pid); }
+  }
+
+  private async command(a: Action, by: Caller): Promise<string | null> {
+    const r = await this.daemon(String(a.run ?? ''), a.args ?? {}, by);
+    return r === null ? null : clip(typeof r === 'string' ? r : JSON.stringify(r), 12_000, '… [cut]');
+  }
+
+  /** 다른 세션이나 바깥 에이전트의 말을 전한다. 사람의 말과 섞이지 않게 이벤트로 넣는다. */
+  message(to: Project | Task, from: string, reply: string | null, text: string, hops: number): number {
+    if (!text.trim()) throw new HttpError(400, 'text가 비어 있습니다');
+    if (bytes(text) > 32 * 1024) throw new HttpError(413, '메시지는 32KB까지입니다. 긴 내용은 파일로 두고 위치를 알리세요');
+    if (hops > MAX_HOPS) throw new HttpError(429, `사람의 말 없이 메시지가 ${MAX_HOPS}번 이어져 보내지 않았습니다. 지금까지의 결과를 사용자에게 알리세요`);
+    const body = `message from ${from} (${reply ? `answer with message send to ${JSON.stringify(reply)}` : 'it reads your reply in this session'})\n${text.trim()}`;
+    if (!('backend' in to && 'label' in to)) {
+      const p = to as Project;
+      if (p.archived) throw new HttpError(409, '보관한 프로젝트입니다');
+      const mid = this.store.addMessage({ project_id: p.id, role: 'event', state: 0, body, meta: { kind: 'message', from, hops } });
+      this.emit({ type: 'project', id: p.id });
+      this.tick(p.id);
+      return mid;
+    }
+    this.feed((to as Task).id, 'host', `<event>\n${body}\n</event>`, { ...START, hops });
+    return 0;
+  }
+
+  /** 조회면 결과를, 상태를 바꾸는 일이면 null을 돌려준다. */
+  private action(pid: string, a: Action, chain: Chain): string | null {
+    switch (a.do) {
+      case 'task.start': this.startTask(pid, a as any, chain.hops); return null;
+      case 'task.send': this.sendTask(this.ownTask(pid, a.task), String(a.text ?? ''), chain.hops); return null;
+      case 'task.stop': this.stopTask(this.ownTask(pid, a.task)).catch((e) => log('작업 중단 실패:', errorText(e))); return null;
+      case 'task.read': { const t = this.ownTask(pid, a.task); return `[${t.status}] ${clip(t.result ?? '(no report yet)', 16_000, '… [cut]')}`; }
+      case 'memory.save': case 'memory.forget': this.memoryAction(pid, a); return null;
+      case 'memory.read': {
+        const m = this.memory(pid), keys = Array.isArray(a.keys) ? a.keys.map(String) : [String(a.key ?? '')];
+        return keys.map((k) => { const n = m.get(k); return n ? `### ${k} (${n.type})\n${n.body}` : `### ${k}\n(no such note)`; }).join('\n\n');
+      }
+      case 'log.search': return this.search(pid, String(a.query ?? ''), Math.min(Number(a.limit) || 10, 30));
+      case 'log.read': {
+        const rows = this.store.all<Message>(`SELECT * FROM messages WHERE project_id=? AND id BETWEEN ? AND ? AND role<>'notice' ORDER BY id LIMIT 100`, pid, Number(a.from) || 0, Number(a.to) || Number.MAX_SAFE_INTEGER);
+        return readMessages(rows, Math.max(0, Math.floor(Number(a.offset) || 0)), READ_BYTES);
+      }
+      default: throw new Error(`unknown action "${a.do}"`);
+    }
+  }
+
+  /** 모델이 스스로 바꾼 기억은 이미 아는 것이므로 바뀐 것으로 다시 알리지 않는다. */
+  private memoryAction(pid: string, a: Action): void {
+    const m = this.memory(pid), key = String(a.key ?? '');
+    if (a.do === 'memory.save') m.save({ key, type: a.type, description: a.description, body: a.body }); else m.forget(key);
+    const s = this.store.session(pid);
+    if (!s) return;
+    const mark = m.marks()[key.normalize('NFC').trim()];
+    if (mark) s.seen.memory[key.normalize('NFC').trim()] = mark; else delete s.seen.memory[key];
+    this.store.update('sessions', { project_id: pid }, { seen: s.seen });
+  }
+
+  search(pid: string, query: string, limit: number): string {
+    const words = [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))].slice(0, 8);
+    if (!words.length) return '(empty query)';
+    const score = words.map(() => '(instr(lower(body),?)>0)').join('+');
+    const rows = this.store.all<Message & { score: number }>(`SELECT *, ${score} AS score FROM messages WHERE project_id=? AND role<>'notice' AND ${score}>0 ORDER BY score DESC, id DESC LIMIT ?`, ...words, pid, ...words, limit);
+    return rows.map((m) => {
+      const at = Math.max(0, Math.min(...words.map((w) => m.body.toLowerCase().indexOf(w)).filter((i) => i >= 0)) - 120);
+      return renderMessage({ ...m, body: (at ? '…' : '') + m.body.slice(at) }, 400);
+    }).join('\n') || '(no match; try shorter words)';
+  }
+
+  // ── 작업
+
+  private ownTask(pid: string, tid: unknown): Task {
+    const t = this.store.task(Number(tid));
+    if (!t || t.project_id !== pid) throw new HttpError(404, `no task ${tid}`);
+    return t;
+  }
+
+  startTask(pid: string, a: { folder: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string }, hops = 0): number {
+    const p = this.store.project(pid)!, folder = this.store.folders(pid).find((f) => f.label === a.folder);
+    if (!folder) throw new HttpError(400, `no linked folder "${a.folder}"; linked: ${this.store.folders(pid).map((f) => f.label).join(', ') || 'none'}`);
+    if (!String(a.instructions ?? '').trim()) throw new HttpError(400, 'instructions are empty');
+    const backend: BackendId = a.backend ? backendId(a.backend) : p.work_backend, own = backend === p.work_backend;
+    const tid = this.store.insert('tasks', {
+      project_id: pid, device_id: folder.device_id, folder_id: folder.folder_id, label: folder.label, title: clip(String(a.title || a.instructions).split('\n')[0], 120),
+      backend, model: a.model ?? (own ? p.work_model : null), effort: a.effort ?? (own ? p.work_effort : null), status: 'queued', next_prompt: String(a.instructions), character_id: pickFace(this.store, pid), created_at: Date.now(), updated_at: Date.now(),
+    });
+    this.logTask(tid, 'user', String(a.instructions));
+    this.chains.set(tid, { ...START, hops });
+    this.pump(pid);
+    this.emit({ type: 'task', projectId: pid, id: tid });
+    return tid;
+  }
+
+  sendTask(t: Task, text: string, hops = 0): void {
+    if (!text.trim()) throw new HttpError(400, 'text is empty');
+    this.feed(t.id, 'user', text, { ...START, hops });
+  }
+
+  private feed(tid: number, kind: 'user' | 'host', text: string, chain: Chain): void {
+    const t = this.store.task(tid)!, old = this.chains.get(tid) ?? START;
+    this.logTask(tid, kind, text);
+    this.chains.set(tid, { depth: Math.max(old.depth, chain.depth), hops: Math.max(old.hops, chain.hops), person: false });
+    // 도는 중이면 이번 실행이 끝난 뒤 이어서 보낸다.
+    this.store.update('tasks', { id: t.id }, { next_prompt: t.next_prompt ? `${t.next_prompt}\n\n${text}` : text, updated_at: Date.now(), ...(t.status === 'running' ? {} : { status: 'queued' }), ...(t.character_id ? {} : { character_id: pickFace(this.store, t.project_id) }) });
+    this.pump(t.project_id);
+    this.emit({ type: 'task', projectId: t.project_id, id: t.id });
+  }
+
+  async stopTask(t: Task): Promise<void> {
+    this.store.update('tasks', { id: t.id }, { next_prompt: null, ...(t.status === 'queued' ? { status: 'stopped', updated_at: Date.now() } : {}) });
+    const run = this.store.one<RunRow>(`SELECT * FROM runs WHERE task_id=? AND status='running'`, t.id);
+    if (run) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
+    this.emit({ type: 'task', projectId: t.project_id, id: t.id });
+  }
+
+  /** 줄 선 작업을 시작한다. 쓰기가 되는 폴더에서는 한 번에 하나만 돈다. */
+  private pump(pid: string): void {
+    for (const t of this.store.all<Task>(`SELECT * FROM tasks WHERE project_id=? AND status='queued' ORDER BY id`, pid)) {
+      if (!this.devices.online(t.device_id)) continue;
+      const access = this.devices.get(t.device_id)?.folders.find((f) => f.id === t.folder_id)?.access;
+      if (access !== 'read' && this.store.one(`SELECT 1 FROM tasks WHERE status='running' AND device_id=? AND folder_id=?`, t.device_id, t.folder_id)) continue;
+      this.store.update('tasks', { id: t.id }, { status: 'running', next_prompt: null, updated_at: Date.now() });
+      const last = t.native_id ? null : this.store.one<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', t.id);
+      const before = last ? earlierWork(this.store, t.id, t.next_prompt!, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES) : '';
+      this.begin({
+        row: { project_id: pid, task_id: t.id, kind: 'task', backend: t.backend, model: t.model, device_id: t.device_id, native_id: t.native_id, meta: { chain: this.chains.get(t.id), given: t.next_prompt, fresh: !t.native_id, earlier: bytes(before) } },
+        spec: { backend: t.backend, model: t.model ?? undefined, effort: t.effort ?? undefined, mode: 'work', folderId: t.folder_id, session: t.native_id ?? undefined, system: WORKER_PREFACE, prompt: t.native_id ? t.next_prompt! : `Task: ${t.title}\n\n${before}${t.next_prompt}` },
+      });
+      this.chains.delete(t.id);
+      this.emit({ type: 'task', projectId: pid, id: t.id });
+    }
+  }
+
+  private finishTask(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
+    const t = this.store.task(run.task_id!)!;
+    this.flushTaskText(t.id, live);
+    if (e.error) this.logTask(t.id, 'error', e.error);
+    const why = e.ok ? null : this.brokenSession(run, e.error);
+    // 이어 온 세션이 막혔으면 앞에서 한 일을 넘겨 새 세션에서 같은 지시를 한 번 더 한다. 넘긴 것까지 더해 한도를 넘었으면 줄여서 한 번 더 한다.
+    if (why && run.meta.given && (!run.meta.fresh || (why === 'overflow' && run.meta.earlier > SMALL_BYTES))) {
+      this.logTask(t.id, 'note', '이 세션으로는 더 이어 갈 수 없어, 앞에서 한 일을 넘기고 새 세션에서 계속합니다.');
+      const old: Chain = run.meta.chain ?? START, next = this.chains.get(t.id) ?? START;
+      this.chains.set(t.id, { depth: Math.max(old.depth, next.depth), hops: Math.max(old.hops, next.hops), person: false });
+      this.store.update('tasks', { id: t.id }, { status: 'queued', native_id: null, next_prompt: t.next_prompt ? `${run.meta.given}\n\n${t.next_prompt}` : run.meta.given, updated_at: Date.now() });
+      return;
+    }
+    const stopped = e.error === '중단됨', status = e.ok ? 'done' : stopped ? 'stopped' : 'failed', reply = parseReply(e.text), result = reply.body || e.error || '';
+    this.store.update('tasks', { id: t.id }, { status: t.next_prompt ? 'queued' : status, native_id: why ? null : run.native_id ?? t.native_id, model: t.model ?? run.model, result, updated_at: Date.now() });
+    const chain: Chain = run.meta.chain ?? START, report = (note = ''): void => this.reportTask(run, e, status, result + note, chain);
+    if (e.ok && reply.actions.length + reply.errors.length) void this.actTask(t.id, reply.actions, reply.errors, chain).then((note) => { if (note !== null) report(note); }).catch((err) => log('작업 명령 처리 실패:', err));
+    else report();
+  }
+
+  /** 작업 세션이 부른 데몬 명령. 돌려줄 결과가 있으면 같은 세션을 이어 돌리고 null을, 없으면 보고에 덧붙일 말을 돌려준다. */
+  private async actTask(tid: number, actions: Action[], errors: string[], chain: Chain): Promise<string | null> {
+    const results = errors.map((e) => `action error: ${e}`), sent: string[] = [];
+    for (const a of actions) {
+      this.logTask(tid, 'tool', brief(a));
+      try {
+        if (a.do !== 'aoz') throw new Error('a worker session can only use "do":"aoz"');
+        const r = await this.command(a, { kind: 'task', task: this.store.task(tid)!, chain });
+        if (r !== null) results.push(`${brief(a)} →\n${r}`); else sent.push(String((a.args as any)?.to));
+      } catch (e) { results.push(`${brief(a)} failed: ${errorText(e)}`); }
+    }
+    if (!results.length) return sent.length ? `\n(host: this worker sent a message to ${sent.join(', ')}. If an answer comes, it goes on by itself and reports again. Do not send it anything now.)` : '';
+    if (chain.depth >= MAX_READ_TURNS) return `\n\n(host: stopped after ${MAX_READ_TURNS} lookups in a row)`;
+    if (this.store.task(tid)) this.feed(tid, 'host', `<event>\n${results.join('\n\n')}\n</event>`, { ...chain, depth: chain.depth + 1 });
+    return null;
+  }
+
+  private reportTask(run: RunRow, e: Extract<RunEvent, { t: 'end' }>, status: string, result: string, chain: Chain): void {
+    const t = this.store.task(run.task_id!), stopped = status === 'stopped';
+    // 이어질 지시가 있으면 그 결과까지 기다렸다가 한 번에 알린다. 사람이 멈춘 작업은 알리되 답을 재촉하지 않는다.
+    if (!t || t.next_prompt || t.status === 'running') return;
+    const mins = Math.round((Date.now() - run.started_at) / 60_000), face = this.store.character(t.character_id)?.name;
+    const report = clip(result, RESULT_CHARS, `\n… [cut; task.read ${t.id} for the full report]`);
+    this.store.addMessage({ project_id: t.project_id, role: 'event', state: stopped ? 3 : 0, meta: { kind: 'task', taskId: t.id, status, hops: chain.hops },
+      body: `task ${t.id} "${t.title}" (${t.label}) ${status} after ${mins || '<1'} min${e.error && e.text ? ` with error: ${e.error}` : ''}${face ? ` (the person sees this worker as ${JSON.stringify(face)})` : ''}\n${report}` });
+    this.emit({ type: 'project', id: t.project_id });
+    this.tick(t.project_id);
+    // 같은 기기·폴더를 기다리던 다른 프로젝트의 작업
+    for (const o of this.store.all<{ project_id: string }>(`SELECT DISTINCT project_id FROM tasks WHERE status='queued' AND project_id<>?`, t.project_id)) queueMicrotask(() => this.pump(o.project_id));
+  }
+
+  private flushTaskText(tid: number, live: Live): void {
+    const text = parseReply(live.text).body;
+    if (text) this.logTask(tid, 'text', text);
+    live.text = '';
+  }
+  private logTask(tid: number, kind: string, body: string): void { this.store.insert('task_log', { task_id: tid, kind, body, created_at: Date.now() }); }
+
+  // ── 프로필 사진 시안
+
+  private draftDir(cid: string): string { return join(dataDir(), 'characters', cid, 'drafts'); }
+  draftFile(cid: string, runId: string): string { return join(this.draftDir(cid), `${runId.replace(/\W/g, '')}.img`); }
+
+  /** 시안 실행의 project_id에는 캐릭터 id가 들어간다. */
+  draw(cid: string, backend: BackendId, deviceId: string, prompt: string): string {
+    if (!IMAGE_BACKENDS.includes(backend)) throw new HttpError(400, '이 백엔드는 이미지를 만들지 못합니다');
+    if (!prompt.trim() || prompt.length > 4_000) throw new HttpError(400, '프롬프트는 1~4000자입니다');
+    if (!this.devices.online(deviceId)) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
+    if (this.store.one(`SELECT 1 FROM runs WHERE project_id=? AND kind='image' AND status='running'`, cid)) throw new HttpError(409, '이미 시안을 만들고 있습니다');
+    const runId = this.begin({ row: { project_id: cid, task_id: null, kind: 'image', backend, model: null, device_id: deviceId, meta: {} }, spec: { backend, mode: 'image', prompt } });
+    this.emit({ type: 'project', id: cid });
+    return runId;
+  }
+
+  private saveDraft(run: RunRow, data: string): void {
+    mkdirSync(this.draftDir(run.project_id), { recursive: true });
+    writeFileSync(this.draftFile(run.project_id, run.id), Buffer.from(data, 'base64'), { mode: 0o600 });
+  }
+
+  drafts(cid: string): { id: string; status: string; error: string | null; backend: string; startedAt: number }[] {
+    return this.store.all<RunRow>(`SELECT * FROM runs WHERE project_id=? AND kind='image' ORDER BY started_at DESC LIMIT 12`, cid)
+      .filter((r) => !r.meta.dropped && (r.status === 'running' || (r.status === 'failed' && Date.now() - r.started_at < 3_600_000) || existsSync(this.draftFile(cid, r.id))))
+      .map((r) => ({ id: r.id, status: r.status, error: r.error, backend: r.backend, startedAt: r.started_at }));
+  }
+  async dropDraft(cid: string, runId: string): Promise<void> {
+    const run = this.store.runRow(runId);
+    if (!run || run.project_id !== cid || run.kind !== 'image') throw new HttpError(404, '없는 시안입니다');
+    if (run.status === 'running') await this.devices.call(run.device_id, 'run.stop', { runId });
+    rmSync(this.draftFile(cid, runId), { force: true });
+    this.store.update('runs', { id: runId }, { meta: { ...run.meta, dropped: true } });
+    this.emit({ type: 'project', id: cid });
+  }
+
+  /** 화면에 보일 대화 상태 */
+  status(p: Project): unknown {
+    const s = this.store.session(p.id), run = this.conversationRun(p.id);
+    const base = { running: run ? { id: run.id, kind: run.kind, startedAt: run.started_at, text: run.kind === 'compact' ? '' : this.liveText(run.id) } : null, waitingForDevice: !this.devices.online(p.device_id), summary: this.store.summary(p.id) };
+    if (!s) return { ...base, session: null };
+    const st = this.state(p, s), next = this.usable(p, s) ? decide(st) : { fresh: true, reason: '백엔드나 모델이 바뀜' };
+    return { ...base, session: { backend: s.backend, model: s.model, turns: s.turns, openedAt: s.opened_at, lastUsedAt: s.last_used_at, tokens: s.context_tokens, openTokens: s.open_tokens, maxContext: st.maxContext,
+      warmUntil: s.last_used_at + st.cache.sureMs, hitChance: hitChance(st.cache, st.idleMs), summarized: st.summarized, next } };
+  }
+}
+
+function brief(a: Action): string {
+  if (a.do === 'aoz') { const p = (a.args ?? {}) as any; return clip(`aoz ${a.run ?? ''} ${p.to ?? p.project ?? p.task ?? p.folder ?? p.device ?? p.name ?? p.path ?? p.command ?? ''}`.trim(), 140); }
+  const v = a.do === 'task.start' ? `${a.folder}: ${a.title ?? ''}` : a.task ?? a.key ?? a.query ?? (Array.isArray(a.keys) ? a.keys.join(', ') : a.from !== undefined ? `${a.from}-${a.to}` : '');
+  return clip(`${a.do} ${v}`.trim(), 140);
+}
