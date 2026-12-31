@@ -1,5 +1,4 @@
 import { EFFORTS } from '../../web/backends.js';
-import { READ_ONLY_SWITCH_DENIED } from '../cli/read-only.ts';
 import type { BackendId, WorkModel } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
 import { HttpError } from '../util.ts';
@@ -46,8 +45,7 @@ export class TaskExecution {
     if (t.status !== 'queued') return null;
     const d = this.devices.get(t.device_id), last = this.last(t.id), resumed = !!last || !!t.native_id;
     const mode = !resumed ? 'first' : canResume(t, last) ? 'effort' : 'locked';
-    const backendBound = this.store.taskReadOnly(t.id);
-    const backends = d?.backends.filter((b) => ((!backendBound && mode === 'first') || b.id === t.backend) && this.registered(t, d, b.id)).map(({ id, label }) => ({ id, label })) ?? [];
+    const backends = d?.backends.filter((b) => (mode === 'first' || b.id === t.backend) && this.registered(t, d, b.id)).map(({ id, label }) => ({ id, label })) ?? [];
     return { mode, revision: this.revision(t.id), online: !!d?.online, backends };
   }
   private async models(t: Task, backend: BackendId): Promise<WorkModel[]> {
@@ -70,7 +68,6 @@ export class TaskExecution {
   }
   async options(id: number, value?: unknown) {
     const before = this.queued(id), backend = value === undefined ? before.t.backend : backendId(value);
-    if (backend !== before.t.backend && this.store.taskReadOnly(id)) throw new HttpError(409, READ_ONLY_SWITCH_DENIED);
     if (before.resumed && backend !== before.t.backend) throw new HttpError(409, '이어 하는 작업은 같은 CLI와 모델에서 effort만 바꿀 수 있습니다');
     const models = await this.models(before.t, backend);
     this.unchanged(id, before);
@@ -92,7 +89,6 @@ export class TaskExecution {
       return v?.trim() || null;
     };
     const backend = args.backend === undefined ? from.backend : backendId(args.backend);
-    if (backend !== from.backend && this.store.taskReadOnly(id)) throw new HttpError(409, READ_ONLY_SWITCH_DENIED);
     const model = args.model === undefined ? backend === from.backend ? from.model : null : opt(args.model, '모델');
     const effort = args.effort === undefined ? backend === from.backend && model === from.model ? from.effort : null : opt(args.effort, 'Effort');
     const to = { backend, model, effort };

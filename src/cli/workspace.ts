@@ -8,13 +8,6 @@ export interface Workspace {
   folderId?: string;
 }
 
-export interface ScopedEdit {
-  workspace: Workspace;
-  paths: string[];
-  /** File identities in the same order; aliases cannot get a second lease under a different spelling. */
-  fileIds: string[];
-}
-
 export const foldPath = (s: string) => s.replaceAll('\\', '/').normalize('NFC').toLowerCase().replace(/\/$/, '');
 export const pathOverlap = (a: string, b: string) => {
   const x = foldPath(a), y = foldPath(b);
@@ -30,6 +23,3 @@ export function workspaceOverlap(a: Partial<Workspace>, b: Partial<Workspace>): 
 }
 
 export const sameWorkspace = (a: Workspace, b: Workspace): boolean => a.folderPath === b.folderPath && a.folderId === b.folderId && a.checkout === b.checkout && a.repo === b.repo && a.repoId === b.repoId && a.gitDir === b.gitDir;
-
-/** The sole exception to an exclusive checkout lease: both writers have device-enforced, disjoint file targets. */
-export const disjointEdits = (a?: ScopedEdit, b?: ScopedEdit): boolean => !!a && !!b && sameWorkspace(a.workspace, b.workspace) && !pathSetsOverlap(a.paths, b.paths) && !a.fileIds.some((id) => b.fileIds.includes(id));

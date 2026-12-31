@@ -1,7 +1,6 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { composePortraitPrompt } from '../../web/prompt.js';
-import { READ_ONLY_SWITCH_DENIED } from '../cli/read-only.ts';
 import { isAccess, type CliId, type PermissionDenial } from '../cli/types.ts';
 import { backendId, type Device, type Folder } from '../device/device.ts';
 import type { HubLink } from '../device/link.ts';
@@ -208,7 +207,6 @@ export class Control {
       alternatives: this.alternatives(t.id) } : undefined;
   }
   private alternatives(tid: number): object | undefined {
-    if (this.p.store.taskReadOnly(tid)) return { note: READ_ONLY_SWITCH_DENIED };
     const { waiting, ready } = this.p.engine.fallback.brief(tid);
     return waiting ? { note: '사용자가 바꾸지 않고 기다리기로 했습니다' } : ready.length ? { available: ready, note: '다른 AI로 바꾸는 것은 사용자가 웹의 작업 화면에서 허용해야 합니다' } : undefined;
   }
@@ -218,13 +216,12 @@ export class Control {
     return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, queuePosition: t.status === 'queued' ? this.p.engine.taskQueue.list(t.project_id).find((q) => q.id === t.id)?.queuePosition : undefined, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t, run?.meta.checkout), updated: new Date(t.updated_at).toISOString() };
   }
   taskMode(t: Pick<Task, 'id' | 'status' | 'device_id' | 'project_id'>, checkout?: unknown) {
-    const { engine, store, devices } = this.p, worktree = engine.worktrees.view(t.id), readOnly = store.taskReadOnly(t.id);
-    const goal = engine.goals.goal(t), { held, retry } = engine.goals.state(t.id);
+    const { engine } = this.p, worktree = engine.worktrees.view(t.id);
+    const goal = engine.goals.goal(t), { held } = engine.goals.state(t.id);
     const scope = engine.worktrees.record(t.id), editPaths = !scope?.requested && scope?.paths.length ? scope.paths : undefined;
-    return { goal, ...(editPaths ? { editPaths, scopedEdit: t.status !== 'queued' && !!engine.goals.lastRun(t.id)?.meta.scopedEdit } : {}), dependencies: engine.dependencies(t), queueWait: engine.taskWait(t), held, retry,
+    return { goal, ...(editPaths ? { editPaths } : {}), dependencies: engine.dependencies(t), queueWait: engine.taskWait(t), held,
       ...(worktree ? { worktree } : {}),
-      ...(t.status !== 'queued' && checkout ? { checkout } : {}),
-      ...(readOnly ? { readOnly, ...(t.status === 'queued' && !devices.online(t.device_id) ? { readOnlyWaiting: '읽기 전용 작업의 실행 기기가 오프라인입니다' } : {}) } : {}) };
+      ...(t.status !== 'queued' && checkout ? { checkout } : {}) };
   }
   queueView(pid: string) {
     return this.p.engine.taskQueue.list(pid).map(({ id, device_id, folder_id, label, title, queuePosition }) => {
@@ -362,7 +359,6 @@ export class Control {
 
   /** 이름 붙은 명령 하나를 돌린다. `aoz`와, 데몬이 돌리는 세션의 aoz 블록이 부른다. */
   async run(asked: string, p: any, by: Caller = { kind: 'cli' }): Promise<unknown> {
-    if (by.kind === 'task' && this.p.store.taskReadOnly(by.task.id)) throw new HttpError(403, '읽기 전용 조사에서는 데몬 명령을 실행할 수 없습니다');
     const name = asked.trim().replace(/^aoz\s+/, '').replace(/\s+/g, ' ');
     if (name === 'help' && by.kind !== 'cli') return sessionHelp(by.kind, p?.command);
     const op = Object.hasOwn(OPS, name) ? OPS[name] : null;
@@ -434,10 +430,10 @@ function dependsOnArg({ depends_on, dependsOn = depends_on }: { depends_on?: unk
     return id;
   }) };
 }
-function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: unknown; read_only?: unknown }): Parameters<Engine['startTask']>[1] {
-  const { depends_on: _, dependsOn: __, read_only, readOnly = read_only, paths, ...rest } = a;
+function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: unknown }): Parameters<Engine['startTask']>[1] {
+  const { depends_on: _, dependsOn: __, paths, ...rest } = a;
   return {
-    ...rest, readOnly,
+    ...rest,
     ...(paths === undefined ? {} : { paths: typeof paths === 'string' ? paths.split(',').map((v) => v.trim()) : paths }),
     ...dependsOnArg(a),
   };
@@ -504,7 +500,7 @@ export const OPS: Record<string, Op> = {
 
   'task list': { open: true, doc: '작업 목록 (최근 30개)', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.store.all<Task>('SELECT * FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 30', c.project(a.project).id) : c.p.store.all<Task>('SELECT * FROM tasks ORDER BY id DESC LIMIT 30')).map((t) => c.taskView(t)) },
   'task show': { open: true, doc: '작업 상태와 결과', args: { task: { doc: '작업 번호', type: 'number', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.taskResult(c.task(a.task).id, a.wait, a.timeout) },
-  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, read_only: { doc: '강제 읽기 전용 조사 (JSON: readOnly). 지원 기기와 OpenRouter 필요', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). Worktree 없이 병렬 파일 수정은 추적된 정확한 기존 파일만' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' } },
+  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). Worktree 작업에 필요하다' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' } },
     run: (c, a, by) => {
       const p = c.project(a.project);
       return c.taskResult(c.p.engine.startTask(p.id, taskStartArgs(a), hopsOf(by), actor(by)), a.wait, a.timeout);

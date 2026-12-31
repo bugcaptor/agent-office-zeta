@@ -1,4 +1,4 @@
-import type { ScopedEdit, Workspace } from './workspace.ts';
+import type { Workspace } from './workspace.ts';
 
 export const CLI_IDS = ['claude', 'codex', 'pi', 'agy'] as const;
 export interface WorkModel { id: string; efforts: string[] }
@@ -55,10 +55,6 @@ export interface RunSpec {
   worktree?: WorktreeSpec;
   /** Device-inspected original checkout; checked again before launch. */
   workspace?: Workspace;
-  /** Only accepted by the versioned file-only run RPC. */
-  scopedEdit?: ScopedEdit;
-  /** Per-task enforced read-only mode, never inferred from prompt text or folder access. */
-  readOnly?: boolean;
   /** chat에서만 쓴다. 폴더가 없을 때 CLI가 돌 디렉터리의 이름. */
   projectId?: string;
   /** 이어 갈 세션. 없으면 새로 연다. */

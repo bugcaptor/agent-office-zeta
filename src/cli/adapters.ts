@@ -1,12 +1,6 @@
-import { clip, HttpError } from '../util.ts';
-import { READ_ONLY_UNSUPPORTED } from './read-only.ts';
+import { clip } from '../util.ts';
 import { ClaudeDenials, claudePermissions } from './claude-permissions.ts';
 import { effectiveAccess, hasTokenCounts, noTokens, type Adapter, type CliId, type LimitWindow, type PermissionDenial, type RunEvent, type RunSpec } from './types.ts';
-
-// Legacy folder-level flags do not certify a CLI for lock-free execution.
-function rejectReadOnlyCli(spec: RunSpec): void {
-  if (spec.readOnly !== undefined && spec.readOnly !== false) throw new HttpError(409, READ_ONLY_UNSUPPORTED);
-}
 
 /** 총괄과 작업자 모두 CLI의 원래 시스템 프롬프트를 그대로 쓰고, AOZ의 안내는 새 세션의 첫 메시지 앞에 싣는다. */
 const inline = (spec: RunSpec): string =>
@@ -23,7 +17,6 @@ const WINDOW_NAMES: Record<string, string> = { five_hour: '5시간', seven_day: 
 const claude: Adapter = {
   id: 'claude', label: 'Claude Code',
   launch(spec, { access, claudePermissionMode, newSession }) {
-    rejectReadOnlyCli(spec);
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     args.push(...(spec.session ? ['--resume', spec.session] : ['--session-id', newSession]));
     if (spec.model) args.push('--model', spec.model);
@@ -96,7 +89,6 @@ const codexEffortFlag = (version?: string | null): boolean => {
 const codex: Adapter = {
   id: 'codex', label: 'Codex',
   launch(spec, { access, version }) {
-    rejectReadOnlyCli(spec);
     const args = ['exec'];
     // No interactive approval or sandbox escalation for a portrait.
     if (spec.mode === 'image') { args.unshift('-a', 'never'); args.push('-s', 'workspace-write', '--ephemeral'); }
@@ -144,7 +136,6 @@ const codex: Adapter = {
 const pi: Adapter = {
   id: 'pi', label: 'Pi',
   launch(spec, { access, newSession }) {
-    rejectReadOnlyCli(spec);
     // --session-id는 이어 갈 세션이 없으면 말없이 빈 세션을 만든다.
     const args = ['-p', '--mode', 'json', ...(spec.session ? ['--session', spec.session] : ['--session-id', newSession])];
     if (spec.model) args.push('--model', spec.model);
@@ -199,7 +190,6 @@ const pi: Adapter = {
 const agy: Adapter = {
   id: 'agy', label: 'Antigravity',
   launch(spec, { access }) {
-    rejectReadOnlyCli(spec);
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
     if (spec.session) args.push('--conversation', spec.session);
     if (spec.model) args.push('--model', spec.model);

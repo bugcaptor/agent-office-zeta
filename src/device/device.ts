@@ -6,14 +6,13 @@ import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { EFFORTS } from '../../web/backends.js';
 import { ADAPTERS } from '../cli/adapters.ts';
 import { track } from '../cli/orphans.ts';
-import { READ_ONLY_PROTOCOL, validateReadOnlyRun } from '../cli/read-only.ts';
 import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
 import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type CliId, type RunEvent, type RunSpec, type WorkModel, type WorktreeResult, type WorktreeSpec } from '../cli/types.ts';
 import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { HealthMonitor, type HealthView } from './health.ts';
 import { LoadMeter } from './load.ts';
-import { checkScopedEdit, defaultCheckout, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
+import { defaultCheckout, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { sameWorkspace } from '../cli/workspace.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
 import { clip, dataDir, errorText, HttpError, id, imageType, log, machineName, VERSION, writeAtomic } from '../util.ts';
@@ -24,7 +23,7 @@ export interface Folder extends FolderPermissions { id: string; name: string; pa
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null; image?: true }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
-export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1; readOnlyTasks?: typeof READ_ONLY_PROTOCOL; update?: UpdateView; health?: HealthView;
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1; update?: UpdateView; health?: HealthView;
   /** 업데이트하려고 새 일을 받지 않는 중. 허브는 알아들었다고 같은 값으로 답한다 */
   holding?: number }
 
@@ -76,7 +75,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, readOnlyTasks: READ_ONLY_PROTOCOL, update: publicUpdate(this.updates?.currentView) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, update: publicUpdate(this.updates?.currentView) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
   }
 
   async detect(): Promise<void> {
@@ -107,24 +106,8 @@ export class Device {
       case 'update.once':
         if (!this.updates?.once) throw new HttpError(409, '이 기기에 일회성 업데이트 시작 경로가 설정되지 않았습니다');
         return { ...await this.updates.once.schedule(p?.sha), detail: null };
-      case 'run.start':
-        if (p?.readOnly !== undefined && p.readOnly !== false) throw new HttpError(400, '읽기 전용 실행에는 run.startReadOnly가 필요합니다');
-        if (p?.scopedEdit !== undefined) throw new HttpError(400, '범위 제한 실행에는 run.startScopedEdit가 필요합니다');
-        return this.start(p);
-      case 'run.startReadOnly':
-        if (p?.readOnly !== true || p.scopedEdit !== undefined || p.workspace !== undefined) throw new HttpError(400, '읽기 전용 실행 사양이 올바르지 않습니다');
-        return this.start(p);
-      case 'run.startScopedEdit': {
-        if (!p?.scopedEdit?.workspace || p.mode !== 'work' || p.backend !== 'openrouter' || p.readOnly !== undefined || p.worktree !== undefined || p.workspace !== undefined)
-          throw new HttpError(400, '범위 제한 실행 사양이 올바르지 않습니다');
-        return this.start(p);
-      }
-      case 'workspace.inspect': {
-        const f = this.folder(p.folderId), workspace = await inspectWorkspace(f.path);
-        if (f.access !== 'work' || p.paths === undefined) return { workspace };
-        try { return { workspace, fileIds: await checkScopedEdit(workspace, p.paths) }; }
-        catch { return { workspace }; }
-      }
+      case 'run.start': return this.start(p);
+      case 'workspace.inspect': return { workspace: await inspectWorkspace(this.folder(p.folderId).path) };
       case 'run.stop': return this.stop(p.runId);
       case 'run.ack': return this.ack(p.runId);
       case 'worktree.inspect': {
@@ -272,12 +255,10 @@ export class Device {
   }
 
   start(spec: RunSpec): null {
-    validateReadOnlyRun(spec);
     if (this.runs.has(spec.runId)) return null; // 재접속으로 두 번 온 요청
     if (spec.mode === 'image' && !this.backends.some((b) => b.id === spec.backend && b.image)) throw new HttpError(409, '이 기기에 선택한 이미지 생성 기능이 없습니다');
     const run: Run = { backend: spec.backend, abort: new AbortController(), events: [], stopped: false, ended: false };
     const folder = spec.mode === 'work' || (spec.mode === 'chat' && spec.folderId) ? this.folder(spec.folderId) : null;
-    if (spec.scopedEdit && folder?.access !== 'work') throw new HttpError(403, '범위 제한 실행에는 원래 work 폴더가 필요합니다');
     if (spec.worktree !== undefined) {
       validateWorktreeSpec(spec.worktree);
       if (!folder || effectiveAccess(folder.access) === 'read') throw new HttpError(403, 'Worktrees require a writable work folder');
@@ -320,20 +301,15 @@ export class Device {
           this.emit(spec.runId, run, { t: 'worktree', worktree: checkout.running });
           folder = { ...authorize(), path: checkout.path };
           if (!checkout.resumed && spec.session) spec = { ...spec, session: undefined };
-        } else if (spec.readOnly !== true) {
+        } else {
           // Use fresh physical identity, including for direct runs from older hubs.
-          const scoped = spec.scopedEdit, expected = scoped?.workspace ?? spec.workspace;
           const workspace = await inspectWorkspace(folder.path).catch(() => undefined);
-          if (expected && (!workspace || !sameWorkspace(workspace, expected))) throw new Error('확인한 작업 폴더나 Git 저장소가 바뀌었습니다');
-          if (scoped) {
-            const files = await checkScopedEdit(workspace!, scoped.paths);
-            if (files.length !== scoped.fileIds?.length || files.some((file, i) => file !== scoped.fileIds[i])) throw new Error('확인한 수정 파일이 바뀌었습니다');
-          }
+          if (spec.workspace && (!workspace || !sameWorkspace(workspace, spec.workspace))) throw new Error('확인한 작업 폴더나 Git 저장소가 바뀌었습니다');
           const registered = this.folder(folder.id);
-          if (registered.path !== folder.path || (scoped && registered.access !== 'work')) throw new Error('작업 폴더·권한이 바뀌었습니다');
+          if (registered.path !== folder.path) throw new Error('작업 폴더가 바뀌었습니다');
           folder = registered;
           if (run.stopped) throw new Error('중단됨');
-          release = this.worktrees.claim({ kind: 'direct', path: folder.path, workspace, scopedEdit: scoped });
+          release = this.worktrees.claim({ kind: 'direct', path: folder.path, workspace });
         }
       }
       if (run.stopped) throw new Error('중단됨');
@@ -372,12 +348,6 @@ export class Device {
 
   private async executeBackend(spec: RunSpec, run: Run, folder: Folder | null): Promise<Extract<RunEvent, { t: 'end' }>> {
     const current = () => {
-      if (spec.readOnly && folder) return { ...this.folder(folder.id), access: 'read' as const };
-      if (spec.scopedEdit && folder) {
-        const registered = this.folder(folder.id);
-        if (registered.access !== 'work' || registered.path !== spec.scopedEdit.workspace.folderPath) throw new Error('수정 범위의 등록 폴더·권한이 바뀌었습니다');
-        return registered;
-      }
       if (!spec.worktree || !folder) return folder;
       const registered = this.folder(folder.id);
       if (effectiveAccess(registered.access) === 'read') throw new Error('Read-only folders cannot use worktrees');
@@ -392,7 +362,7 @@ export class Device {
     if (isApi(backendId(spec.backend))) {
       const workspace = current();
       this.observeCheckout(spec, run, workspace);
-      const r = await runApi(spec, workspace, run.abort.signal, (e) => this.emit(spec.runId, run, e), spec.scopedEdit ? current : undefined);
+      const r = await runApi(spec, workspace, run.abort.signal, (e) => this.emit(spec.runId, run, e));
       return { t: 'end', ok: !run.stopped && !r.error, text: r.text, terminalText: true, error: run.stopped ? '중단됨' : r.error, failure: r.failure };
     }
     const cli = spec.backend as Exclude<BackendId, 'openrouter'>;

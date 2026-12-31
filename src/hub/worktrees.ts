@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { WorktreeResult, WorktreeSpec } from '../cli/types.ts';
-import { disjointEdits, foldPath, pathSetsOverlap, validEditPath, workspaceOverlap, type ScopedEdit, type Workspace } from '../cli/workspace.ts';
+import { foldPath, pathSetsOverlap, validEditPath, workspaceOverlap, type Workspace } from '../cli/workspace.ts';
 import { isWorktreeMax, readConfig, saveConfig, WORKTREE_MAX, type WorktreeOverride } from '../config.ts';
 import { errorText, HttpError } from '../util.ts';
 import type { Devices, DeviceView } from './devices.ts';
@@ -12,10 +12,10 @@ interface Record {
   requested: boolean; paths: string[]; dependsOn: number[]; status: State; reason?: string;
   spec?: WorktreeSpec; workspace?: Workspace; result?: WorktreeResult; resultRun?: string; retryIntegration?: boolean; integratedHead?: string;
 }
-interface Inspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace; fileIds?: string[] }
+interface Inspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace }
 interface Probe { seen: number; result?: Inspection; error?: string }
-interface Claim { folderPath?: string; repo?: string; workspace?: Workspace; scopedEdit?: ScopedEdit }
-export interface WorktreePlan extends Claim { spec?: WorktreeSpec; waiting?: string; checking?: true; /** 설정이나 요청을 바꾸기 전에는 풀리지 않는 대기 */ stuck?: true; readOnly?: true }
+interface Claim { folderPath?: string; repo?: string; workspace?: Workspace }
+export interface WorktreePlan extends Claim { spec?: WorktreeSpec; waiting?: string; checking?: true; /** 설정이나 요청을 바꾸기 전에는 풀리지 않는 대기 */ stuck?: true }
 const INHERIT = { enabled: null, max: null } satisfies WorktreeOverride;
 
 function resourceOverlap(a: Claim, b: Claim) {
@@ -116,15 +116,14 @@ export class Worktrees {
   forget(t: Task) {
     this.probes.delete(`${t.device_id}:${t.folder_id}:worktree.inspect`);
     this.probes.delete(`${t.device_id}:${t.folder_id}:workspace.inspect:${t.id}`);
-    this.probes.delete(`${t.device_id}:${t.folder_id}:workspace.inspect:${t.id}:scoped`);
   }
-  private probe(t: Task, method: 'worktree.inspect' | 'workspace.inspect', paths?: string[]): Probe {
-    const key = `${t.device_id}:${t.folder_id}:${method}${method === 'workspace.inspect' ? `:${t.id}${paths ? ':scoped' : ''}` : ''}`, old = this.probes.get(key);
+  private probe(t: Task, method: 'worktree.inspect' | 'workspace.inspect'): Probe {
+    const key = `${t.device_id}:${t.folder_id}:${method}${method === 'workspace.inspect' ? `:${t.id}` : ''}`, old = this.probes.get(key);
     if (old && (Date.now() - old.seen < (old.error ? 20_000 : 5_000) || (!old.result && !old.error))) return old;
     const p: Probe = { seen: Date.now() };
     for (const [k, v] of this.probes) if ((v.result || v.error) && p.seen - v.seen > 60_000) this.probes.delete(k);
     this.probes.set(key, p);
-    void this.devices.call(t.device_id, method, { folderId: t.folder_id, paths }).then((info: Inspection) => { p.result = info ?? {}; }, (e) => { p.error = errorText(e); }).finally(() => { p.seen = Date.now(); this.wake(); });
+    void this.devices.call(t.device_id, method, { folderId: t.folder_id }).then((info: Inspection) => { p.result = info ?? {}; }, (e) => { p.error = errorText(e); }).finally(() => { p.seen = Date.now(); this.wake(); });
     return p;
   }
   private integrations(): (Claim & { id: number; device_id: string; folder_id: string })[] {
@@ -136,11 +135,10 @@ export class Worktrees {
   }
   private active(): RunRow[] { return this.store.all(`SELECT * FROM runs WHERE kind='task' AND status='running'`); }
   private sameFolder(t: Task, q: Pick<Task, 'device_id' | 'folder_id'>) { return t.device_id === q.device_id && t.folder_id === q.folder_id; }
-  plan(t: Task, device: DeviceView | null, readOnly = false): WorktreePlan {
+  plan(t: Task, device: DeviceView | null): WorktreePlan {
     const f = device?.folders.find((x) => x.id === t.folder_id), folderPath = f?.path;
     const r = this.record(t.id), mayWrite = f?.access === 'work' || f?.access === 'full';
     const base: WorktreePlan = { folderPath };
-    if (readOnly) return { ...base, readOnly: true };
     if (r?.spec) {
       if (!mayWrite || device?.worktrees !== true) return { ...base, waiting: '보존된 Worktree를 실행하려면 원래 쓰기 폴더와 지원 기기가 필요합니다', stuck: true };
       return { ...base, spec: r.spec, repo: r.spec.repo, workspace: r.workspace };
@@ -161,13 +159,10 @@ export class Worktrees {
       return { ...base, repo, workspace: p.result.workspace, spec: { key: `wt-${randomUUID()}`, repo, paths: r.paths } };
     }
     if (device?.workspaceLeases !== 1 || !f) return base;
-    const paths = f.access === 'work' && t.backend === 'openrouter' && r?.paths.length ? r.paths : undefined;
-    const p = this.probe(t, 'workspace.inspect', paths);
+    const p = this.probe(t, 'workspace.inspect');
     if (!p.result && !p.error) return { ...base, waiting: '실행 기기에서 작업 범위 확인 중', checking: true };
     const workspace = p.result?.workspace;
-    if (!workspace?.folderPath) return base; // Old/failed/ambiguous inspection: take an exclusive lease, not a scoped one.
-    const fileIds = p.result?.fileIds;
-    return { ...base, workspace, ...(paths && fileIds?.length === paths.length ? { scopedEdit: { workspace, paths, fileIds } } : {}) };
+    return workspace?.folderPath ? { ...base, workspace } : base;
   }
   noteWait(t: Task, reason: string): boolean {
     const r = this.record(t.id);
@@ -176,7 +171,6 @@ export class Worktrees {
     return true;
   }
   busy(t: Task, p: WorktreePlan): string | undefined {
-    if (p.readOnly) return;
     const active = this.active();
     if (p.spec) {
       const { enabled, max } = this.projectView(t.project_id).effective;
@@ -184,23 +178,19 @@ export class Worktrees {
       if (active.filter((x) => x.project_id === t.project_id && x.meta.worktree).length >= (enabled ? max : 1)) return '프로젝트 Worktree 동시 실행 한도 대기';
     }
     for (const row of active) {
-      if (row.meta.readOnlyEnforced === true) continue;
       const q = row.task_id === null ? null : this.store.task(row.task_id), meta = row.meta;
-      const sameFolder = !!q && this.sameFolder(t, q), local = t.device_id === row.device_id;
-      if (local && disjointEdits(p.scopedEdit, meta.scopedEdit)) continue;
+      const sameFolder = !!q && this.sameFolder(t, q);
       if (!sameFolder && !resourceOverlap(p, meta)) continue;
       if (p.spec && meta.worktree && sameFolder && q?.project_id === t.project_id) {
         const other = meta.worktree as WorktreeSpec;
         if (foldPath(p.spec.repo) === foldPath(other.repo) && !pathSetsOverlap(p.spec.paths, other.paths)) continue;
       }
-      return p.scopedEdit && meta.scopedEdit && local ? '겹치는 수정 경로의 작업 완료 대기' : '원본/공유 Git 저장소의 작업 완료 대기';
+      return '원본/공유 Git 저장소의 작업 완료 대기';
     }
     if (this.integrations().some((i) => this.sameFolder(t, i) || resourceOverlap(p, i))) return 'Git 통합 완료 대기';
     return;
   }
   orderedTogether(a: WorktreePlan, b: WorktreePlan): boolean {
-    if (a.readOnly || b.readOnly) return false;
-    if (disjointEdits(a.scopedEdit, b.scopedEdit)) return false;
     return !a.spec || !b.spec || foldPath(a.spec.repo) !== foldPath(b.spec.repo) || pathSetsOverlap(a.spec.paths, b.spec.paths);
   }
   begin(t: Task, p: WorktreePlan) {
@@ -251,7 +241,7 @@ export class Worktrees {
     const target = { repo: r.spec.repo, folderPath, workspace: r.workspace };
     if (this.active().some((a) => {
       const q = this.store.task(a.task_id!);
-      return a.meta.readOnlyEnforced !== true && ((q && this.sameFolder(t, q)) || resourceOverlap(target, a.meta));
+      return (q && this.sameFolder(t, q)) || resourceOverlap(target, a.meta);
     }) || this.integrations().some((a) => a.id !== t.id && resourceOverlap(target, a))) throw new HttpError(409, '같은 저장소의 실행 또는 통합이 끝난 뒤 다시 시도하세요');
     this.save(t.id, { ...r, status: 'integrating', reason: undefined, retryIntegration: false });
     this.merging.add(t.id);

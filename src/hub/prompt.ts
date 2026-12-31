@@ -12,7 +12,7 @@ export const SMALL_BYTES = 4 * 1024;
 const LATE_BYTES = 32 * 1024;
 const MESSAGE_CHARS = 2_000;
 
-export interface FolderView { label: string; device: string; platform: string; path: string; access: string; online: boolean; note: string; here?: boolean; readOnlyBackend?: string }
+export interface FolderView { label: string; device: string; platform: string; path: string; access: string; online: boolean; note: string; here?: boolean }
 interface WorktreeSettings { effective: { enabled: boolean; max: number } }
 
 /** 세션을 여는 방식의 판. 아래의 고정된 안내나 실행 환경을 바꾸면 올린다. 다르면 요약과 최근 대화를 들고 새로 연다. */
@@ -44,7 +44,7 @@ ${BLOCK}
 \`\`\`
 
 Actions:
-- task.start {folder,title,instructions,as?,backend?,model?,effort?,dependsOn?,worktree?,paths?,readOnly?}: start a worker in a linked folder. It sees only your instructions and the folder, not this conversation, so include everything it needs. If the work calls for a skill, name the skill in the instructions. Leave backend, model and effort out unless the person asked for specific ones.
+- task.start {folder,title,instructions,as?,backend?,model?,effort?,dependsOn?,worktree?,paths?}: start a worker in a linked folder. It sees only your instructions and the folder, not this conversation, so include everything it needs. If the work calls for a skill, name the skill in the instructions. Leave backend, model and effort out unless the person asked for specific ones.
 - task.send {task,text}: further instructions. A running task gets them after its current turn; an ended one continues in the same session. Continue a task the person stopped only when they ask.
 - task.done {task,reason?}: settle a task as done when its result is good enough.
 - task.stop {task}
@@ -58,7 +58,6 @@ Tasks:
 - Tasks in one folder run one after another. dependsOn:[numbers] makes a task wait until those are done.
 - You learn the number of a task you started with your next message. To refer to it earlier in the same block, give it a name of your choice with "as":"<name>" and write dependsOn:["<name>"] or "task":"<name>".
 - For parallel edits in one Git repository, when Worktree is on, use worktree:true with paths:["<repo-relative file or folder>"] that do not overlap. The worker commits to its own branch. When it reports ready, look at the change and integrate it with {"do":"aoz","run":"task integrate","args":{"task":24}}; dependents wait for that.
-- readOnly:true runs beside anything else, on the read-only backend listed for the folder.
 - aoz "task queue", "task move", "task hold", "task resume", "task configure", "task queue-pause" and "task queue-resume" show and control the queue.
 ${COMMON_RULES}
 
@@ -91,7 +90,7 @@ export function systemPrompt(project: Project, folders: FolderView[], memory: Me
 export function settingsBlock(project: Project, folders: FolderView[], policy?: WorktreeSettings): string {
   const rules = project.instructions.trim() ? `<instructions>\n${project.instructions.trim()}\n</instructions>\n` : '';
   if (project.solo) return `<chat>\nThe person sees you as ${JSON.stringify(project.name)}.\n${rules}</chat>`;
-  const list = folders.map((f) => `- ${f.label}: ${f.path} on ${f.device} (${f.platform}), access ${f.access}, ${f.online ? 'online' : 'offline'}${f.here ? ', you are here' : ''}${f.readOnlyBackend ? `, read-only backend: ${f.readOnlyBackend}` : ''}${f.note ? `. ${f.note}` : ''}`).join('\n');
+  const list = folders.map((f) => `- ${f.label}: ${f.path} on ${f.device} (${f.platform}), access ${f.access}, ${f.online ? 'online' : 'offline'}${f.here ? ', you are here' : ''}${f.note ? `. ${f.note}` : ''}`).join('\n');
   return `<project name=${JSON.stringify(project.name)}>\n${rules}<folders>\n${list || '(none linked; tasks cannot run until the person links a folder)'}\n</folders>\n${folders.some((f) => f.here) ? '' : 'You run in a private scratch folder, because no linked folder is on your machine.\n'}Default worker backend: ${project.work_backend}${project.work_model ? `, model ${JSON.stringify(project.work_model)}` : ''}.\n${policy ? `Worktree: ${policy.effective.enabled ? `on, at most ${policy.effective.max} at once` : 'off'}.\n` : ''}</project>`;
 }
 
@@ -216,11 +215,7 @@ ${kept.join('\n')}
 `;
 }
 
-export const READ_ONLY_WORKER = `You are an AOZ read-only investigator. Use only the provided file reading, listing and literal search tools. Read the registered folder's live files; reads may span changes by another task. Do not claim a pinned commit was inspected unless the evidence establishes it. Do not attempt commands, edits, skills, external actions, or daemon commands. Only the task.result block is allowed. Report findings and limits in the text above it.`;
-
 export const TASK_RESULT_GUIDE = `End your final message with a fenced aoz block holding {"do":"task.result","status":"success"} if the goal was achieved, otherwise "partial", "failed" or "stopped", or "review" if someone has to decide. Above it, report truthfully what you did, what you checked and what is left. Leave the block out only when you end the turn with a daemon command whose answer you need first.`;
-
-export const SCOPED_EDIT_WORKER = `You share the original checkout with other workers. Only write the declared existing files. Shell and Git operations are unavailable; do not claim shell checks passed. Read files to verify your own edits and report remaining checks. Leave changes in place, including on interruption; never clean up another task's changes.`;
 
 export const WORKTREE_WORKER = `You work in your own Git worktree on a task branch. Stay in it, edit only the declared scope, and commit your changes to the current branch. Do not switch branches, merge, rebase or push; the host integrates the branch. Leave the worktree clean, without uncommitted or ignored leftovers: put caches, builds and installs that tests need in the separate verification directory. Say in the report which checks you ran on the final commit and their outcome.`;
 

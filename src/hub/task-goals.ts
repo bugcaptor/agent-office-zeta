@@ -11,15 +11,12 @@ export interface Goal {
   /** 총괄이 직접 정한 것. 작업자의 보고로 끝났으면 없다. */
   decision?: { actor: Actor; at: number; reason: string };
 }
-export interface Retry { count: number; nextAt?: number; reason: string; exhausted?: true }
 interface QueueState {
   held?: { actor: Actor; reason: string; at: number };
-  retry?: Retry;
   hostRun?: string;
   /** 저절로 풀리지 않는 대기를 총괄에게 알린 까닭. 같은 까닭으로 다시 알리지 않는다. */
   told?: string;
 }
-export const RETRY_DELAYS = [2_000, 8_000];
 
 /** 작업자가 보고한 결과. 여러 번 적었으면 마지막 것을 쓴다. */
 export function workerOutcome(results: Action[]): Exclude<Outcome, 'integration'> | undefined {

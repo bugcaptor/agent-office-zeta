@@ -36,7 +36,7 @@ async function main() {
     const message = [...prompt.matchAll(/<person message="#\d+">\n([^]*?)\n<\/person>/g)].at(-1)?.[1];
     const actions = (body, list) => finish(`${body}\n\n\`\`\`aoz\n${list.map((a) => JSON.stringify(a)).join('\n')}\n\`\`\``);
     mark('lead', { cwd, args, runId: process.env.AOZ_RUN, prompt });
-    const follow = { 'partial-release': 'Fixture job: release-finished', later: 'Fixture scope recheck', '안전한 조사': 'Fixture read follow-up' };
+    const follow = { 'partial-release': 'Fixture job: release-finished' };
     const decisions = [...prompt.matchAll(/^task (\d+) "([^\n]*)" \([^\n]+?\) (\w+) \(run run_\w+\)/gm)].flatMap(([, task, title, outcome]) =>
       outcome === 'integration' && title === '자동 통합' ? [{ do: 'aoz', run: 'task integrate', args: { task: Number(task) } }]
         : outcome === 'review' && title === 'unclear' ? [{ do: 'task.done', task: Number(task), reason: '실제 결과를 직접 확인함' }]
@@ -72,11 +72,6 @@ async function main() {
   }
   mark(job, { cwd, runId: process.env.AOZ_RUN, session, resumed, prompt });
   if (job === 'hold' || job === 'worker-stop') await gate(job);
-  if (job === 'serial-commit') {
-    assert.equal(readFileSync('left.txt', 'utf8'), 'scoped recover\n');
-    assert.equal(readFileSync('src/right.txt', 'utf8'), 'scoped right\n');
-    git('commit', '-qm', 'Fixture: scoped edits only', '--only', '--', 'left.txt', 'src/right.txt');
-  }
   if (job === 'fail-release') return report('테스트 실패로 릴리스하지 못했습니다.', 'failed');
   if (job === 'partial-release') return report('준비만 끝냈고 검증을 실행하지 않았습니다.', 'partial');
   if (job === 'unclear') return finish('결과 블록 없이 끝난 보고');

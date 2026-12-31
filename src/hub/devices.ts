@@ -1,6 +1,5 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import type { WebSocket } from 'ws';
-import { READ_ONLY_PROTOCOL, READ_ONLY_UPGRADE, validateReadOnlyRun } from '../cli/read-only.ts';
 import type { RunEvent, RunSpec } from '../cli/types.ts';
 import type { Device, DeviceInfo } from '../device/device.ts';
 import { publicHealth } from '../device/health.ts';
@@ -15,7 +14,7 @@ const sanitizeInfo = (info: DeviceInfo): DeviceInfo => ({ ...info, update: publi
 export const PROTOCOL = 1;
 const CALL_TIMEOUT = 30_000;
 const HOLDING = '이 기기는 데몬을 업데이트하려고 새 일을 받지 않습니다. 잠시 뒤 다시 시도하세요';
-const STARTS = new Set(['run.start', 'run.startReadOnly', 'run.startScopedEdit', 'worktree.integrate']);
+const STARTS = new Set(['run.start', 'worktree.integrate']);
 const PAIR_MS = 10 * 60_000;
 
 /** 화면에서 읽어 다른 기기에 넣는 여덟 자리. 한 번만, 10분 동안, 다섯 번 틀릴 때까지 쓴다. */
@@ -85,11 +84,7 @@ export class Devices {
     const remote = this.remotes.get(id);
     if (!remote?.info) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
     if (this.holding(id) && STARTS.has(method)) throw new HttpError(409, HOLDING);
-    if (method === 'run.startReadOnly' || (method === 'run.start' && (params as RunSpec)?.readOnly !== undefined && (params as RunSpec).readOnly !== false)) {
-      if (method !== 'run.startReadOnly' || remote.info.readOnlyTasks !== READ_ONLY_PROTOCOL) throw new HttpError(409, READ_ONLY_UPGRADE);
-      validateReadOnlyRun(params as RunSpec);
-    }
-    if ((method === 'run.startScopedEdit' || method === 'workspace.inspect' || (method === 'run.start' && (params as RunSpec)?.workspace !== undefined)) && remote.info.workspaceLeases !== 1)
+    if ((method === 'workspace.inspect' || (method === 'run.start' && (params as RunSpec)?.workspace !== undefined)) && remote.info.workspaceLeases !== 1)
       throw new HttpError(409, '작업 범위를 확인하려면 실행 기기의 AOZ를 업데이트하세요');
     if (method === 'run.start' && (params as RunSpec)?.worktree !== undefined && remote.info.worktrees !== true)
       throw new HttpError(409, 'Worktree를 사용하려면 실행 기기의 AOZ를 업데이트하세요');

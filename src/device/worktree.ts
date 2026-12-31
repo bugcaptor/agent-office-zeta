@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inheritedGitRedirect, which } from '../cli/process.ts';
 import type { DefaultCheckout, WorktreeResult, WorktreeSpec } from '../cli/types.ts';
-import { disjointEdits, pathOverlap, validEditPath, workspaceOverlap, type ScopedEdit, type Workspace } from '../cli/workspace.ts';
+import { pathOverlap, validEditPath, workspaceOverlap, type Workspace } from '../cli/workspace.ts';
 import { clip, errorText, writeAtomic } from '../util.ts';
 
 interface Repo { root: string; common: string; gitDir: string }
@@ -30,7 +30,7 @@ export interface WorktreeCheckout {
   finish(accept?: () => void): Promise<WorktreeResult>;
   fail(reason: string): WorktreeResult;
 }
-interface Lease { kind: 'direct' | 'worktree' | 'integration'; path: string; repo?: string; key?: string; workspace?: Workspace; scopedEdit?: ScopedEdit }
+interface Lease { kind: 'direct' | 'worktree' | 'integration'; path: string; repo?: string; key?: string; workspace?: Workspace }
 
 const KEY = /^wt-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -130,13 +130,9 @@ function privateDir(path: string): string {
   if (!lstatSync(path).isDirectory() || realpathSync(path) !== path) throw new Error('Unsafe worktree storage directory');
   return path;
 }
-function expectedPath(path: unknown): path is string {
-  return typeof path === 'string' && path.length > 0 && !/[\\:\x00-\x1f\x7f]/.test(path) &&
-    path.split('/').every((part) => part !== '' && !/[. ]$/.test(part) && !/^\.(?:git|worktrees)$/i.test(part));
-}
 export function validateWorktreeSpec(spec: WorktreeSpec): void {
   if (!spec || typeof spec.key !== 'string' || !KEY.test(spec.key) || typeof spec.repo !== 'string' || !isAbsolute(spec.repo) ||
-      !Array.isArray(spec.paths) || !spec.paths.length || spec.paths.length > 40 || !spec.paths.every((p) => expectedPath(p) && p.length <= 500)) throw new Error('Invalid worktree specification');
+      !Array.isArray(spec.paths) || !spec.paths.length || spec.paths.length > 40 || !spec.paths.every(validEditPath)) throw new Error('Invalid worktree specification');
 }
 
 /** The common directory is available for overlap detection even for linked, bare and nested registrations. */
@@ -172,40 +168,6 @@ export async function inspectWorkspace(path: string): Promise<Workspace> {
   plainGitFile(gitDir, 'index'); // A linked/special index is not an independent writer.
   plainGitFile(gitDir, 'HEAD');
   return { folderPath, folderId, checkout, gitDir, repo, repoId: physicalId(lstatSync(repo, { bigint: true })) };
-}
-
-/** Never reserve Git metadata, directory trees, symlinks, hard links or new/untracked files as shared edits. */
-export function scopedFile(root: string, path: string) {
-  if (!validEditPath(path) || /[<>"|?*~]/.test(path) || realpathSync(root) !== root) throw new Error('확인된 수정 경로가 아닙니다');
-  let at = root;
-  const git = lstatSync(join(root, '.git'), { bigint: true });
-  if (!git.isDirectory()) throw new Error('Git 원본 폴더가 바뀌었습니다');
-  const parts = path.split('/');
-  for (const [i, part] of parts.entries()) {
-    if (/^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:[. ]|$)/i.test(part)) throw new Error('예약된 파일 이름입니다');
-    at = join(at, part);
-    const entry = lstatSync(at, { bigint: true });
-    if (i + 1 === parts.length) {
-      if (!entry.isFile() || entry.nlink !== 1n || realpathSync(at) !== at) throw new Error('링크나 별칭이 없는 일반 파일만 병렬로 수정할 수 있습니다');
-      return { at, entry, id: physicalId(entry) };
-    }
-    if (!entry.isDirectory() || (entry.dev === git.dev && entry.ino === git.ino)) throw new Error('링크 또는 Git 메타데이터 디렉터리를 수정할 수 없습니다');
-  }
-  throw new Error('확인된 수정 경로가 아닙니다');
-}
-
-export async function checkScopedEdit(workspace: Workspace, paths: string[]): Promise<string[]> {
-  const { folderPath, checkout, repo } = workspace;
-  if (!repo || checkout !== folderPath || !Array.isArray(paths) || !paths.length || paths.length > 40 || !paths.every(validEditPath))
-    throw new Error('병렬 파일 수정에는 Git 원본 루트와 정확한 파일 경로가 필요합니다');
-  const root = await primary(folderPath, repo);
-  const tracked = new Set(records(await git(folderPath, '--literal-pathspecs', 'ls-files', '--stage', '-z', '--', ...paths))
-    .filter((row) => /^100(?:644|755) [0-9a-f]+ 0\t/.test(row)).map((row) => row.slice(row.indexOf('\t') + 1)));
-  if (INSIDE_OPERATIONS.some((name) => stat(join(root.gitDir, name)))) throw new Error('진행 중인 Git 작업이 있습니다');
-  return paths.map((path) => {
-    if (!tracked.has(path)) throw new Error('Git에 추적되는 정확한 기존 파일만 병렬로 수정할 수 있습니다');
-    return scopedFile(folderPath, path).id;
-  });
 }
 
 async function primary(path: string, common: string): Promise<Repo> {
@@ -354,7 +316,7 @@ async function diffPaths(repo: Repo, from: string, to: string): Promise<string[]
 }
 async function changed(repo: Repo, from: string, to: string, paths: string[]): Promise<string[]> {
   const files = await diffPaths(repo, from, to);
-  const outside = files.find((file) => !expectedPath(file) || !paths.some((scope) => file === scope || file.startsWith(`${scope}/`)));
+  const outside = files.find((file) => !validEditPath(file) || !paths.some((scope) => file === scope || file.startsWith(`${scope}/`)));
   if (outside) throw new Error(`Changed path is outside the expected scope: ${outside}`);
   const changedSet = new Set(files);
   for (const row of records(await tree(repo, to))) {
@@ -389,7 +351,6 @@ export class DeviceWorktrees {
     for (const active of this.leases) {
       if (lease.key && active.key === lease.key) throw new Error('This worktree already has an active operation on the device');
       if (entry.kind === 'worktree' && active.kind === 'worktree') continue; // Existing Worktree allocation policy is enforced by the hub.
-      if (disjointEdits(entry.scopedEdit, active.scopedEdit)) continue;
       if (!entry.workspace || !active.workspace || pathOverlap(path, active.path) || workspaceOverlap(entry.workspace, active.workspace))
         throw new Error('The repository is busy with another device run or integration');
     }

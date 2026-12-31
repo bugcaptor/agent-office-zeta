@@ -1,7 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { READ_ONLY_BACKEND, READ_ONLY_PROTOCOL, READ_ONLY_UNSUPPORTED, READ_ONLY_UPGRADE } from '../cli/read-only.ts';
 import { noTokens, type BackendId, type RunEvent, type RunSpec, type Tokens } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
 import { unwell } from '../device/health.ts';
@@ -16,11 +15,11 @@ import { pickFace } from './characters.ts';
 import { Fallback, type Origin } from './fallback.ts';
 import { broken, windowIn } from './failure.ts';
 import { Memory } from './memory.ts';
-import { COMPACT_REQUEST, earlierWork, opening, READ_ONLY_WORKER, readMessages, renderMessage, SESSION_ENV, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, TASK_RESULT_GUIDE, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, SCOPED_EDIT_WORKER, type FolderView } from './prompt.ts';
+import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, SESSION_ENV, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, TASK_RESULT_GUIDE, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, type FolderView } from './prompt.ts';
 import { Quota } from './quota.ts';
 import { TaskExecution } from './task-execution.ts';
 import { TaskQueue } from './task-queue.ts';
-import { RETRY_DELAYS, TaskGoals, workerOutcome, type Actor, type Goal } from './task-goals.ts';
+import { TaskGoals, workerOutcome, type Actor, type Goal } from './task-goals.ts';
 import type { Message, Project, RunKind, RunRow, Session, Store, Task } from './store.ts';
 import { Worktrees, type WorktreeInput, type WorktreePlan } from './worktrees.ts';
 
@@ -80,7 +79,6 @@ export class Engine {
   /** 모델의 문맥 한도 */
   private windows = new Map<string, number | null>();
   private timer: NodeJS.Timeout | null = null;
-  private retryTimer: NodeJS.Timeout | null = null;
   private waitReasons = new Map<number, string>();
   /** 기기가 없는 사이에 끝난 것으로 적은 실행. 다시 붙은 기기에서 정말 멈출 때까지 그 기기에 새 일을 주지 않는다. */
   private leftovers = new Map<string, string>();
@@ -150,22 +148,19 @@ export class Engine {
       // Retry lost/timed-out Git probes without requiring a new chat turn.
       for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT t.project_id FROM tasks t JOIN task_log l ON l.task_id=t.id AND l.kind='worktree' WHERE t.status='queued'`)) this.pump(p.project_id);
     }, 20_000);
-    this.scheduleRetries();
   }
   admitUpdate(): void {
     const resume = this.admitLocal;
     this.admitLocal = null;
     this.paused = false;
     resume?.();
-    this.scheduleRetries();
   }
-  stop(): void { if (this.timer) clearInterval(this.timer); if (this.retryTimer) clearTimeout(this.retryTimer); }
+  stop(): void { if (this.timer) clearInterval(this.timer); }
   pause(): void { this.suspendAssignments(); this.stop(); }
   suspendAssignments(): void { this.paused = true; }
   resumeAssignments(): void {
     this.paused = false;
     this.assignAll();
-    this.scheduleRetries();
   }
   private assignAll(): void { for (const { id } of this.store.all<{ id: string }>('SELECT id FROM projects WHERE archived=0')) { this.tick(id); this.pump(id); } }
 
@@ -217,7 +212,7 @@ export class Engine {
     return this.store.folders(projectId).map((f) => {
       const d = this.devices.get(f.device_id), dir = d?.folders.find((x) => x.id === f.folder_id);
       return { label: f.label, device: d?.name ?? '(없는 기기)', platform: d?.platform ?? '?', path: dir?.path ?? '(등록 해제된 폴더)', access: dir?.access ?? 'none', online: !!d?.online, note: f.note,
-        here: f.device_id === project?.device_id && f.folder_id === here, readOnlyBackend: dir && d?.online && d.readOnlyTasks === READ_ONLY_PROTOCOL && d.backends.some((b) => b.ready && b.id === READ_ONLY_BACKEND) ? READ_ONLY_BACKEND : undefined };
+        here: f.device_id === project?.device_id && f.folder_id === here };
     });
   }
 
@@ -367,11 +362,11 @@ export class Engine {
   private launchRun(runId: string, pid: string, deviceId: string, spec: Omit<RunSpec, 'runId'>): void {
     this.live.set(runId, { seq: 0, text: '' });
     this.emit({ type: 'usage', projectId: pid });
-    this.devices.call(deviceId, spec.readOnly ? 'run.startReadOnly' : spec.scopedEdit ? 'run.startScopedEdit' : 'run.start', { ...spec, runId }).catch((e) => {
+    this.devices.call(deviceId, 'run.start', { ...spec, runId }).catch((e) => {
       // 연결이 막 끊겼다면 기기가 받았을 수도 있다. 다시 붙으면 replay가 가려 준다.
       if (this.devices.online(deviceId)) {
         if (e.status === 504 || e.status === 503) this.devices.replay(deviceId, runId, this.live.get(runId)?.seq ?? 0);
-        else this.onEvent(runId, (this.live.get(runId)?.seq ?? 0) + 1, { t: 'end', ok: false, text: '', error: errorText(e), ...(e.status === 403 || spec.readOnly ? { blocked: true } : {}) });
+        else this.onEvent(runId, (this.live.get(runId)?.seq ?? 0) + 1, { t: 'end', ok: false, text: '', error: errorText(e), ...(e.status === 403 ? { blocked: true } : {}) });
       }
     });
   }
@@ -528,7 +523,7 @@ export class Engine {
       if (!body && !actions.length && !errors.length && !summary) e = { ...e, ok: false, error: '빈 답을 받았습니다' };
     }
     // A writer may have changed the checkout or index. Don't dispatch against probes from before its exit.
-    if (run.kind === 'task' && run.meta.readOnlyEnforced !== true && !run.meta.scopedEdit) this.worktrees.reset(run.device_id);
+    if (run.kind === 'task') this.worktrees.reset(run.device_id);
     const endRun = (current: RunRow) => this.store.update('runs', { id: current.id }, { status: e.ok ? 'done' : 'failed', ended_at: Date.now(), error: e.error, seq: live.seq,
       ...(e.permissionDenials?.length ? { meta: { ...current.meta, permissionDenials: e.permissionDenials } } : {}) });
     if (run.task_id !== null) {
@@ -554,7 +549,7 @@ export class Engine {
     this.tick(run.project_id);
     this.pump(run.project_id);
     if (run.kind === 'task' || run.kind === 'image') { this.quota.ended(this.store.runRow(run.id)!); this.wake(); }
-    if (run.kind === 'task') { this.scheduleRetries(); queueMicrotask(() => this.pumpAll()); }
+    if (run.kind === 'task') queueMicrotask(() => this.pumpAll());
   }
 
   /** 실행에 실어 둔 설정과 기억의 표시. 끝난 뒤에는 세션이 들고 있어 실행에는 필요 없다. */
@@ -718,7 +713,7 @@ export class Engine {
       case 'task.stop': this.settle(this.stopTask(this.ownTask(pid, a.task), lead).catch((e) => log('작업 중단 실패:', errorText(e)))); return null;
       case 'task.read': {
         const t = this.ownTask(pid, a.task), goal = this.goals.goal(t);
-        return `[${goal?.outcome ?? t.status}${this.store.taskReadOnly(t.id) ? ', read-only' : ''}] ${clip([this.taskWait(t) ?? goal?.reason, goal?.decision?.reason, t.result].filter(Boolean).join('\n') || '(no report yet)', 16_000, '… [cut]')}`;
+        return `[${goal?.outcome ?? t.status}] ${clip([this.taskWait(t) ?? goal?.reason, goal?.decision?.reason, t.result].filter(Boolean).join('\n') || '(no report yet)', 16_000, '… [cut]')}`;
       }
       case 'memory.save': case 'memory.forget': this.memoryAction(pid, a); return null;
       case 'memory.read': {
@@ -772,8 +767,7 @@ export class Engine {
     if (!String(a.instructions ?? '').trim()) throw new HttpError(400, 'instructions are empty');
     const backend: BackendId = a.backend ? backendId(a.backend) : p.work_backend, base = this.fallback.brain(p, backend), named = a.model ?? null;
     const model = named ?? base.model, effort = a.effort ?? (named === null ? base.effort : backend === p.work_backend ? p.work_effort : null);
-    if (a.readOnly !== undefined && typeof a.readOnly !== 'boolean') throw new HttpError(400, 'readOnly는 true/false이어야 합니다');
-    if (a.readOnly && (a.worktree === true || a.paths !== undefined)) throw new HttpError(400, '읽기 전용 작업에는 Worktree나 수정 경로를 지정할 수 없습니다');
+    if (a.readOnly) throw new HttpError(400, 'readOnly는 없어졌습니다. 읽기만 하게 하려면 access가 read인 폴더에 맡기세요');
     const worktree = this.worktrees.prepare(pid, a);
     const tid = this.store.tx(() => {
       const tid = this.store.insert('tasks', {
@@ -783,7 +777,6 @@ export class Engine {
       this.logTask(tid, 'origin', JSON.stringify({ backend, model, effort, explicit: !!(a.backend || a.model), preset: named === null && base.preset } satisfies Origin));
       if (worktree) this.worktrees.save(tid, worktree);
       this.goals.audit(tid, actor, '등록');
-      if (a.readOnly === true) this.logTask(tid, 'read-only', 'true');
       this.logTask(tid, 'user', String(a.instructions));
       this.setTaskChain(tid, { ...START, hops });
       return tid;
@@ -830,14 +823,12 @@ export class Engine {
   }
   private fed(t: Task): void {
     this.pump(t.project_id);
-    this.scheduleRetries();
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
   }
   setQueuePause(paused: boolean, actor: Actor) {
     const state = this.store.tx(() => this.goals.pause().paused === paused ? this.goals.pause() : this.goals.setPause(paused, actor));
     this.emit({ type: 'task-queue' });
     if (!paused) this.pumpAll();
-    this.scheduleRetries();
     return state;
   }
   holdTask(t: Task, reason: unknown, actor: Actor) {
@@ -850,7 +841,6 @@ export class Engine {
       this.goals.audit(t.id, actor, `보류: ${text}`);
     });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
-    this.scheduleRetries();
   }
   /** 보류를 푼다. 지시를 함께 주거나 전하지 못한 지시가 남아 있으면 이어서 실행한다. */
   resumeTask(t: Task, input: unknown, actor: Actor, hops = 0) {
@@ -905,7 +895,6 @@ export class Engine {
     this.fallback.done(t.id);
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
     this.pumpAll();
-    this.scheduleRetries();
     if (run) await this.stopRun(run);
   }
 
@@ -991,7 +980,6 @@ export class Engine {
     if (this.goals.pause().paused) return '허브 전체 대기열 일시정지';
     const pending = this.dependencies(t).filter((d) => !d.ok);
     if (pending.length) return `선행 작업 완료 대기: ${pending.map((d) => `#${d.id}`).join(', ')}`;
-    if (state.retry?.nextAt && state.retry.nextAt > Date.now()) return state.retry.reason;
   }
   taskWait(t: Pick<Task, 'id' | 'project_id' | 'device_id' | 'status'>) {
     if (t.status !== 'queued') return;
@@ -1003,21 +991,6 @@ export class Engine {
     this.waitReasons.set(t.id, reason);
     if (changed) this.emit({ type: 'task', projectId: t.project_id, id: t.id });
   }
-  private scheduleRetries() {
-    if (this.retryTimer) clearTimeout(this.retryTimer);
-    this.retryTimer = null;
-    if (this.paused || this.goals.pause().paused) return;
-    const now = Date.now();
-    const next = `CASE WHEN l.kind='queue-state' AND json_valid(l.body) THEN json_extract(l.body,'$.retry.nextAt') END`;
-    const waiting = `FROM tasks t JOIN task_log l ON l.task_id=t.id AND l.kind='queue-state'
-      WHERE t.status='queued' AND CASE WHEN l.kind='queue-state' AND json_valid(l.body) THEN json_extract(l.body,'$.held') IS NULL END`;
-    // Process already-due retries before replacing their wakeup. Offline or otherwise
-    // gated tasks stay queued and will be checked by their ordinary wake trigger.
-    for (const { project_id } of this.store.all<{ project_id: string }>(`SELECT DISTINCT t.project_id ${waiting} AND (${next})<=?`, now)) this.pump(project_id);
-    const row = this.store.one<{ at: number | null }>(`SELECT min(${next}) AS at ${waiting} AND (${next})>?`, now);
-    if (row?.at) this.retryTimer = setTimeout(() => this.scheduleRetries(), Math.max(1, row.at - Date.now())).unref();
-  }
-
   private linkedTask(t: Task, exactLabel = true): boolean {
     const p = this.store.project(t.project_id);
     return !!p && !p.archived && this.store.folders(t.project_id).some((f) => (!exactLabel || f.label === t.label) && f.device_id === t.device_id && f.folder_id === t.folder_id);
@@ -1057,16 +1030,8 @@ export class Engine {
       }
       if (!this.accepts(queued.device_id)) continue;
       const device = this.devices.get(queued.device_id), access = device?.folders.find((f) => f.id === queued.folder_id)?.access;
-      const readOnly = this.store.taskReadOnly(tid);
-      if (readOnly) {
-        const isolation = this.worktrees.record(tid);
-        const reason = !access || !this.linkedTask(queued) ? '읽기 전용 작업의 등록 폴더 또는 프로젝트 연결을 확인할 수 없습니다' :
-          isolation?.requested || isolation?.spec ? '읽기 전용 작업은 Worktree와 함께 실행할 수 없습니다' :
-          device?.readOnlyTasks !== READ_ONLY_PROTOCOL ? READ_ONLY_UPGRADE : queued.backend !== READ_ONLY_BACKEND ? READ_ONLY_UNSUPPORTED :
-          !queued.model?.trim() ? '읽기 전용 OpenRouter 작업에는 모델이 필요합니다' :
-          !device.backends.some((b) => b.id === queued.backend && b.ready) ? '실행 기기에서 읽기 전용 OpenRouter를 사용할 수 없습니다' : undefined;
-        if (reason) { this.blockDispatch(queued, reason); continue; }
-      }
+      // 0.5.1까지의 읽기 전용 작업. 쓰기 권한으로 넓혀 실행하지 않는다.
+      if (this.store.taskReadOnly(tid)) { this.blockDispatch(queued, '읽기 전용 작업은 더 이상 지원하지 않습니다. 필요하면 새 작업으로 맡기세요'); continue; }
       if (!this.linkedTask(queued, false) || !access) { stuck.set(tid, 'its folder is not registered or not linked to this project'); this.noteWait(queued, '등록 폴더·권한 또는 프로젝트 연결 확인 대기'); continue; }
       const ill = unwell(device, queued.backend);
       if (ill) {
@@ -1078,7 +1043,7 @@ export class Engine {
         continue;
       }
       const lane = JSON.stringify([queued.device_id, queued.folder_id]), request = this.worktrees.record(tid);
-      const isolation = request?.requested || request?.spec ? this.worktrees.plan(queued, device, readOnly) : undefined;
+      const isolation = request?.requested || request?.spec ? this.worktrees.plan(queued, device) : undefined;
       // Keep explicit isolation policy/probe gates ahead of quota and transfer decisions.
       if (isolation?.waiting) {
         if (isolation.checking) checking.add(lane); else if (isolation.stuck) stuck.set(tid, isolation.waiting);
@@ -1087,23 +1052,23 @@ export class Engine {
         this.noteWait(queued, isolation.waiting);
         continue;
       }
-      if (!readOnly && !this.fallback.vet(queued)) { this.noteWait(queued, '실행 기기의 모델 확인 중'); continue; }
+      if (!this.fallback.vet(queued)) { this.noteWait(queued, '실행 기기의 모델 확인 중'); continue; }
       let t = this.store.task(tid)!;
       const state = this.quota.check(t);
       if (state === 'ask') { this.noteWait(t, '구독 사용량 확인 중'); continue; }
-      const to = state === 'wait' && !readOnly ? this.fallback.consider(t) : null;
+      const to = state === 'wait' ? this.fallback.consider(t) : null;
       if (state === 'wait' && !to) continue;
       // Only after authorization select a plan for the actual backend, without yet changing the task's execution settings.
-      const plan = isolation ?? this.worktrees.plan(to ? { ...t, backend: to.backend } : t, device, readOnly);
+      const plan = isolation ?? this.worktrees.plan(to ? { ...t, backend: to.backend } : t, device);
       if (plan.checking) checking.add(lane);
       const preceding = earlier.get(lane) ?? [];
-      const blocked = !readOnly && checking.has(lane) ? '앞선 작업의 작업 범위 확인 중' :
+      const blocked = checking.has(lane) ? '앞선 작업의 작업 범위 확인 중' :
         preceding.some((a) => this.worktrees.orderedTogether(a, plan)) ? '충돌하는 앞선 대기 작업 완료 대기' : this.worktrees.busy(t, plan);
       const hold = plan.waiting ?? blocked;
       if (hold) {
         if (state === 'go') this.quota.lapse(tid);
         // A ready writer blocked by a lease must not be starved by later conflicting work in its lane.
-        if (!plan.waiting && blocked && !readOnly) earlier.set(lane, [...preceding, plan]);
+        if (!plan.waiting && blocked) earlier.set(lane, [...preceding, plan]);
         this.worktrees.noteWait(t, hold);
         this.noteWait(t, hold);
         continue;
@@ -1115,7 +1080,7 @@ export class Engine {
       const spec = this.store.tx((): Omit<RunSpec, 'runId'> | null => {
         const now = this.store.task(t.id);
         if (now?.status !== 'queued' || !now.next_prompt || now.backend !== t.backend || now.model !== t.model || now.effort !== t.effort ||
-          this.store.taskConfig(t.id)?.id !== config?.id || this.paused || this.taskGate(now) || !this.linkedTask(now, readOnly) || !this.devices.accepts(now.device_id) ||
+          this.store.taskConfig(t.id)?.id !== config?.id || this.paused || this.taskGate(now) || !this.linkedTask(now, false) || !this.devices.accepts(now.device_id) ||
           this.worktrees.busy(now, plan) || this.store.one(`SELECT 1 FROM runs WHERE task_id=? AND status='running'`, t.id)) return null;
         const last = this.goals.lastRun(t.id), taskState = this.goals.state(t.id);
         const { rows: inbox, missed } = this.goals.takeInbox(t.id, last?.meta.inboxThrough ?? 0);
@@ -1126,17 +1091,17 @@ export class Engine {
         const edit = config && JSON.parse(config.body);
         const preserveSession = !!now.native_id && edit?.resumed === true && edit.to.backend === now.backend && edit.to.model === now.model;
         this.store.update('tasks', { id: t.id, status: 'queued' }, { status: 'running', next_prompt: null, updated_at: Date.now() });
-        this.goals.save(t.id, { ...taskState, hostRun: undefined, told: undefined, retry: taskState.retry && { ...taskState.retry, nextAt: undefined } });
+        this.goals.save(t.id, { ...taskState, hostRun: undefined, told: undefined });
         this.worktrees.begin(now, plan);
         this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
-          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: { ...chain, hops: Math.max(chain.hops, ...inbox.map((m) => m.hops)) }, inboxThrough, given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, repo: plan.repo, folderPath: plan.folderPath, workspace: plan.workspace, scopedEdit: plan.scopedEdit, ...(readOnly ? { readOnlyEnforced: true } : {}) } });
+          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: { ...chain, hops: Math.max(chain.hops, ...inbox.map((m) => m.hops)) }, inboxThrough, given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, repo: plan.repo, folderPath: plan.folderPath, workspace: plan.workspace } });
         this.setTaskChain(t.id);
-        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, worktree: plan.spec, ...(plan.scopedEdit ? { scopedEdit: plan.scopedEdit } : plan.workspace && !plan.spec ? { workspace: plan.workspace } : {}), ...(readOnly ? { readOnly: true } : {}), system: readOnly ? READ_ONLY_WORKER : plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : plan.scopedEdit ? `${WORKER_PREFACE}\n\n${SCOPED_EDIT_WORKER}` : WORKER_PREFACE,
-          prompt: `${TASK_RESULT_GUIDE}\n\n${paths?.length ? `Expected edit scope (repo-relative): ${JSON.stringify(paths)}\n\n` : ''}${now.native_id && (plan.spec || plan.scopedEdit) ? `${plan.spec ? WORKTREE_WORKER : SCOPED_EDIT_WORKER}\n\n` : ''}${now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}`}${events ? `\n\nMessages from other sessions:\n${events}` : ''}` };
+        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, worktree: plan.spec, ...(plan.workspace && !plan.spec ? { workspace: plan.workspace } : {}), system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
+          prompt: `${TASK_RESULT_GUIDE}\n\n${paths?.length ? `Expected edit scope (repo-relative): ${JSON.stringify(paths)}\n\n` : ''}${now.native_id && plan.spec ? `${WORKTREE_WORKER}\n\n` : ''}${now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}`}${events ? `\n\nMessages from other sessions:\n${events}` : ''}` };
       });
       if (!spec) continue;
       this.waitReasons.delete(t.id);
-      if (!readOnly) this.worktrees.forget(t);
+      this.worktrees.forget(t);
       this.launchRun(runId, pid, t.device_id, spec);
       this.fallback.done(t.id);
       this.quota.clear(t.id);
@@ -1172,27 +1137,16 @@ export class Engine {
     const usableSession = run.native_id || t.native_id, broken = !runOk && this.brokenSession(run, e.error);
     const empty = !reply.body && !streamed && !reply.actions.length && !reply.errors.length;
     const temporary = !stopped && !e.blocked && (e.failure === 'transient' || (runOk && empty));
-    const retryReason = e.failure === 'transient' ? '일시 공급자 연결 장애' : '빈 응답';
-    const safeRetry = temporary && empty && run.meta.readOnlyEnforced === true && !broken && !!run.meta.given && !t.next_prompt;
-    const attempts = state.retry?.count ?? 0, retryDelay = RETRY_DELAYS[attempts];
     const chain: Chain = run.meta.chain ?? START;
-    if (safeRetry && retryDelay !== undefined) {
-      this.goals.save(t.id, { ...state, retry: { count: attempts + 1, nextAt: Date.now() + retryDelay, reason: retryReason } });
-      this.goals.audit(t.id, 'scheduler', `자동 재대기 ${attempts + 1}/${RETRY_DELAYS.length}: ${retryReason}`, run.id);
-      this.setTaskChain(t.id, chain);
-      this.store.update('tasks', { id: t.id }, { status: 'queued', native_id: usableSession, next_prompt: run.meta.given, updated_at: Date.now() });
-      return;
-    }
     // Host commands can request an in-run lookup continuation, but are not a completion signal.
-    const host = runOk && !stopped && !run.meta.readOnlyEnforced && !results.length && actions.length > 0;
+    const host = runOk && !stopped && !results.length && actions.length > 0;
     const result = reply.body || streamed || e.error || '';
     let goal: Goal = { outcome: 'review', runId: run.id };
     if (stopped) goal = { ...goal, outcome: 'stopped', reason: halted ? '중단했습니다' : '작업자가 중단을 보고했습니다' };
     else if (cut) goal.reason = `실행이 끊겼습니다: ${e.error ?? '기기와의 연결'}`;
     else if (e.blocked || e.failure === 'permission') goal.reason = `권한 때문에 멈췄습니다: ${e.error ?? '도구 권한 거부'}`;
     else if (e.failure === 'subscription') goal.reason = '공급자의 구독이나 결제 한도에 걸렸습니다';
-    else if (safeRetry) goal.reason = `자동 재시도 한도(${RETRY_DELAYS.length}회) 초과: ${retryReason}`;
-    else if (temporary) goal.reason = `${retryReason} — 자동으로 지시를 반복하지 않았습니다`;
+    else if (temporary) goal.reason = `${e.failure === 'transient' ? '일시 공급자 연결 장애' : '빈 응답'} — 자동으로 지시를 반복하지 않았습니다`;
     else if (!runOk) goal = { ...goal, outcome: 'failed', reason: broken ? '기존 세션을 이어 갈 수 없어, 다시 지시하면 새 세션으로 엽니다' : e.error || '실행 실패' };
     else if (claim) goal = { ...goal, outcome: claim, reason: { success: undefined, partial: '작업자가 부분 완료를 보고했습니다', failed: '작업자가 실패를 보고했습니다', review: '작업자가 확인을 요청했습니다' }[claim as Exclude<typeof claim, 'stopped'>] };
     else goal.reason = host ? '데몬 명령의 결과를 기다립니다' : '작업자가 결과를 분명히 보고하지 않았습니다';
@@ -1204,7 +1158,7 @@ export class Engine {
     const again = !!t.next_prompt && runOk && !stopped && !host;
     if (again) this.worktrees.beforeFeed({ ...t, status: 'blocked' });
     this.goals.setGoal(t.id, goal);
-    this.goals.save(t.id, { ...state, hostRun: host ? run.id : undefined, retry: safeRetry ? { count: attempts, reason: retryReason, exhausted: true } : state.retry });
+    this.goals.save(t.id, { ...state, hostRun: host ? run.id : undefined });
     const status: Task['status'] = again ? 'queued' : goal.outcome === 'success' ? 'done' : goal.outcome === 'failed' || goal.outcome === 'stopped' ? goal.outcome : 'blocked';
     this.store.update('tasks', { id: t.id }, { status, native_id: broken && !run.meta.preserveSession ? null : usableSession, model: t.model ?? run.model, result, updated_at: Date.now() });
     if (again) return;
