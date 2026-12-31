@@ -68,7 +68,7 @@ Node.js 22.18 이상, 패치된 Git, npm, SSH 원격을 쓸 경우 OpenSSH가 �
 ## 공급망과 운영 제한
 
 - Git 소스는 **서명 릴리스가 아니다**. 원격의 승인 대상에 코드를 쓸 수 있는 사람이 이 기기의 사용자 권한으로 데몬을 실행할 수 있다. 본인이 신뢰하는 저장소와 보호된 브랜치만 사용한다. 같은 OS 사용자로 이미 임의 코드를 실행할 수 있는 프로세스와 격리하는 샌드박스는 아니다. 관리자 코드나 관리 포트를 역방향 프록시, 공유 로그 또는 작업 세션에 주지 않는다.
-- 일반 공개 HTTPS(시스템 CA 검증, 리디렉션과 HTTPS 계정/토큰/저장된 credential helper 미지원), SSH(`ssh://…` 또는 일반 SCP식 `git@host:path`, 비대화형 공개키/SSH 에이전트와 **기존 known_hosts** 필요, 사용자 SSH 설정의 Host alias/ProxyCommand 미지원)를 지원한다. Git URL rewrite, 시스템/사용자 Git 설정, 저장소 포함 설정/훅, 외부 remote helper, 서브모듈, 옵션 문자열, `http://`, `git://`, 비밀번호·쿼리·fragment 등을 사용하지 않는다. 로컬 경로는 기기의 절대 경로(단일 로컬 설정 `remote.origin.url`, linked worktree 지원)다. 로컬 bare 파일 원격은 `file:///…` 또는 체크아웃 origin의 로컬 경로로 지정할 수 있으며 현재 사용자 소유여야 한다. 일반 Git SHA-1 저장소와 제한된 브랜치/URL 경로 문자만 지원한다. 사설 HTTPS는 현재 SSH 공개키 연결로 대체해야 한다.
+- 일반 공개 HTTPS(시스템 CA 검증, 리디렉션과 HTTPS 계정/토큰/저장된 credential helper 미지원), SSH(`ssh://…` 또는 일반 SCP식 `git@host:path`, 비대화형 공개키/SSH 에이전트와 **기존 known_hosts** 필요, 키와 Host alias 등은 데몬을 돌리는 사용자의 `~/.ssh/config`를 따름)를 지원한다. Git URL rewrite, 시스템/사용자 Git 설정, 저장소 포함 설정/훅, 외부 remote helper, 서브모듈, 옵션 문자열, `http://`, `git://`, 비밀번호·쿼리·fragment 등을 사용하지 않는다. 로컬 경로는 기기의 절대 경로(단일 로컬 설정 `remote.origin.url`, linked worktree 지원)다. 로컬 bare 파일 원격은 `file:///…` 또는 체크아웃 origin의 로컬 경로로 지정할 수 있으며 현재 사용자 소유여야 한다. 일반 Git SHA-1 저장소와 제한된 브랜치/URL 경로 문자만 지원한다. 사설 HTTPS는 현재 SSH 공개키 연결로 대체해야 한다.
 - 준비 단계는 원격에서 고정 SHA를 격리해 가져오고, `bin/`, `src/`, `web/`의 일반 실행 파일과 고정된 npm v3 잠금 파일만 읽는다. 운영 의존성은 공개 npm 레지스트리 HTTPS 및 잠금 파일 무결성으로만 `npm ci --ignore-scripts`하며, 저장소 `.npmrc`, 라이프사이클 스크립트, Git 의존성, 네이티브 모듈은 사용하지 않는다. npm 접속이 필요할 수 있다. 기존 체크아웃에서 `pull`, `reset`, `checkout`, 빌드를 하지 않는다. 격리 팩·릴리스에는 크기 제한이 있고 너무 큰 저장소는 거부한다. 보안·시간 제한 오류가 나면 자동으로 같은 SHA를 반복 적용하지 않는다.
 
 ## 교체·복구

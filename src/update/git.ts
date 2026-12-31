@@ -30,11 +30,12 @@ async function run(program: 'git' | 'npm', args: string[], cwd: string, home: st
   const none = WINDOWS ? '/dev/null' : devNull;
   const environment: NodeJS.ProcessEnv = {
     // Its ssh finds known_hosts and keys through HOME, not through the account, and cannot reach the
-    // Windows agent. Only for SSH, use the user's own .ssh there; the options below still win over its config.
+    // Windows agent. Only for SSH, use the user's own .ssh there.
     PATH: process.env.PATH, HOME: WINDOWS && options.ssh ? homedir() : home, XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home, TMPDIR: home, ...(WINDOWS ? { TEMP: home, TMP: home } : {}),
     LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_SYSTEM: none, GIT_CONFIG_GLOBAL: none,
     GIT_ATTR_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_CEILING_DIRECTORIES: dirname(cwd),
-    GIT_SSH_COMMAND: `ssh${WINDOWS ? '' : ' -F /dev/null'} -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ConnectTimeout=12 -o ClearAllForwardings=yes`,
+    // 키와 별칭은 사용자의 ssh 설정을 따른다. git push가 되는 저장소면 여기서도 읽힌다. 명령줄에 준 값이 설정보다 앞선다.
+    GIT_SSH_COMMAND: 'ssh -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ConnectTimeout=12 -o ClearAllForwardings=yes',
     GIT_SSH_VARIANT: 'ssh', SSH_AUTH_SOCK: program === 'git' ? process.env.SSH_AUTH_SOCK : undefined,
   };
   return await new Promise((ok, no) => {
