@@ -351,6 +351,7 @@ async function main(): Promise<void> {
   const [command, ...args] = positionals;
   if (command === 'update') return runUpdate(args);
   if (values.help || !command) { console.log(HELP); return; }
+  if (command === 'serve' && values.keep && !managedHome()) await settleEnroll();
   if ((managedHome() || existsSync(join(dataDir(), ONCE_MARKER))) && (command === 'install' || command === 'uninstall' || values.keep))
     throw new Error('업데이트용으로 등록된 설치는 기존 로그인 서비스를 등록하거나 해제하지 않습니다');
   switch (command) {

@@ -13,7 +13,7 @@ import { stageGitRelease, verifiedGitRelease } from './git-release.ts';
 import { lockPort, privateDir, unlockPort, wait } from './git-runtime.ts';
 import { GitRepository, resolveGitSource, type GitCandidate, type GitSource } from './git.ts';
 import { changeOnceSource, initOnce, ONCE_MARKER, onceDataOK, onceSource, onceState, onceView, recoverOnce, type OnceBoot } from './once.ts';
-import { patient, removeTree, windowsPrivate } from './platform.ts';
+import { patient, removeTree, WINDOWS, windowsPrivate } from './platform.ts';
 import { bounded, compare, durable } from './release.ts';
 
 /** 웹 설정에서 업데이트의 기준 저장소를 등록하고 바꾼다.
@@ -34,6 +34,7 @@ interface Plan {
   /** 바꾸는 프로세스가 살아 있는 동안 잡고 있는 포트 */
   lock: number | null;
 }
+const CUT = '등록하는 중에 데몬이 꺼져 이전 상태로 되돌렸습니다.';
 const RUNNING: Phase[] = ['preparing', 'draining', 'switching'];
 const readPlan = (base: string): Plan | null => {
   try { return JSON.parse(patient(() => bounded(join(base, PLAN), 32 * 1024)).toString('utf8')); } catch { return null; }
@@ -264,14 +265,15 @@ export async function enrollWorker(base: string): Promise<void> {
     if (!registered(plan)) {
       try {
         await stopped(plan);
+        if (pending(root)) { await recoverOnce(root); throw new Error(CUT); }
         log('기존 데몬이 끝났습니다. 실행본을 준비합니다');
         await initOnce(root, plan.source, plan.branch, plan.sha, plan.data, plan.port, plan.launcher, old.file);
       } catch (e) {
         const why = errorText(e).slice(0, 400);
         log('등록 실패:', why);
         if (pending(root)) {
-          // 데이터를 되돌리지 못했다. 이 상태로 이전 데몬을 켜면 데이터가 상한다.
-          step({ phase: 'failed', detail: `${why} 데이터를 되돌리지 못해 데몬을 멈춰 두었습니다. aoz update once-recover ${root}` });
+          // 데이터를 되돌리지 못했다. 이 상태로 이전 데몬을 켜면 데이터가 상하므로, 다음에 켜질 때 다시 되돌리게 둔다.
+          step({ lock: null, detail: `${why} 데이터를 되돌리지 못해 데몬을 멈춰 두었습니다. aoz update once-recover ${root}` });
           throw e;
         }
         removeTree(plan.dir);
@@ -314,15 +316,17 @@ export async function settleEnroll(): Promise<void> {
     const lock = plan.lock && await lockPort(plan.lock).catch(() => null);
     if (plan.lock && !lock) throw new Error('업데이트 기준을 등록하는 중입니다');
     if (lock) await unlockPort(lock);
-    if (registered(plan)) {
+    if (registered(plan) || (WINDOWS && pending(onceRoot(plan)))) {
       // 데이터는 이미 옮겼고 시작 명령만 남았다. 이 프로세스는 바뀐 서비스가 대신한다.
+      // Windows에서는 이 프로세스의 로그가 데이터 폴더에 열려 있어, 되돌리는 일도 끝난 뒤에 맡긴다.
       const child = spawnWorker(base, plan);
       child.disconnect(); child.unref();
+      if (WINDOWS) process.exit(0); // launchd와 달리 이 프로세스를 끝내 줄 서비스 관리자가 없다
       await wait(90_000);
       throw new Error('등록을 마치지 못했습니다');
     }
     if (pending(onceRoot(plan))) await recoverOnce(onceRoot(plan));
   }
   removeTree(plan.dir);
-  save(base, { ...plan, phase: 'failed', lock: null, detail: '등록하는 중에 데몬이 꺼져 이전 상태로 되돌렸습니다.' });
+  save(base, { ...plan, phase: 'failed', lock: null, detail: CUT });
 }
