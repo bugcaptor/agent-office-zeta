@@ -21,7 +21,7 @@ import { COMPACT_REQUEST, earlierWork, opening, READ_ONLY_WORKER, readMessages, 
 import { Quota } from './quota.ts';
 import { TaskExecution } from './task-execution.ts';
 import { TaskQueue } from './task-queue.ts';
-import { completion, LEGACY_BATCH_LIMIT, RETRY_DELAYS, TaskGoals, workerOutcome, type Actor, type Goal, type GoalDecision } from './task-goals.ts';
+import { completion, RETRY_DELAYS, TaskGoals, workerOutcome, type Actor, type Goal, type GoalDecision } from './task-goals.ts';
 import { REVIEW_PENDING, type Message, type Project, type RunKind, type RunRow, type Session, type Store, type Task } from './store.ts';
 import { Worktrees, type WorktreeInput, type WorktreePlan } from './worktrees.ts';
 
@@ -684,7 +684,9 @@ export class Engine {
         return null;
       case 'task.read': {
         const t = this.ownTask(pid, a.task), goal = this.goals.goal(t), reason = this.taskWait(t) ?? goal?.reason;
-        return `[${goal?.outcome ?? t.status}${this.store.taskReadOnly(t.id) ? ', read-only' : ''}] ${clip([reason, t.result].filter(Boolean).join('\n') || '(no report yet)', 16_000, '… [cut]')}`;
+        const reviewer = goal?.review === 'user' ? '사용자 직접 검토' : goal?.review === 'lead' ? '총괄 검토' : '';
+        const decision = goal?.decision && `판정 근거: ${goal.decision.reason}`;
+        return `[${goal?.outcome ?? t.status}${this.store.taskReadOnly(t.id) ? ', read-only' : ''}] ${clip([reviewer, reason, decision, t.result].filter(Boolean).join('\n') || '(no report yet)', 16_000, '… [cut]')}`;
       }
       case 'memory.save': case 'memory.forget': this.memoryAction(pid, a); return null;
       case 'memory.read': {
@@ -889,48 +891,6 @@ export class Engine {
     });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
     this.pumpAll();
-  }
-
-  private legacyCandidate(t: Task) {
-    const goal = this.goals.goal(t);
-    return t.status === 'done' && goal?.legacy && goal.review === 'user' && !this.goals.revision(t.id) && this.goals.policy(t.id).review !== 'user' &&
-      this.confirmable(t, goal, this.goals.lastRun(t.id)) ? { id: t.id, title: t.title, run: goal.runId } : undefined;
-  }
-
-  legacyReviews(pid: string) {
-    const project = this.store.project(pid), entries: NonNullable<ReturnType<Engine['legacyCandidate']>>[] = [];
-    if (!project || project.solo || project.archived) return entries;
-    const candidates = this.store.all<{ id: number }>(`SELECT id FROM tasks t WHERE t.project_id=? AND t.status='done' AND length(t.result)>0 AND NOT EXISTS
-      (SELECT 1 FROM task_log l WHERE l.task_id=t.id AND l.kind='goal') ORDER BY t.id DESC`, pid);
-    for (const { id } of candidates) {
-      const entry = this.legacyCandidate(this.store.task(id)!);
-      if (entry) entries.push(entry);
-      if (entries.length >= LEGACY_BATCH_LIMIT) break;
-    }
-    return entries;
-  }
-
-  delegateLegacyReviews(pid: string, input: unknown, actor: 'browser' | 'cli') {
-    const ids = typeof input === 'string' ? input.split(',').map((s) => /^\d+$/.test(s.trim()) ? Number(s) : NaN) : input;
-    if (!Array.isArray(ids) || !ids.length || ids.length > LEGACY_BATCH_LIMIT || new Set(ids).size !== ids.length || ids.some((i) => !Number.isSafeInteger(i) || i < 1))
-      throw new HttpError(400, `위임할 작업 번호를 중복 없이 1~${LEGACY_BATCH_LIMIT}개 지정하세요`);
-    const delegated = this.store.tx(() => {
-      const project = this.store.project(pid);
-      if (!project || project.solo || project.archived) throw new HttpError(409, '활성 프로젝트의 과거 목표만 위임할 수 있습니다');
-      const entries = ids.map((i) => {
-        const t = this.store.task(i), entry = t?.project_id === pid && this.legacyCandidate(t);
-        if (!entry) throw new HttpError(409, `#${i}: 위임 가능한 과거 결과가 아닙니다. 아무 작업도 위임하지 않았습니다`);
-        this.goals.setGoal(i, { outcome: 'review', runId: entry.run, review: 'lead', legacy: true, delegated: { actor, at: Date.now() }, reason: '사용자가 위임한 과거 결과 — 총괄 개별 검토 대기' });
-        this.store.update('tasks', { id: i }, { status: 'blocked', updated_at: Date.now() });
-        this.goals.audit(i, actor, '과거 결과의 목표 판정만 총괄에 위임', entry.run);
-        return entry;
-      });
-      return entries;
-    });
-    for (const { id } of delegated) this.emit({ type: 'task', projectId: pid, id });
-    this.emit({ type: 'project', id: pid });
-    this.tick(pid);
-    return { delegated };
   }
 
   /** Issue fresh, run-specific grants from durable goals, not from a worker message or an old baton pass. */

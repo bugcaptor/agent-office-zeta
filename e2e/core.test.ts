@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -251,8 +250,15 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
   });
 });
 
-test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 개별 판정', { timeout }, async (t) => {
-  const f = fixture(t), hub = await f.daemon('hub'), pin = 'e2e-approval';
+test('Chrome 작업·설정에 위임 UI가 없고 총괄이 승인 없이 검토하되 사용자 검토는 보호', { timeout }, async (t) => {
+  const f = fixture(t), pin = 'e2e-approval';
+  customizeClaude(f, (source) => source.replace('    const ask =', String.raw`    const inquiry = /^작업 #(\d+) 결과를 알려 줘$/.exec(message ?? '');
+    if (inquiry) return actions('작업 기록을 읽습니다.', [{ do: 'task.read', task: Number(inquiry[1]) }]);
+    const record = /<event>\ntask\.read (\d+) →\n([^]*?)\n<\/event>/.exec(prompt);
+    if (record) return finish('작업 #' + record[1] + '의 현재 기록: ' + record[2]);
+    const ask =`).replace("return actions('목표를 검토했습니다.', decisions);", String.raw`const duplicate = decisions.find(d => d.reason.includes('legacy-three'));
+      return actions('목표를 검토했습니다.', duplicate ? [...decisions, duplicate] : decisions);`));
+  const hub = await f.daemon('hub');
   await hub.api('POST', '/setup', { done: true });
   await hub.api('PUT', '/fallback/pin', { pin });
   const repo = join(f.home, 'legacy'); mkdirSync(repo);
@@ -261,27 +267,31 @@ test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 �
   const start = async (job: string, review?: 'user', dependsOn?: number[]) => (await hub.api('POST', `/projects/${id}/tasks`, {
     folder: 'repo', title: job, instructions: `Fixture job: ${job}`, ...(review ? { completion: { review } } : {}), dependsOn,
   })).id as number;
-  const one = await start('legacy-one'), two = await start('legacy-two'), three = await start('legacy-three'), four = await start('legacy-four');
+  const one = await start('legacy-one'), two = await start('legacy-two'), three = await start('legacy-three'), stale = await start('legacy-stale');
   const explicit = await start('user-review', 'user'), historicalUser = await start('legacy-user-review', 'user'), downgraded = await start('downgraded');
-  for (const task of [one, two, three, four, explicit, historicalUser, downgraded]) await waitTask(hub, task, (x) => !!x.goal, '기록 변환 전 실행 종료');
-  // Fixture-only seed: emulate an old hub that recorded exit status but didn't record goals.
+  for (const task of [one, two, three, explicit, historicalUser, downgraded]) await waitTask(hub, task, (x) => !!x.goal, '기록 변환 전 실행 종료');
+  const previous = await waitTask(hub, stale, (x) => x.goal?.outcome === 'success', '시드의 이전 실행 판정');
+  await hub.api('POST', `/tasks/${stale}/resume`, { text: 'Fixture job: legacy-stale-current' });
+  await waitTask(hub, stale, (x) => x.goal?.outcome === 'success' && x.goal.runId !== previous.goal.runId, '시드의 최신 실행 판정');
+
+  // Only the temporary fixture DB: emulate old exits, persisted authorizations without a usable
+  // review event, and a newer execution for which an older hub did not record a goal.
   await hub.stop();
   const db = new DatabaseSync(join(f.home, 'hub', 'aoz.db'));
   try {
-    db.prepare("DELETE FROM task_log WHERE kind IN ('goal','goal-protocol') AND task_id IN (?,?,?,?,?)").run(one, two, three, four, historicalUser);
+    db.prepare("DELETE FROM task_log WHERE kind IN ('goal','goal-protocol','queue-event','review-delivery') AND task_id IN (?,?,?,?,?)").run(one, two, three, stale, historicalUser);
     db.prepare("DELETE FROM task_log WHERE kind='goal' AND task_id=?").run(downgraded);
-    db.prepare("UPDATE tasks SET status='done' WHERE id IN (?,?,?,?,?,?)").run(one, two, three, four, historicalUser, downgraded);
-    // An authenticated delegation already recorded by a previous hub, with no usable event.
-    const original = db.prepare('SELECT id FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1').get(three)!;
-    db.prepare("INSERT INTO task_log(task_id,kind,body,created_at) VALUES (?,'goal',?,?)").run(three, JSON.stringify({
-      outcome: 'review', runId: original.id, review: 'lead', legacy: true, delegated: { actor: 'cli', at: Date.now() },
-    }), Date.now());
-    db.prepare("UPDATE tasks SET status='blocked' WHERE id=?").run(three);
+    db.prepare("UPDATE tasks SET status='done' WHERE id IN (?,?,?,?,?,?)").run(one, two, three, stale, historicalUser, downgraded);
+    const add = db.prepare("INSERT INTO task_log(task_id,kind,body,created_at) VALUES (?,'goal',?,?)");
+    for (const [task, actor] of [[two, 'browser'], [three, 'cli']] as const) {
+      const last = db.prepare('SELECT id FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1').get(task)!;
+      add.run(task, JSON.stringify({ outcome: 'review', runId: last.id, review: 'lead', legacy: true, delegated: { actor, at: Date.now() } }), Date.now());
+      db.prepare("UPDATE tasks SET status='blocked' WHERE id=?").run(task);
+    }
+    add.run(stale, JSON.stringify({ ...previous.goal, legacy: true, delegated: { actor: 'browser', at: Date.now() } }), Date.now());
     db.prepare('UPDATE messages SET state=1 WHERE project_id=? AND state IN (0,4)').run(id);
   } finally { db.close(); }
   await hub.start();
-  const path = `/projects/${id}/legacy-reviews`, options = await hub.api('GET', path);
-  assert.deepEqual(options.map((x: any) => x.id), [four, two, one]);
   const lacking = await detail(hub, downgraded);
   assert.equal(lacking.goal.review, undefined, '다운그레이드로 목표 기록을 잃은 신규 일반 작업은 사용자 검토/과거 위임으로 바뀌지 않는다');
   assert.equal(lacking.canConfirmGoal, false);
@@ -293,22 +303,33 @@ test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 �
   const locked = await detail(hub, one);
   assert.equal(locked.goal.review, 'user');
   assert.equal(locked.canConfirmGoal, true);
-  const child = await start('after-legacy', undefined, [one]), cannotRun = await start('after-legacy-two', undefined, [two]);
-  await hub.api('POST', path, { tasks: [one], pin }, 403, { 'x-aoz-run': explicitRun });
-  await hub.api('POST', path, { tasks: [one] }, 403);
-  await hub.api('POST', path, { tasks: [one, historicalUser], pin }, 409);
-  await hub.api('POST', path, { tasks: [one, explicit], pin }, 409);
-  assert.equal((await detail(hub, one)).goal.delegated, undefined, '선택에 보호된 작업이 섞이면 원자적으로 거부');
-  assert.equal((await detail(hub, child)).dependencies[0].ok, false);
-  await hub.api('POST', '/control', { op: 'task legacy-delegate', run: explicitRun, params: { project: id, tasks: String(three), pin } }, 403);
-  await waitTask(hub, three, (x) => x.goal?.outcome === 'success' && x.goal.delegated.actor === 'cli', '재시작 시 이미 인증 위임된 결과를 기존 이벤트 없이 개별 판정');
-  await hub.api('POST', path, { tasks: [three], pin }, 409);
-  const cli = spawnSync(process.execPath, [join(root, 'bin/aoz.mjs'), 'task', 'legacy-delegate', id, String(four), '--pin', '-'], {
-    env: { ...process.env, AOZ_HOME: join(f.home, 'hub'), AOZ_PORT: new URL(hub.origin).port, AOZ_RUN: '' }, input: pin, encoding: 'utf8', timeout: 5_000,
-  });
-  assert.equal(cli.status, 0, cli.stderr);
-  assert.equal(JSON.parse(cli.stdout).delegated[0].id, four);
-  await waitTask(hub, four, (x) => x.goal?.outcome === 'success' && x.goal.delegated.actor === 'cli', 'CLI 인증 위임의 개별 판정');
+  const child = await start('after-legacy-locked', undefined, [one]), cannotRun = await start('after-legacy-two', undefined, [two]),
+    staleChild = await start('after-legacy-stale', undefined, [stale]), authorizedChild = await start('after-legacy-three', undefined, [three]);
+  const path = `/projects/${id}/legacy-reviews`;
+  await hub.api('GET', path, undefined, 404);
+  await hub.api('POST', path, { tasks: [one], pin }, 404);
+  await hub.api('POST', '/control', { op: 'task legacy-delegate', params: { project: id, tasks: String(one), pin } }, 404);
+  const authorized = await waitTask(hub, three, (x) => x.goal?.outcome === 'success', '재시작 후 추가 사용자 발화 없이 인증된 과거 결과 판정');
+  assert.equal(authorized.goal.delegated.actor, 'cli');
+  assert.equal(authorized.goal.decision.actor, `lead:${id}`);
+  const incomplete = await waitTask(hub, two, (x) => x.goal?.decision?.action === 'needs-work', '인증됐어도 근거 부족은 개별 판정');
+  assert.equal(incomplete.goal.delegated.actor, 'browser');
+  assert.equal(incomplete.goal.outcome, 'review');
+  await waitTask(hub, authorizedChild, (x) => x.goal?.outcome === 'success', '실제 총괄 판정 뒤 후속 실행');
+  const rejected = await detail(hub, stale);
+  assert.notEqual(rejected.goal.runId, previous.goal.runId);
+  assert.equal(rejected.goal.outcome, 'review');
+  assert.equal(rejected.goal.review, undefined);
+  assert.equal(rejected.canConfirmGoal, false);
+  assert.match(rejected.goal.reason, /최신 실행의 호스트 목표 기록이 없습니다/);
+  for (const [dependent, job] of [[child, 'locked'], [cannotRun, 'two'], [staleChild, 'stale']] as const) {
+    assert.equal((await detail(hub, dependent)).dependencies[0].ok, false);
+    assert.ok(!existsSync(join(f.gates, `after-legacy-${job}.started`)));
+  }
+  const messages = (await hub.api('GET', `/projects/${id}`)).messages;
+  assert.ok(messages.some((m: any) => m.meta.kind === 'review-result' && m.body.includes(`task.judge ${three} failed: 현재 검토할 최신 실행 결과가 아닙니다`)));
+  const judged = await hub.api('GET', `/tasks/${three}`);
+  assert.equal(judged.log.filter((l: any) => l.kind === 'queue-event' && l.body.includes('목표 달성 확인')).length, 1);
   const cleanRepo = join(f.home, 'clean'); mkdirSync(cleanRepo);
   const { id: clean } = await project(hub, local, cleanRepo, '과거 결과 없는 프로젝트');
 
@@ -324,24 +345,26 @@ test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 �
         }
         return fetchOriginal(input, init);
       };` });
-    const taskTab = '.panel [role="tab"]:first-child', menu = '.task-management';
-    const password = `${menu} input[type="password"]`, option = `${menu} input[type="checkbox"]`, submit = `${menu} form button[type="submit"]`;
+    const taskTab = '.panel [role="tab"]:first-child', settings = '.panel form.settings';
     const workReady = () => b.wait(`${el(`${taskTab}[aria-selected="true"]`)}?.checkVisibility() && ${el('.panel .scroll button')}?.checkVisibility()`, '작업 탭과 대기열 조작 표시');
+    const settingsReady = () => b.wait(`${el(settings)}?.checkVisibility()`, '프로젝트 설정 폼 표시');
     const requests = () => b.js<string[]>('window.reviewRequests');
-    const closed = async (label: string) => {
-      const shown = await b.js(`({ trigger: [...document.querySelectorAll('.panel button')].some(e => e.textContent.trim() === '과거 결과 검토 위임' && e.checkVisibility()),
-        form: !!${el('.panel input[type="password"]')}, modal: !!${el('dialog[open]')} })`);
-      assert.deepEqual(shown, { trigger: false, form: false, modal: false }, label);
+    const absent = async (label: string) => {
+      assert.equal(await b.js(`!!${el('.task-management, dialog[open], .panel input[type="password"]')}
+        || /위임|작업 관리/.test(${el('.panel')}?.textContent ?? '')`), false, label);
       assert.deepEqual(await requests(), [], label);
     };
-    const openMenu = async () => {
-      await b.button('.panel [role="tab"]', '설정');
-      await b.wait(`${el(`${menu} summary`)}?.checkVisibility() && !${el(`${menu}[open]`)}`, '닫힌 작업 관리 메뉴');
-      await b.click(`${menu} summary`);
-      await b.wait(`${el(`${menu}[open] button`)}?.checkVisibility()`, '수동 메뉴 안의 위임 버튼');
+    const reload = async () => {
+      await b.js('window.beforeReload = true');
+      await b.send('Page.reload');
+      await b.wait('!window.beforeReload && !!window.reviewRequests', '새로고침 후 새 문서');
     };
-    const openReview = () => b.button(`${menu} button`, '과거 결과 검토 위임');
-    const cancelReview = () => b.button(`${menu} button`, '입력 취소');
+    const reconnect = async (path: string) => {
+      await hub.stop();
+      await b.text('.offline', '연결이 끊겼습니다');
+      await hub.start();
+      await b.wait(`!${el('.offline')} && location.pathname === ${JSON.stringify(path)}`, '같은 화면에서 SSE 재접속');
+    };
 
     for (const mobile of [true, false]) {
       const width = mobile ? 390 : 1440;
@@ -352,31 +375,27 @@ test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 �
         await b.open(page);
         await b.wait(`location.pathname === ${JSON.stringify(page)} && ${el('.chat h1')}?.textContent === ${JSON.stringify(legacy ? '과거 결과' : '과거 결과 없는 프로젝트')}
           && innerWidth === ${width} && ${el('.panel')}?.checkVisibility() === ${!mobile}`, `${label} 첫 진입 레이아웃`);
-        await closed(`${label} 첫 진입`);
-        if (mobile) await b.click('.chat button[aria-label="작업과 설정"]');
-        await workReady();
-        await closed(`${label} 작업 탭 열기`);
-        await b.button('.panel [role="tab"]', '기억');
-        await b.click(taskTab);
-        await workReady();
-        await closed(`${label} 작업 탭 전환`);
-        await b.js('window.beforeReload = true');
-        await b.send('Page.reload');
-        await b.wait('!window.beforeReload && !!window.reviewRequests', `${label} 새 문서`);
-        await workReady();
-        await closed(`${label} 새로고침`);
+        await absent(`${label} 첫 진입`);
+        const before = (await hub.api('GET', `/projects/${pid}`)).tasks.map((task: any) => task.id);
         const job = `normal-${mobile ? 'mobile' : 'desktop'}-${legacy ? 'old' : 'clean'}`;
-        const { id: ordinary } = await hub.api('POST', `/projects/${pid}/tasks`, { folder: 'repo', title: job, instructions: `Fixture job: ${job}` });
-        const done = await waitTask(hub, ordinary, (x) => x.goal?.outcome === 'success', '새 일반 작업의 총괄 판정');
-        assert.equal(done.goal.decision.actor, `lead:${pid}`);
-        await b.wait(`!!${el(`${row(ordinary)} .dot.done`)}`, `${label} 완료 작업 실시간 표시`);
-        await closed(`${label} 실시간 작업 갱신`);
-        await hub.stop();
-        await b.text('.offline', '연결이 끊겼습니다');
-        await hub.start();
-        await b.wait(`!${el('.offline')} && location.pathname === ${JSON.stringify(`${page}/tasks`)}`, `${label} 같은 화면에서 SSE 재접속`);
+        await sendChat(b, `Delegate fixture: ${job}`);
+        if (mobile) await b.click('.chat button[aria-label="작업과 설정"]');
+        else await b.click(taskTab);
         await workReady();
-        await closed(`${label} 재접속`);
+        await absent(`${label} 작업 목록`);
+        await b.text('.tasks', '대화로 맡긴 작업');
+        const ordinary = await eventually(async () => (await hub.api('GET', `/projects/${pid}`)).tasks.find((task: any) => !before.includes(task.id))?.id, '방금 대화로 등록한 일반 작업');
+        const done = await waitTask(hub, ordinary, (x) => x.goal?.outcome === 'success', '추가 채팅·사용자 승인 없는 일반 작업의 총괄 판정');
+        assert.equal(done.goal.decision.actor, `lead:${pid}`);
+        assert.equal(done.canConfirmGoal, false);
+        await b.wait(`!!${el(`${row(ordinary)} .dot.done`)}`, `${label} 완료 작업 실시간 표시`);
+        await absent(`${label} 실시간 작업 갱신`);
+        await reload();
+        await workReady();
+        await absent(`${label} 작업 목록 새로고침`);
+        if (legacy) await reconnect(`${page}/tasks`);
+        await workReady();
+        await absent(`${label} 작업 목록 재접속`);
 
         if (legacy) {
           await b.click(`${row(child)} a`);
@@ -387,73 +406,57 @@ test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 �
           await b.text('.panel section[aria-label="작업 대기열 정보"]', '이전 버전은 목표 달성을 기록하지 않았습니다');
           await b.click('.panel .backlink');
           await workReady();
-          await closed(`${label} 선행 작업 상세 확인 후`);
+          await absent(`${label} 선행 작업 상세 확인 후`);
         }
-        await openMenu();
-        assert.equal(await b.js(`!!${el(password)}`), false);
-        assert.deepEqual(await requests(), [], `${label} 관리 메뉴만 열었을 때`);
-        await openReview();
-        if (legacy) {
-          await b.wait(`${el(password)}?.checkVisibility()`, `${label} 수동으로 열린 승인 폼`);
-          assert.deepEqual(await requests(), ['GET']);
-          assert.equal(await b.js(`${el(submit)}.disabled`), true);
-          await b.click(option);
-          assert.equal(await b.js(`${el(submit)}.disabled`), true, '승인 암호 없이 보내지 않는다');
-          await b.fill(password, 'wrong');
-          await cancelReview();
-          await b.wait(`!${el(password)}`, `${label} 취소하면 폼 제거`);
-          assert.deepEqual(await requests(), ['GET'], '선택과 암호 입력 후 취소해도 POST 없음');
-          await openReview();
-          await b.wait(`${el(password)}?.checkVisibility()`, `${label} 다시 수동으로 열기`);
-          assert.deepEqual(await b.js(`[${el(password)}.value, ${el(option)}.checked]`), ['', false]);
-          await b.click(option);
-          await b.fill(password, 'wrong');
-          await b.click(submit);
-          await b.text('.toasts .bad', '승인 암호가 맞지 않습니다');
-          assert.deepEqual(await requests(), ['GET', 'GET', 'POST']);
-          assert.equal((await detail(hub, one)).goal.delegated, undefined);
-          assert.equal((await detail(hub, two)).goal.delegated, undefined);
-        } else {
-          await b.text(menu, '위임 가능한 과거 결과가 없습니다.');
-          assert.deepEqual(await requests(), ['GET']);
-          assert.equal(await b.js(`!!${el(password)}`), false);
-        }
-        await cancelReview();
-        await b.wait(`!${el(password)} && !${el(menu)}.textContent.includes('위임 가능한 과거 결과가 없습니다.')`, `${label} 취소 후 내용 제거`);
+        await b.button('.panel [role="tab"]', '설정');
+        await settingsReady();
+        await absent(`${label} 설정 탭`);
+        await reload();
+        await settingsReady();
+        await absent(`${label} 설정 새로고침`);
+        if (legacy) await reconnect(`${page}/settings`);
+        await settingsReady();
+        await absent(`${label} 설정 재접속`);
         await b.click(taskTab);
         await workReady();
-        assert.equal(await b.js(`!!${el(menu)}`), false);
+        await absent(`${label} 작업 목록으로 돌아오기`);
       }
     }
 
+    await b.open(`/p/${clean}/tasks`);
+    await b.text('.chat h1', '과거 결과 없는 프로젝트');
+    await sendChat(b, `Fixture review ${three} ${authorized.goal.runId}`);
+    await b.text('.chat', `no task ${three}`);
     await b.open(`/p/${id}/tasks`);
-    await sendChat(b, `Fixture forge ${one} ${options[2].run}`);
+    await b.wait(`${el('.chat h1')}?.textContent === '과거 결과'`, '원래 프로젝트 다시 열기');
+    await sendChat(b, `작업 #${three} 결과를 알려 줘`);
+    await b.wait(`[...document.querySelectorAll('.chat .msg:not(.user) .said')].some(e => e.textContent.includes('작업 #${three}의 현재 기록: [success]')
+      && e.textContent.includes('판정 근거:'))`, '일반 대화에서 개별 판정과 근거 전달');
+    await sendChat(b, `작업 #${one} 결과를 알려 줘`);
+    await b.wait(`[...document.querySelectorAll('.chat .msg:not(.user) .said')].some(e => e.textContent.includes('작업 #${one}의 현재 기록: [review] 사용자 직접 검토')
+      && e.textContent.includes('이전 버전은 목표 달성을 기록하지 않았습니다'))`, '일반 대화에서 잠금 상태와 사유만 안내');
+    await sendChat(b, `Fixture forge ${one} ${locked.goal.runId}`);
     await b.text('.chat', '현재 턴에 허브가 전달한 이 실행의 검토 자료가 필요합니다');
     await sendChat(b, `Fixture review ${explicit} ${explicitRun}`);
     await b.text('.chat', '활성 프로젝트의 총괄에게 맡긴 목표만 판정할 수 있습니다');
     await sendChat(b, `Fixture user confirm ${explicit} ${explicitRun}`);
     await b.text('.chat', '이 완료 조건은 사용자가 직접 확인해야 합니다');
+    assert.deepEqual((await detail(hub, one)).goal, locked.goal);
     assert.deepEqual((await detail(hub, explicit)).goal, original.goal);
-    await openMenu();
-    await openReview();
-    await b.text(menu, '위임은 성공');
-    assert.equal(await b.js(`document.querySelectorAll(${JSON.stringify(option)}).length`), 2);
-    await b.js(`[...document.querySelectorAll(${JSON.stringify(option)})].forEach(e => e.click())`);
-    await b.fill(password, pin);
-    await b.click(submit);
-    await b.text(menu, '위임 가능한 과거 결과가 없습니다.');
-    const accepted = await waitTask(hub, one, (x) => x.goal?.outcome === 'success', '근거가 있는 과거 결과만 개별 성공');
-    assert.equal(accepted.goal.delegated.actor, 'browser');
-    const incomplete = await waitTask(hub, two, (x) => x.goal?.decision?.action === 'needs-work', '증거가 없는 과거 결과는 여전히 미충족');
-    assert.equal(incomplete.goal.outcome, 'review');
-    assert.equal((await detail(hub, cannotRun)).dependencies[0].ok, false);
-    await waitTask(hub, child, (x) => x.goal?.outcome === 'success', '위임 자체가 아닌 총괄 판정 뒤 후속 작업 실행');
-    await hub.api('POST', path, { tasks: [one], pin }, 409);
-    await hub.api('POST', `/tasks/${explicit}/confirm`, { run: explicitRun, pin: 'wrong' }, 403);
-    await hub.api('POST', `/tasks/${explicit}/confirm`, { run: explicitRun, pin });
-    await hub.api('POST', `/tasks/${explicit}/confirm`, { run: explicitRun, pin }, 409);
-    assert.equal((await detail(hub, explicit)).goal.decision.actor, 'browser');
     assert.equal((await detail(hub, historicalUser)).goal.review, 'user');
+    await absent('대화로 과거 결과를 조회하고 판정·승인 위조를 시도한 뒤');
+
+    const confirm = `/tasks/${explicit}/confirm`, password = '.panel input[type="password"]';
+    await hub.api('POST', confirm, { run: explicitRun, pin: 'wrong' }, 403);
+    await hub.api('POST', confirm, { run: previous.goal.runId, pin }, 409);
+    await hub.api('POST', confirm, { run: explicitRun, pin }, 403, { 'x-aoz-run': explicitRun });
+    await b.click(`${row(explicit)} a`);
+    await b.fill(password, pin);
+    await b.button('.panel button', '목표 달성 확인');
+    await waitTask(hub, explicit, (x) => x.goal?.decision?.actor === 'browser', '기존 직접 검토의 인증 확인');
+    await hub.api('POST', confirm, { run: explicitRun, pin }, 409);
+    assert.deepEqual(await requests(), ['POST']);
+    assert.ok((await hub.api('GET', `/projects/${id}`)).messages.every((m: any) => !m.body.includes(pin)));
   });
 });
 

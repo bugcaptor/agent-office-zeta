@@ -548,13 +548,6 @@ export class HttpHub {
     on('POST', '/tasks/:id/run', async (req, [tid]) => { person(req); const { revision } = await json(req, 1024); return engine.runTask(task(tid), revision); });
     // 실행 설정, 전환 허용, worktree 정책과 통합은 사용자 제어 경로에서만 받는다.
     const person = (req: IncomingMessage): void => { if (req.headers['x-aoz-run']) throw new HttpError(403, '작업 세션은 할 수 없습니다'); };
-    on('GET', '/projects/:id/legacy-reviews', (_req, [pid]) => engine.legacyReviews(this.project(pid).id));
-    on('POST', '/projects/:id/legacy-reviews', async (req, [pid]) => {
-      person(req);
-      const b = await json(req, 4096);
-      engine.fallback.verify(b?.pin);
-      return engine.delegateLegacyReviews(this.project(pid).id, b?.tasks, 'browser');
-    });
     on('GET', '/task-queue', () => engine.goals.pause());
     on('PUT', '/task-queue', async (req) => {
       person(req);

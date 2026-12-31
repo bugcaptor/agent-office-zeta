@@ -23,13 +23,13 @@ export interface Goal {
   reason?: string;
   review?: 'lead' | 'user';
   legacy?: true;
+  /** Authorization recorded by an earlier hub; current flows never create it. */
   delegated?: { actor: 'browser' | 'cli'; at: number };
   report?: 'structured' | 'plain';
   repair?: 'missing-final';
   claim?: Exclude<Outcome, 'integration'>;
   decision?: GoalDecision;
 }
-export const LEGACY_BATCH_LIMIT = 40;
 export interface Retry { count: number; nextAt?: number; reason: string; exhausted?: true }
 interface QueueState {
   held?: { actor: Actor; reason: string; at: number };
@@ -97,13 +97,12 @@ export class TaskGoals {
   goal(t: Pick<Task, 'id' | 'status'>): Goal | null {
     if (t.status === 'queued' || t.status === 'running') return null;
     const saved = this.read<Goal>(t.id, 'goal');
-    if (saved && !this.managed(t.id)) return saved;
     const runId = this.lastRun(t.id)?.id;
     if (t.status === 'stopped' && saved?.outcome !== 'stopped') return { outcome: 'stopped', runId, reason: '중단된 작업의 이전 목표 기록은 재사용하지 않습니다' };
     if (saved && (!saved.runId || saved.runId === runId)) return saved;
-    // Do not turn a new task written by a downgraded hub into a legacy user approval.
-    // No latest goal evidence means no success, delegation, or dependency release.
-    if (this.managed(t.id)) return { outcome: t.status === 'stopped' ? 'stopped' : t.status === 'failed' ? 'failed' : 'review', runId,
+    // A downgraded hub can record another run without a goal. Neither an older
+    // decision nor an older authorization applies to that run.
+    if (saved || this.managed(t.id)) return { outcome: t.status === 'stopped' ? 'stopped' : t.status === 'failed' ? 'failed' : 'review', runId,
       reason: '최신 실행의 호스트 목표 기록이 없습니다. 이전 실행의 결과는 재사용하지 않습니다' };
     // A historical done only records the CLI exit. Its existing user-review boundary stays intact.
     if (t.status === 'done') return { outcome: 'review', runId, reason: '이전 버전은 목표 달성을 기록하지 않았습니다', review: 'user', legacy: true };
