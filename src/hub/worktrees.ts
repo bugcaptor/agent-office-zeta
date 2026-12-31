@@ -13,7 +13,7 @@ interface Record {
 }
 interface Inspection { repo?: string; reason?: string; unsupported?: boolean }
 interface Probe { seen: number; result?: Inspection; error?: string }
-export interface WorktreePlan { spec?: WorktreeSpec; repo?: string; folderPath?: string; reason?: string; waiting?: string }
+export interface WorktreePlan { spec?: WorktreeSpec; repo?: string; folderPath?: string; waiting?: string; checking?: true; readOnly?: true }
 const INHERIT = { enabled: null, max: null } satisfies WorktreeOverride;
 const folded = (s: string) => s.replaceAll('\\', '/').normalize('NFC').toLowerCase().replace(/\/$/, '');
 const overlaps = (a: string, b: string) => { const x = folded(a), y = folded(b); return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`); };
@@ -108,32 +108,39 @@ export class Worktrees {
     if (p.folderPath && other.folderPath && overlaps(p.folderPath, other.folderPath)) return true;
     return !p.repo || !other.repo || folded(p.repo) === folded(other.repo);
   }
-  plan(t: Task, device: DeviceView | null): WorktreePlan {
+  plan(t: Task, device: DeviceView | null, readOnly = false): WorktreePlan {
     const f = device?.folders.find((x) => x.id === t.folder_id), folderPath = f?.path;
-    const r = this.record(t.id), policy = this.projectView(t.project_id).effective;
+    const r = this.record(t.id), mayWrite = f?.access === 'work' || f?.access === 'full';
     const base: WorktreePlan = { folderPath };
+    const pending = r?.dependsOn.filter((n) => {
+      const prior = this.store.task(n), isolation = this.record(n);
+      return prior?.project_id !== t.project_id || prior.status !== 'done' || (!!isolation?.spec && isolation.status !== 'integrated');
+    });
+    if (pending?.length) return { ...base, waiting: `선행 작업 완료·통합 대기: ${pending.join(', ')}` };
+    if (readOnly) return { ...base, readOnly: true };
     if (r?.spec) {
-      if (f?.access === 'read' || !f || !device?.worktrees) return { ...base, waiting: '보존된 Worktree를 실행하려면 원래 쓰기 폴더와 지원 기기가 필요합니다' };
+      if (!mayWrite || device?.worktrees !== true) return { ...base, waiting: '보존된 Worktree를 실행하려면 원래 쓰기 폴더와 지원 기기가 필요합니다' };
       return { ...base, spec: r.spec, repo: r.spec.repo };
     }
-    const pending = r?.dependsOn.filter((n) => this.store.task(n)?.status !== 'done');
-    if (pending?.length) return { ...base, waiting: `선행 작업 완료 대기: ${pending.join(', ')}` };
-    let want = !!r?.requested && r.status !== 'serial', reason: string | undefined;
-    if (want && (!policy.enabled || !r?.paths.length || r.dependsOn.length || f?.access === 'read' || !f || !device?.worktrees)) {
-      reason = !policy.enabled ? 'Worktree 정책이 꺼져 있습니다' : f?.access === 'read' ? '읽기 권한에는 Worktree를 만들지 않습니다' : !device?.worktrees ? '실행 기기가 Worktree를 지원하지 않습니다' : '독립적인 수정 경로가 없거나 선행 작업에 의존합니다';
-      want = false;
+    // Old tasks that already ran in the original checkout keep their execution mode and context.
+    const want = !!r?.requested && r.status !== 'serial';
+    if (want) {
+      const policy = this.projectView(t.project_id).effective;
+      const waiting = !policy.enabled ? 'Worktree 정책이 꺼져 있습니다' : !f ? '등록된 폴더를 확인할 수 없습니다' : !mayWrite ? '읽기 권한에는 Worktree를 만들지 않습니다' : device?.worktrees !== true ? '실행 기기가 Worktree를 지원하지 않습니다' : !r.paths.length ? '구체적인 수정 경로가 필요합니다' : undefined;
+      if (waiting) return { ...base, waiting };
     }
-    if (device?.worktrees && f?.access !== 'read' && (want || this.active(t.device_id).some((x) => x.meta.worktree) || this.integrations(t.device_id).length > 0)) {
+    if (device?.worktrees && (want || this.active(t.device_id).some((x) => x.meta.worktree) || this.integrations(t.device_id).length > 0)) {
       if (!f) return { ...base, waiting: '등록된 폴더를 확인할 수 없습니다' };
       const p = this.probe(t);
-      if (!p.result) return { ...base, waiting: p.error ? `Git 저장소 확인 실패: ${p.error}` : '실행 기기에서 Git 저장소 확인 중' };
+      if (!p.result) return { ...base, ...(p.error ? { waiting: `Git 저장소 확인 실패: ${p.error}` } : { waiting: '실행 기기에서 Git 저장소 확인 중', checking: true }) };
       base.repo = p.result.repo;
-      if (want && base.repo && !p.result.reason) return { ...base, spec: { key: `wt-${randomUUID()}`, repo: base.repo, paths: r!.paths } };
-      // Do not hand an isolated task the user's original checkout after a known Git safety check fails.
-      if (want && base.repo && !p.result.unsupported) return { ...base, waiting: p.result.reason ?? 'Git Worktree를 만들 수 없습니다' };
-      if (want) reason = p.result.reason ?? '지원하는 Git 저장소가 아닙니다';
+      if (want) {
+        if (!base.repo || p.result.reason || p.result.unsupported) return { ...base, waiting: p.result.reason ?? '지원하는 Git 저장소가 아닙니다' };
+        // The device pins the then-current checked-out HEAD when opening this new allocation.
+        return { ...base, spec: { key: `wt-${randomUUID()}`, repo: base.repo, paths: r.paths } };
+      }
     }
-    return { ...base, ...(r?.requested && r.status !== 'serial' ? { reason } : {}) };
+    return base;
   }
   noteWait(t: Task, reason: string): boolean {
     const r = this.record(t.id);
@@ -141,8 +148,8 @@ export class Worktrees {
     this.save(t.id, { ...r, status: 'waiting', reason });
     return true;
   }
-  busy(t: Task, p: WorktreePlan, access?: string): string | undefined {
-    if (access === 'read') return;
+  busy(t: Task, p: WorktreePlan): string | undefined {
+    if (p.readOnly) return;
     const active = this.active(t.device_id);
     if (p.spec) {
       const { enabled, max } = this.projectView(t.project_id).effective;
@@ -150,7 +157,7 @@ export class Worktrees {
       if (this.store.all<RunRow>(`SELECT * FROM runs WHERE kind='task' AND status='running' AND project_id=?`, t.project_id).filter((x) => x.meta.worktree).length >= (enabled ? max : 1)) return '프로젝트 Worktree 동시 실행 한도 대기';
     }
     for (const row of active) {
-      if (row.meta.readOnly) continue;
+      if (row.meta.readOnlyEnforced === true) continue;
       const q = row.task_id === null ? null : this.store.task(row.task_id), meta = row.meta;
       if (!q) continue;
       const sameFolder = t.folder_id === q.folder_id;
@@ -171,7 +178,7 @@ export class Worktrees {
     if (!r) return;
     if (p.spec) this.save(t.id, { ...r, spec: p.spec, status: 'preparing', reason: undefined, retryIntegration: false,
       result: r.result ? { ...r.result, status: 'running', head: undefined, changedPaths: undefined, reason: undefined } : undefined });
-    else this.save(t.id, { ...r, status: 'serial', reason: r.status === 'serial' ? r.reason : p.reason });
+    else this.save(t.id, { ...r, status: 'serial', reason: r.status === 'serial' ? r.reason : undefined });
   }
   event(tid: number, result: WorktreeResult) {
     const r = this.record(tid);
@@ -214,7 +221,7 @@ export class Worktrees {
     if (expectedHead !== r.result?.head) throw new HttpError(409, '검토한 커밋이 바뀌었습니다. 새 작업 결과를 확인하세요');
     if (!this.devices.online(t.device_id) || !this.devices.get(t.device_id)?.worktrees) throw new HttpError(503, 'Worktree를 만든 기기의 연결과 버전을 확인하세요');
     const folderPath = this.devices.get(t.device_id)?.folders.find((f) => f.id === t.folder_id)?.path;
-    if (this.active(t.device_id).some((a) => !a.meta.readOnly && (this.store.task(a.task_id!)?.folder_id === t.folder_id || this.hasOverlap({ repo: r.spec!.repo, folderPath }, a.meta))) ||
+    if (this.active(t.device_id).some((a) => a.meta.readOnlyEnforced !== true && (this.store.task(a.task_id!)?.folder_id === t.folder_id || this.hasOverlap({ repo: r.spec!.repo, folderPath }, a.meta))) ||
         this.integrations(t.device_id).some((a) => a.id !== t.id && this.hasOverlap({ repo: r.spec!.repo, folderPath }, { repo: (JSON.parse(a.body) as Record).spec?.repo }))) throw new HttpError(409, '같은 저장소의 실행 또는 통합이 끝난 뒤 다시 시도하세요');
     this.save(t.id, { ...r, status: 'integrating', reason: undefined, retryIntegration: false });
     this.merging.add(t.id);
@@ -233,7 +240,7 @@ export class Worktrees {
       const status = e instanceof HttpError && [400, 403, 404, 409].includes(e.status) ? 'failed' : 'integrating';
       this.save(t.id, { ...r, status, retryIntegration: status === 'failed', reason: status === 'failed' ? errorText(e) : `기기의 통합 결과 확인 필요: ${errorText(e)}. 다시 통합을 요청해 상태를 확인하세요.` });
       throw e;
-    } finally { this.merging.delete(t.id); changed(); this.wake(); }
+    } finally { this.merging.delete(t.id); this.reset(t.device_id); changed(); this.wake(); }
     return this.view(t.id);
   }
 }

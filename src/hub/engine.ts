@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { READ_ONLY_BACKEND, READ_ONLY_PROTOCOL, READ_ONLY_UNSUPPORTED, READ_ONLY_UPGRADE } from '../cli/read-only.ts';
 import { SKILL_ID } from '../cli/skills.ts';
 import { noTokens, type BackendId, type RunEvent, type RunSpec, type Tokens } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
@@ -15,7 +16,7 @@ import { pickFace } from './characters.ts';
 import { Fallback, type Origin } from './fallback.ts';
 import { broken, windowIn } from './failure.ts';
 import { Memory } from './memory.ts';
-import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, type FolderView } from './prompt.ts';
+import { COMPACT_REQUEST, earlierWork, opening, READ_ONLY_WORKER, readMessages, renderMessage, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, type FolderView } from './prompt.ts';
 import { Quota } from './quota.ts';
 import { TaskExecution } from './task-execution.ts';
 import { TaskQueue } from './task-queue.ts';
@@ -103,7 +104,7 @@ export class Engine {
     this.quota.onChange = this.fallback.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
     devices.onEvent = (device, runId, seq, event) => {
       const r = this.store.runRow(runId);
-      if (r && (!(r.meta.worktree || r.meta.skillBound || r.kind === 'image') || r.device_id === device)) this.onEvent(runId, seq, event);
+      if (r && (!(r.meta.worktree || r.meta.skillBound || r.meta.readOnlyEnforced || r.kind === 'image') || r.device_id === device)) this.onEvent(runId, seq, event);
     };
     devices.onOnline = (deviceId) => this.resume(deviceId);
   }
@@ -148,7 +149,7 @@ export class Engine {
       this.quota.reconnect(deviceId);
       this.worktrees.reset(deviceId);
       for (const r of runs) {
-        if ((r.meta.worktree && r.meta.stopRequested) || (r.kind === 'image' && r.meta.dropped)) void this.devices.call(deviceId, 'run.stop', { runId: r.id }).catch(() => {});
+        if (((r.meta.worktree || r.meta.readOnlyEnforced) && r.meta.stopRequested) || (r.kind === 'image' && r.meta.dropped)) void this.devices.call(deviceId, 'run.stop', { runId: r.id }).catch(() => {});
         this.devices.replay(deviceId, r.id, this.live.get(r.id)?.seq ?? r.seq);
       }
       for (const { id } of projects) { this.tick(id); this.pump(id); }
@@ -158,7 +159,8 @@ export class Engine {
   folderViews(projectId: string): FolderView[] {
     return this.store.folders(projectId).map((f) => {
       const d = this.devices.get(f.device_id), dir = d?.folders.find((x) => x.id === f.folder_id);
-      return { label: f.label, device: d?.name ?? '(없는 기기)', platform: d?.platform ?? '?', path: dir?.path ?? '(등록 해제된 폴더)', access: dir?.access ?? 'none', online: !!d?.online, note: f.note };
+      return { label: f.label, device: d?.name ?? '(없는 기기)', platform: d?.platform ?? '?', path: dir?.path ?? '(등록 해제된 폴더)', access: dir?.access ?? 'none', online: !!d?.online, note: f.note,
+        worktrees: d?.worktrees === true, readOnlyBackend: dir && d?.online && d.readOnlyTasks === READ_ONLY_PROTOCOL && d.backends.some((b) => b.ready && b.id === READ_ONLY_BACKEND) ? READ_ONLY_BACKEND : undefined };
     });
   }
 
@@ -248,12 +250,13 @@ export class Engine {
     const keep = this.usable(project, session);
     const choice: Choice = keep ? decide(this.state(project, session, guessTokens(inputs.reduce((n, m) => n + bytes(m.body), 0)))) : { fresh: true, reason: session ? '백엔드나 모델이 바뀜' : '첫 대화' };
     if (choice.compact) { this.compact(projectId); return; } // 요약이 끝나면 tick이 다시 온다
-    const settings = settingsBlock(project, folders), marks = memory.marks();
+    const policy = !project.solo ? this.worktrees.projectView(projectId) : undefined;
+    const settings = settingsBlock(project, folders, policy), marks = memory.marks();
     const seen = { model: project.model, settings, memory: marks };
     const small = this.smaller.delete(projectId);
     let prompt: string, system: string | undefined, past = { text: '', gap: false };
     if (choice.fresh) {
-      system = systemPrompt(project, folders, memory);
+      system = systemPrompt(project, folders, memory, policy);
       past = opening(this.store, projectId, ids, small);
       prompt = past.text + turn(inputs, [], late);
     } else {
@@ -289,11 +292,11 @@ export class Engine {
   private launchRun(runId: string, pid: string, deviceId: string, spec: Omit<RunSpec, 'runId'>): void {
     this.live.set(runId, { seq: 0, text: '' });
     this.emit({ type: 'usage', projectId: pid });
-    this.devices.call(deviceId, 'run.start', { ...spec, runId }).catch((e) => {
+    this.devices.call(deviceId, spec.readOnly ? 'run.startReadOnly' : 'run.start', { ...spec, runId }).catch((e) => {
       // 연결이 막 끊겼다면 기기가 받았을 수도 있다. 다시 붙으면 replay가 가려 준다.
       if (this.devices.online(deviceId)) {
-        if (spec.worktree && (e.status === 504 || e.status === 503)) this.devices.replay(deviceId, runId, this.live.get(runId)?.seq ?? 0);
-        else this.onEvent(runId, 1, { t: 'end', ok: false, text: '', error: errorText(e) });
+        if ((spec.worktree || spec.readOnly) && (e.status === 504 || e.status === 503)) this.devices.replay(deviceId, runId, this.live.get(runId)?.seq ?? 0);
+        else this.onEvent(runId, 1, { t: 'end', ok: false, text: '', error: errorText(e), ...(spec.readOnly ? { blocked: true } : {}) });
       }
     });
   }
@@ -408,7 +411,7 @@ export class Engine {
   }
 
   private finish(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
-    if ((run.meta.worktree && run.meta.stopRequested) || (run.kind === 'image' && run.meta.dropped)) e = { ...e, ok: false, error: '중단됨' };
+    if (((run.meta.worktree || run.meta.readOnlyEnforced) && run.meta.stopRequested) || (run.kind === 'image' && run.meta.dropped)) e = { ...e, ok: false, error: '중단됨' };
     if (run.kind === 'image') {
       const file = this.draftPath(run.project_id, run.id);
       if (e.ok && !existsSync(file)) e = { ...e, ok: false, error: '사용할 수 있는 이미지 시안을 받지 못했습니다' };
@@ -574,7 +577,10 @@ export class Engine {
       case 'task.start': this.startTask(pid, a as any, chain.hops, chain.person); return null;
       case 'task.send': this.sendTask(this.ownTask(pid, a.task), String(a.text ?? ''), chain.hops, chain.person); return null;
       case 'task.stop': this.settle(this.stopTask(this.ownTask(pid, a.task)).catch((e) => log('작업 중단 실패:', errorText(e)))); return null;
-      case 'task.read': { const t = this.ownTask(pid, a.task); return `[${t.status}] ${clip(t.result ?? '(no report yet)', 16_000, '… [cut]')}`; }
+      case 'task.read': {
+        const t = this.ownTask(pid, a.task), reason = t.status === 'queued' ? this.worktrees.view(t.id)?.reason : undefined;
+        return `[${t.status}${this.store.taskReadOnly(t.id) ? ', read-only' : ''}] ${clip(reason ?? t.result ?? '(no report yet)', 16_000, '… [cut]')}`;
+      }
       case 'memory.save': case 'memory.forget': this.memoryAction(pid, a); return null;
       case 'memory.read': {
         const m = this.memory(pid), keys = Array.isArray(a.keys) ? a.keys.map(String) : [String(a.key ?? '')];
@@ -619,12 +625,19 @@ export class Engine {
     return t;
   }
 
-  startTask(pid: string, a: { folder: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string; device?: string; skill?: string; confirmed?: boolean } & WorktreeInput, hops = 0, person = true): number {
+  startTask(pid: string, a: { folder: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string; device?: string; skill?: string; confirmed?: boolean; readOnly?: unknown } & WorktreeInput, hops = 0, person = true): number {
     const p = this.store.project(pid)!, folder = this.store.folders(pid).find((f) => f.label === a.folder);
     if (!folder) throw new HttpError(400, `no linked folder "${a.folder}"; linked: ${this.store.folders(pid).map((f) => f.label).join(', ') || 'none'}`);
     if (!String(a.instructions ?? '').trim()) throw new HttpError(400, 'instructions are empty');
     const backend: BackendId = a.backend ? backendId(a.backend) : p.work_backend, base = this.fallback.brain(p, backend), named = a.model ?? null;
     const model = named ?? base.model, effort = a.effort ?? (named === null ? base.effort : backend === p.work_backend ? p.work_effort : null);
+    if (a.readOnly !== undefined && typeof a.readOnly !== 'boolean') throw new HttpError(400, 'readOnly는 true/false이어야 합니다');
+    if (a.readOnly) {
+      if (named !== null && typeof named !== 'string') throw new HttpError(400, '읽기 전용 작업의 모델 값이 올바르지 않습니다');
+      if (a.worktree === true || a.paths !== undefined || a.skill !== undefined) throw new HttpError(400, '읽기 전용 작업에는 Worktree, 수정 경로 또는 스킬을 지정할 수 없습니다');
+      if ((backend !== p.work_backend || (named !== null && named !== base.model)) && (!person || a.confirmed !== true))
+        throw new HttpError(409, '읽기 전용 작업의 다른 서비스/모델은 사용자가 전달을 확인한 뒤 confirmed:true로 지정하세요');
+    }
     if (a.skill !== undefined) {
       if (!person || p.solo || p.archived) throw new HttpError(403, '스킬 지정은 활성 프로젝트에서 사용자가 요청한 작업에만 할 수 있습니다');
       if (typeof a.skill !== 'string' || !SKILL_ID.test(a.skill) || a.backend !== 'pi' || a.device !== folder.device_id)
@@ -645,6 +658,7 @@ export class Engine {
       this.logTask(tid, 'origin', JSON.stringify({ backend, model, effort, explicit: !!(a.backend || a.model), preset: named === null && base.preset } satisfies Origin));
       if (worktree) this.worktrees.save(tid, worktree);
       if (a.skill !== undefined) this.logTask(tid, 'skill', a.skill);
+      if (a.readOnly === true) this.logTask(tid, 'read-only', 'true');
       this.logTask(tid, 'user', String(a.instructions));
       return tid;
     });
@@ -681,12 +695,12 @@ export class Engine {
       this.store.update('tasks', { id: t.id }, { next_prompt: null, ...(now.status === 'queued' ? { status: 'stopped', updated_at: Date.now() } : {}) });
       if (now.status === 'queued') this.taskQueue.clear(t.id);
       const active = this.store.one<RunRow>(`SELECT * FROM runs WHERE task_id=? AND status='running'`, t.id);
-      if (active?.meta.worktree) this.store.update('runs', { id: active.id }, { meta: { ...active.meta, stopRequested: true } });
+      if (active && (active.meta.worktree || active.meta.readOnlyEnforced)) this.store.update('runs', { id: active.id }, { meta: { ...active.meta, stopRequested: true } });
     });
     this.quota.clear(t.id);
     this.fallback.done(t.id);
     const run = this.store.one<RunRow>(`SELECT * FROM runs WHERE task_id=? AND status='running'`, t.id);
-    if (run && (!run.meta.worktree || this.devices.online(run.device_id))) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
+    if (run && (!(run.meta.worktree || run.meta.readOnlyEnforced) || this.devices.online(run.device_id))) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
     this.pumpAll();
   }
@@ -739,10 +753,18 @@ export class Engine {
   private pumpAll(): void { for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT project_id FROM tasks WHERE status='queued'`)) this.pump(p.project_id); }
 
   private skillDispatchAllowed(t: Task, device: ReturnType<Devices['get']>, access: unknown): boolean {
-    const pid = t.project_id, tid = t.id, project = this.store.project(pid);
-    const bound = project && !project.archived && this.store.folders(pid).some((f) => f.label === t.label && f.device_id === t.device_id && f.folder_id === t.folder_id);
-    if (bound && (access === 'work' || access === 'full') && device?.skillCatalog === 1 && t.backend === 'pi') return true;
-    const error = '스킬 작업의 폴더 연결, 권한 또는 실행 환경이 바뀌었습니다. 사용자에게 확인하고 다시 조회하세요';
+    if (this.linkedTask(t) && (access === 'work' || access === 'full') && device?.skillCatalog === 1 && t.backend === 'pi') return true;
+    this.blockDispatch(t, '스킬 작업의 폴더 연결, 권한 또는 실행 환경이 바뀌었습니다. 사용자에게 확인하고 다시 조회하세요');
+    return false;
+  }
+
+  private linkedTask(t: Task): boolean {
+    const p = this.store.project(t.project_id);
+    return !!p && !p.archived && this.store.folders(t.project_id).some((f) => f.label === t.label && f.device_id === t.device_id && f.folder_id === t.folder_id);
+  }
+
+  private blockDispatch(t: Task, error: string): void {
+    const { id: tid, project_id: pid } = t;
     this.store.tx(() => {
       this.store.update('tasks', { id: tid, status: 'queued' }, { status: 'blocked', next_prompt: null, updated_at: Date.now(), result: error });
       this.taskQueue.clear(tid);
@@ -756,30 +778,44 @@ export class Engine {
     this.emit({ type: 'task', projectId: pid, id: tid });
     this.emit({ type: 'project', id: pid });
     queueMicrotask(() => this.tick(pid));
-    return false;
   }
 
   /** Assign from the existing queue; only a dispatched run reserves an execution slot. */
   private pump(pid: string): void {
     if (this.paused) return;
+    // Preserve queue order during a short Git probe in this lane. A known failure,
+    // dependency, quota/approval wait or a different lane must not reserve this slot.
+    const checking = new Set<string>();
     for (const { id: tid } of this.taskQueue.list(pid)) {
       const queued = this.store.task(tid);
       if (queued?.status !== 'queued' || !queued.next_prompt || !this.devices.online(queued.device_id)) continue;
       const device = this.devices.get(queued.device_id), access = device?.folders.find((f) => f.id === queued.folder_id)?.access;
-      const skill = this.store.taskSkill(tid);
+      const skill = this.store.taskSkill(tid), readOnly = this.store.taskReadOnly(tid);
+      if (readOnly) {
+        const isolation = this.worktrees.record(tid);
+        const reason = !access || !this.linkedTask(queued) ? '읽기 전용 작업의 등록 폴더 또는 프로젝트 연결을 확인할 수 없습니다' :
+          skill !== undefined || isolation?.requested || isolation?.spec ? '읽기 전용 작업은 스킬·Worktree와 함께 실행할 수 없습니다' :
+          device?.readOnlyTasks !== READ_ONLY_PROTOCOL ? READ_ONLY_UPGRADE : queued.backend !== READ_ONLY_BACKEND ? READ_ONLY_UNSUPPORTED :
+          !queued.model?.trim() ? '읽기 전용 OpenRouter 작업에는 모델이 필요합니다' :
+          !device.backends.some((b) => b.id === queued.backend && b.ready) ? '실행 기기에서 읽기 전용 OpenRouter를 사용할 수 없습니다' : undefined;
+        if (reason) { this.blockDispatch(queued, reason); continue; }
+      }
       if (skill !== undefined && !this.skillDispatchAllowed(queued, device, access)) continue;
-      const plan = this.worktrees.plan(queued, device);
-      const hold = plan.waiting ?? this.worktrees.busy(queued, plan, access);
+      const lane = JSON.stringify([queued.device_id, queued.folder_id]);
+      const plan = this.worktrees.plan(queued, device, readOnly);
+      if (plan.checking) checking.add(lane);
+      const hold = plan.waiting ?? (!readOnly && checking.has(lane) ? '앞선 작업의 Git 저장소 확인 중' : this.worktrees.busy(queued, plan));
       if (hold) {
         this.quota.lapse(tid);
         if (this.worktrees.noteWait(queued, hold)) this.emit({ type: 'task', projectId: pid, id: tid });
         continue;
       }
-      if (!this.fallback.vet(queued)) continue;
+      if (!readOnly && !this.fallback.vet(queued)) continue;
       let t = this.store.task(tid)!;
       let config = this.store.taskConfig(t.id);
       const state = this.quota.check(t);
       if (state === 'wait') {
+        if (readOnly) continue;
         const to = this.fallback.consider(t);
         if (!to) continue;
         this.fallback.move(t, to, to.by);
@@ -791,7 +827,7 @@ export class Engine {
       const spec = this.store.tx((): Omit<RunSpec, 'runId'> | null => {
         const now = this.store.task(t.id);
         if (now?.status !== 'queued' || !now.next_prompt || now.backend !== t.backend || now.model !== t.model || now.effort !== t.effort ||
-          this.store.taskConfig(t.id)?.id !== config?.id || this.worktrees.busy(now, plan, access) || this.store.one(`SELECT 1 FROM runs WHERE task_id=? AND status='running'`, t.id)) return null;
+          this.store.taskConfig(t.id)?.id !== config?.id || this.worktrees.busy(now, plan) || this.store.one(`SELECT 1 FROM runs WHERE task_id=? AND status='running'`, t.id)) return null;
         const last = this.store.one<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1', t.id);
         const before = last && !now.native_id ? earlierWork(this.store, t.id, now.next_prompt, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES) : '';
         const edit = config && JSON.parse(config.body);
@@ -800,13 +836,13 @@ export class Engine {
         this.taskQueue.clear(t.id);
         this.worktrees.begin(now, plan);
         this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
-          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, ...(skill !== undefined ? { skillBound: true } : {}), repo: plan.repo, folderPath: plan.folderPath, ...(access === 'read' ? { readOnly: true } : {}) } });
-        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, worktree: plan.spec, ...(skill === undefined ? {} : { skill }), system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
+          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, ...(skill !== undefined ? { skillBound: true } : {}), repo: plan.repo, folderPath: plan.folderPath, ...(readOnly ? { readOnlyEnforced: true } : {}) } });
+        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, worktree: plan.spec, ...(readOnly ? { readOnly: true } : {}), ...(skill === undefined ? {} : { skill }), system: readOnly ? READ_ONLY_WORKER : plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
           prompt: `${plan.spec ? `Expected edit scope (repo-relative): ${JSON.stringify(plan.spec.paths)}\n\n` : ''}${now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}`}` };
       });
       if (!spec) continue;
       this.chains.delete(t.id);
-      this.worktrees.forget(t);
+      if (!readOnly) this.worktrees.forget(t);
       this.launchRun(runId, pid, t.device_id, spec);
       this.fallback.done(t.id);
       this.quota.clear(t.id);
@@ -835,13 +871,24 @@ export class Engine {
     const worktree = run.meta.worktree ? this.worktrees.finish(t.id, e.ok, stopped, verified, e.error) : null;
     const status: Task['status'] = stopped ? 'stopped' : e.blocked ? 'blocked' : !e.ok || worktree === 'failed' ? 'failed' : worktree ? 'blocked' : 'done';
     if (why && run.meta.preserveSession) this.logTask(t.id, 'note', '기존 세션을 이어 갈 수 없어 변경한 설정으로 새 세션을 열거나 과거 기록을 다시 보내지 않았습니다.');
-    this.store.update('tasks', { id: t.id }, { status: t.next_prompt ? 'queued' : status, native_id: why ? (run.meta.preserveSession ? t.native_id : null) : run.native_id ?? t.native_id, model: t.model ?? run.model, result, updated_at: Date.now() });
+    const hostActions = e.ok && !run.meta.readOnlyEnforced && actions.length + reply.errors.length > 0;
+    // A worker can be between CLI runs while its host lookup is pending. It must not
+    // satisfy a dependency yet, including after a restart before the lookup finishes.
+    const awaitHost = hostActions && status === 'done' && !t.next_prompt;
+    this.store.update('tasks', { id: t.id }, { status: t.next_prompt ? 'queued' : awaitHost ? 'blocked' : status, native_id: why ? (run.meta.preserveSession ? t.native_id : null) : run.native_id ?? t.native_id, model: t.model ?? run.model, result, updated_at: Date.now() });
     const chain: Chain = run.meta.chain ?? START, asked = this.fallback.requested(t.id), moved = asked && asked.backend !== run.backend ? `\n\n(host: ran on ${[run.backend, run.model].filter(Boolean).join(' ')} instead of ${[asked.backend, asked.model].filter(Boolean).join(' ')}, as the person allowed, because the subscription was short)` : '';
     const w = worktree ? this.worktrees.view(t.id) : null;
     const isolated = w ? `\n\n(host: Worktree ${w.status}${w.branch ? ` on ${w.branch}` : ''}${w.reason ? ` — ${w.reason}` : ''}. ${w.status === 'ready' ? 'Not integrated. Verify the report/tests and get explicit user approval before task integrate.' : 'Not integrated; the task checkout is preserved if created.'})` : '';
     const report = (note = ''): void => this.reportTask(run, e, status, result, chain, note + moved + isolated);
     return () => {
-      if (e.ok && actions.length + reply.errors.length) this.settle(this.actTask(t.id, actions, reply.errors, chain).then((note) => { if (note !== null) report(note); }).catch((err) => log('작업 명령 처리 실패:', err)));
+      if (run.meta.readOnlyEnforced && actions.length + reply.errors.length) report('\n\n(host: daemon actions are disabled for read-only investigations; none ran.)');
+      else if (hostActions) this.settle(this.actTask(t.id, actions, reply.errors, chain).then((note) => {
+        if (note === null) return; // lookup result was fed back to the worker
+        if (awaitHost) this.store.run(`UPDATE tasks SET status='done',updated_at=? WHERE id=? AND status='blocked' AND next_prompt IS NULL
+          AND ?=(SELECT id FROM runs WHERE task_id=tasks.id ORDER BY rowid DESC LIMIT 1)`, Date.now(), t.id, run.id);
+        report(note);
+        if (awaitHost) { this.emit({ type: 'task', projectId: t.project_id, id: t.id }); this.pumpAll(); }
+      }).catch((err) => log('작업 명령 처리 실패:', err)));
       else report();
     };
   }

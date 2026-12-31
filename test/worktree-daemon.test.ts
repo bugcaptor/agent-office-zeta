@@ -12,7 +12,7 @@ import { Engine } from '../src/hub/engine.ts';
 import { Store, type Task } from '../src/hub/store.ts';
 import { HttpHub } from '../src/server/http.ts';
 
-const files = { left: '왼쪽 file.txt', right: 'right file.txt', cancel: 'cancel.txt' } as const;
+const files = { left: '왼쪽 file.txt', right: 'right file.txt', cancel: 'cancel.txt', follow: 'follow.txt' } as const;
 type Job = keyof typeof files;
 type Worker = { cwd: string; branch: string; runId: string };
 type TaskView = Pick<Task, 'status' | 'result'> & { worktree?: ReturnType<Engine['worktrees']['view']> };
@@ -45,7 +45,7 @@ function installClaude(bin: string, gates: string, git: string): void {
       emit({ type: 'system', subtype: 'init', session_id: session, model: 'claude-haiku-5-5', cwd });
       // A project report can trigger a chat turn; it must not act like a worker.
       if (!args.includes('--permission-mode')) return finish('Fixture received the report.');
-      const job = /^Fixture job: (left|right|cancel)$/m.exec(prompt)?.[1];
+      const job = /^Fixture job: (left|right|cancel|follow)$/m.exec(prompt)?.[1];
       assert.ok(job, 'missing fixture job in worker prompt');
       const file = files[job], content = 'after ' + job + '\\n';
       const branch = git('branch', '--show-current');
@@ -127,9 +127,9 @@ test('worktree daemon runs disjoint workers concurrently, integrates reviewed ch
   assert.equal((await api<Policy>('GET', policy)).effective.enabled, false);
   assert.deepEqual((await api<Policy>('PUT', policy, { enabled: true, max: 2 })).effective, { enabled: true, max: 2 });
 
-  const start = async (job: Job) => (await api<{ id: number }>('POST', `/projects/${pid}/tasks`, {
+  const start = async (job: Job, dependsOn?: number[]) => (await api<{ id: number }>('POST', `/projects/${pid}/tasks`, {
     folder: 'repo', title: `Edit ${files[job]}`, instructions: `Fixture job: ${job}\nEdit ${files[job]} and verify its contents.`,
-    worktree: true, paths: [files[job]],
+    worktree: true, paths: [files[job]], dependsOn,
   })).id;
   const detail = async (id: number) => (await api<{ task: TaskView }>('GET', `/tasks/${id}`)).task;
   const waitFor = async (id: number, status: Task['status']) => {
@@ -198,6 +198,9 @@ test('worktree daemon runs disjoint workers concurrently, integrates reviewed ch
   assert.equal(head(repo), base);
   assert.deepEqual([contents('left'), contents('right'), contents('cancel')], [initial('left'), initial('right'), initial('cancel')]);
 
+  const follow = await start('follow', [first, second]);
+  assert.equal((await detail(follow)).status, 'queued');
+  assert.equal((await detail(follow)).worktree?.base, undefined);
   await api('POST', `/tasks/${first}/integrate`, { head: base }, 409); // refuses stale approval without applying either branch
   assert.equal(head(repo), base);
   const approvedLeft = await api<TaskView>('POST', `/tasks/${first}/integrate`, { head: head(left.cwd) });
@@ -206,6 +209,7 @@ test('worktree daemon runs disjoint workers concurrently, integrates reviewed ch
   assert.deepEqual([contents('left'), contents('right')], [edited('left'), initial('right')]);
   assert.ok(!existsSync(left.cwd) && existsSync(right.cwd));
   assert.equal((await detail(second)).worktree?.status, 'ready');
+  assert.equal((await detail(follow)).status, 'queued', 'a ready-but-unintegrated second dependency is insufficient');
   const approvedRight = await api<TaskView>('POST', `/tasks/${second}/integrate`, { head: head(right.cwd) });
   assert.equal(approvedRight.worktree?.status, 'integrated', JSON.stringify(approvedRight));
   assert.equal(approvedRight.status, 'done');
@@ -213,7 +217,19 @@ test('worktree daemon runs disjoint workers concurrently, integrates reviewed ch
   assert.equal(git(repo, 'branch', '--show-current').trim(), 'main');
   assert.equal(git(repo, 'status', '--porcelain'), '');
 
-  assert.ok(!existsSync(right.cwd));
+  const postIntegration = head(repo);
+  assert.notEqual(postIntegration, base);
+  const follower = await worker('follow', follow);
+  assert.equal(head(follower.cwd), postIntegration);
+  assert.equal((await detail(follow)).worktree?.base, postIntegration);
+  assert.equal(contents('left', follower.cwd), edited('left'));
+  assert.equal(contents('right', follower.cwd), edited('right'));
+  release('follow');
+  const readyFollow = await waitFor(follow, 'blocked');
+  assert.equal(readyFollow.worktree?.status, 'ready', JSON.stringify(readyFollow));
+  await api('POST', `/tasks/${follow}/integrate`, { head: head(follower.cwd) });
+  assert.equal(contents('follow'), edited('follow'));
+  assert.ok(!existsSync(right.cwd) && !existsSync(follower.cwd));
   assert.equal(git(repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/aoz/').trim(), cancelled.branch);
   const worktrees = git(repo, 'worktree', 'list', '--porcelain').split('\n');
   assert.equal(worktrees.filter((line) => line.startsWith('worktree ')).length, 2);

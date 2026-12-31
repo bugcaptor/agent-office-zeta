@@ -27,6 +27,7 @@ const folders = {
 
 class WorktreeDevice extends FakeDevice {
   capable = true;
+  readOnlyCapable = true;
   inspections: string[] = [];
   integrations: { folderId: string; worktree: WorktreeSpec; head: string }[] = [];
   integrationStatus: 'integrated' | 'conflict' = 'integrated';
@@ -35,13 +36,18 @@ class WorktreeDevice extends FakeDevice {
 
   override info(): DeviceInfo {
     return {
-      id: this.id, name: this.id, platform: 'linux', version: '0', backends: [],
+      id: this.id, name: this.id, platform: 'linux', version: '0', backends: [{ id: 'openrouter', label: 'Fixture API', kind: 'api', ready: true, detail: null }],
+      ...(this.readOnlyCapable ? { readOnlyTasks: 1 } : {}),
       folders: Object.entries(folders).map(([name, folder]) => ({ name, ...folder })),
       ...(this.capable ? { worktrees: true } : {}),
     };
   }
 
   override async call(method: string, params: unknown): Promise<unknown> {
+    if (method === 'run.startReadOnly') {
+      assert.equal((params as RunSpec).readOnly, true);
+      return super.call('run.start', params);
+    }
     if (method === 'worktree.inspect') {
       const { folderId } = params as { folderId: string };
       this.inspections.push(folderId);
@@ -90,9 +96,10 @@ function office(t: TestContext, { file = ':memory:', dev = new WorktreeDevice(),
     for (const [label, folder] of Object.entries(folders)) store.insert('project_folders', { project_id: pid, device_id: dev.id, folder_id: folder.id, label });
     return pid;
   };
-  const start = async (pid: string, args: { folder?: keyof typeof folders; paths?: string[]; dependsOn?: number[] } = {}) => {
-    const { folder = 'repo', paths, dependsOn } = args;
-    const id = engine.startTask(pid, { folder, instructions: 'Synthetic task', ...(paths ? { worktree: true, paths } : {}), dependsOn });
+  const start = async (pid: string, args: { folder?: keyof typeof folders; paths?: string[]; dependsOn?: number[]; readOnly?: boolean } = {}) => {
+    const { folder = 'repo', paths, dependsOn, readOnly } = args;
+    const id = engine.startTask(pid, { folder, instructions: 'Synthetic task', ...(paths ? { worktree: true, paths } : {}), dependsOn,
+      ...(readOnly ? { readOnly, backend: 'openrouter', model: 'fixture/read', confirmed: true } : {}) });
     await settle();
     return id;
   };
@@ -203,8 +210,8 @@ test('Worktree policy overrides are per project, and lowering max drains existin
   assert.deepEqual(policy.projectView(limited).effective, { enabled: true, max: 4 });
 });
 
-for (const fallback of ['policy off', 'read-only folder', 'non-Git folder', 'unsupported device'] as const) {
-  test(`Worktree request preserves legacy scheduling on ${fallback}`, async (t) => {
+for (const [fallback, reason] of Object.entries({ 'policy off': /정책이 꺼져/, 'read-only folder': /읽기 권한/, 'non-Git folder': /not a Git repository/, 'unsupported device': /지원하지 않습니다/ })) {
+  test(`Worktree request never falls back to the original checkout on ${fallback}`, async (t) => {
     const s = office(t), pid = s.project('legacy');
     if (fallback === 'policy off') {
       s.engine.setWorktreePolicy(pid, { enabled: false, max: null });
@@ -215,23 +222,25 @@ for (const fallback of ['policy off', 'read-only folder', 'non-Git folder', 'uns
     const readOnly = fallback === 'read-only folder';
     const folder = readOnly ? 'docs' : fallback === 'non-Git folder' ? 'plain' : 'repo';
     const first = await s.start(pid, { folder, paths: ['a'] });
-    const second = await s.start(pid, { folder, paths: ['b'] });
-
-    assert.equal(s.task(first).status, 'running');
-    assert.equal(s.spec(first).worktree, undefined);
-    assert.equal(s.engine.worktrees.view(first)?.status, 'serial');
-    if (readOnly) assert.equal(s.task(second).status, 'running');
-    else s.waiting(second);
+    const direct = await s.start(pid, { folder });
+    s.waiting(first);
+    assert.match(s.engine.worktrees.view(first)?.reason ?? '', reason);
+    assert.equal(s.task(direct).status, 'running', 'the ineligible Worktree never reserves the folder');
+    assert.equal(s.spec(direct).worktree, undefined);
     assert.deepEqual([...new Set(s.dev.inspections)], fallback === 'non-Git folder' ? [folders.plain.id] : []);
-    await s.finish(first);
-    assert.equal(s.task(first).status, 'done');
-    assert.equal(s.task(second).status, 'running');
-    assert.equal(s.spec(second).worktree, undefined);
+    await s.finish(direct);
+    s.waiting(first);
+    if (fallback === 'policy off') {
+      s.engine.setWorktreePolicy(pid, { enabled: true });
+      await settle();
+      assert.equal(s.task(first).status, 'running');
+      assert.deepEqual(s.worktree(first).paths, ['a']);
+    }
     assert.deepEqual(s.dev.integrations, []);
   });
 }
 
-test('Worktree ready waits for explicit integration; a dependency then dispatches as a serial writer', async (t) => {
+test('Worktree ready waits for explicit integration; afterward the dependent retains its Worktree request', async (t) => {
   const s = office(t), pid = s.project('dependency');
   const prerequisite = await s.start(pid, { paths: ['a'] });
   const dependent = await s.start(pid, { paths: ['b'], dependsOn: [prerequisite] });
@@ -258,13 +267,10 @@ test('Worktree ready waits for explicit integration; a dependency then dispatche
   assert.equal(s.engine.worktrees.view(prerequisite)?.status, 'integrated');
   assert.equal(s.task(prerequisite).status, 'done');
   assert.equal(s.task(dependent).status, 'running');
-  assert.equal(s.spec(dependent).worktree, undefined);
-  assert.equal(s.engine.worktrees.view(dependent)?.status, 'serial');
+  assert.deepEqual(s.worktree(dependent).paths, ['b']);
+  assert.equal(s.engine.worktrees.view(dependent)?.status, 'preparing');
 
   const next = await s.start(pid, { paths: ['c'] });
-  s.waiting(next);
-  await s.finish(dependent);
-  assert.equal(s.task(dependent).status, 'done');
   assert.equal(s.task(next).status, 'running');
   assert.deepEqual(s.worktree(next).paths, ['c']);
 });
@@ -413,11 +419,11 @@ test('Worktree stop requested offline survives restart and overrides a replayed 
 
 test('Read-only tasks do not block worktree runs or integration, and broken worktree sessions wait cleanly', async (t) => {
   const s = office(t), pid = s.project('mixed');
-  const reader = await s.start(pid, { folder: 'docs' });
+  const reader = await s.start(pid, { readOnly: true });
   assert.equal(s.task(reader).status, 'running');
   const isolated = await s.start(pid, { paths: ['a'] });
   assert.equal(s.task(isolated).status, 'running');
-  const readerWhileWorktree = await s.start(pid, { folder: 'docs' });
+  const readerWhileWorktree = await s.start(pid, { readOnly: true });
   assert.equal(s.task(readerWhileWorktree).status, 'running');
 
   await s.finish(isolated, 'ready');
@@ -438,6 +444,117 @@ test('Read-only tasks do not block worktree runs or integration, and broken work
   await settle();
   assert.equal(s.task(resumed).status, 'queued');
   assert.equal(s.engine.worktrees.view(resumed)?.status, 'waiting');
+});
+
+test('The first eligible isolated writer keeps queue order during inspection, not during a dependency wait', async (t) => {
+  const s = office(t), pid = s.project('ordered');
+  s.engine.pause();
+  const dir = await s.start(pid), isolated = await s.start(pid, { paths: ['src/known'] });
+  const waiting = await s.start(pid, { paths: ['src/next'], dependsOn: [dir] });
+  s.engine.moveTask(pid, waiting, { first: true });
+  s.engine.moveTask(pid, isolated, { after: waiting });
+  assert.deepEqual(s.engine.taskQueue.list(pid).map((t) => t.id), [waiting, isolated, dir]);
+  s.engine.start();
+  assert.equal(s.launches().length, 0, 'the direct writer cannot preempt the first eligible isolation while its Git probe is in flight');
+  await settle();
+  assert.equal(s.task(isolated).status, 'running');
+  s.waiting(dir); s.waiting(waiting);
+  await s.finish(isolated, 'ready');
+  assert.equal(s.task(dir).status, 'running');
+  s.waiting(waiting);
+  s.dev.end(s.spec(dir).runId, '', 'fixture failure');
+  await settle();
+  assert.equal(s.task(dir).status, 'failed');
+  s.waiting(waiting);
+  assert.match(s.engine.worktrees.view(waiting)?.reason ?? '', /선행 작업 .*대기/);
+  assert.equal(s.task(await s.start(pid, { paths: ['independent'] })).status, 'running');
+});
+
+test('A successful CLI turn with an outstanding host lookup has not yet completed a dependency', async (t) => {
+  const s = office(t), pid = s.project('continuation');
+  const writer = await s.start(pid), dependent = await s.start(pid, { paths: ['b'], dependsOn: [writer] });
+  const lookup = Promise.withResolvers<string>();
+  s.engine.daemon = () => lookup.promise;
+  s.dev.send(s.spec(writer).runId, { t: 'session', id: 'writer-session' });
+  s.dev.end(s.spec(writer).runId, 'looking up\n\n```aoz\n{"do":"aoz","run":"task show","args":{"task":1}}\n```');
+  await settle();
+  assert.equal(s.task(writer).status, 'blocked');
+  s.waiting(dependent);
+  lookup.resolve('lookup results');
+  await settle();
+  assert.equal(s.task(writer).status, 'running');
+  assert.match(s.spec(writer).prompt, /lookup results/);
+  s.waiting(dependent);
+  await s.finish(writer);
+  assert.equal(s.task(dependent).status, 'running');
+  assert.deepEqual(s.worktree(dependent).paths, ['b']);
+});
+
+test('Worktree policy and read-only capabilities reach fresh and resumed orchestrators', async (t) => {
+  const s = office(t), pid = s.project('prompt');
+  s.engine.say(pid, 'Plan independent modifications and investigation.');
+  assert.match(s.dev.last.system!, /Effective Worktree for this project: on \(global\), max 3/);
+  assert.match(s.dev.last.system!, /FIRST independently deliverable edit/);
+  assert.match(s.dev.last.system!, /enforced read-only backend: openrouter/);
+  s.dev.answer('I will plan.');
+  s.engine.setWorktreePolicy(pid, { enabled: false, max: 1 });
+  s.engine.say(pid, 'Continue planning.');
+  assert.ok(s.dev.last.session);
+  assert.match(s.dev.last.prompt, /Effective Worktree for this project: off \(project\), max 1 \(project\)/);
+  assert.match(s.dev.last.prompt, /readOnly:true/);
+  s.store.update('projects', { id: pid }, { work_backend: 'openrouter', work_model: 'fixture/read' });
+  s.dev.answer('I delegated the inspection.\n\n```aoz\n{"do":"task.start","folder":"repo","readOnly":true,"instructions":"inspect"}\n```');
+  await settle();
+  assert.equal(s.dev.last.readOnly, true);
+  assert.equal(s.store.taskReadOnly(1), true);
+});
+
+test('Explicit read-only survives persistence and resume, stays parallel with a direct writer, and ignores daemon actions', async (t) => {
+  const file = join(home, 'read-only-restart.db');
+  const s = office(t, { file }), pid = s.project('read-only');
+  const direct = await s.start(pid);
+  const reader = await s.start(pid, { readOnly: true });
+  assert.equal(s.task(direct).status, 'running');
+  assert.equal(s.spec(reader).readOnly, true);
+  assert.equal(s.runs(reader)[0].meta.readOnlyEnforced, true);
+  const calls = t.mock.fn(async () => 'unexpected');
+  s.engine.daemon = calls;
+  s.dev.send(s.spec(reader).runId, { t: 'session', id: 'read-session' });
+  s.dev.end(s.spec(reader).runId, 'finding\n\n```aoz\n{"do":"aoz","run":"message send","args":{"to":"other","text":"do work"}}\n```');
+  await settle();
+  assert.equal(calls.mock.callCount(), 0);
+  assert.equal(s.task(reader).status, 'done');
+  await s.finish(direct);
+  s.close();
+
+  const re = office(t, { file, dev: s.dev, restart: true });
+  assert.equal(re.store.taskReadOnly(reader), true);
+  const writer = await re.start(pid);
+  re.engine.sendTask(re.task(reader), 'Read more, no edits.');
+  await settle();
+  assert.equal(re.task(writer).status, 'running');
+  assert.equal(re.spec(reader).session, 'read-session');
+  assert.equal(re.spec(reader).readOnly, true);
+  await re.finish(reader);
+  re.dev.readOnlyCapable = false;
+  re.engine.sendTask(re.task(reader), 'Try the same session with an old device.');
+  assert.equal(re.task(reader).status, 'blocked');
+  assert.match(re.task(reader).result!, /업데이트/);
+  assert.equal(re.runs(reader).length, 2);
+});
+
+test('Unsupported explicit read-only starts are blocked and a read folder or text does not exempt an ordinary CLI', async (t) => {
+  const s = office(t), pid = s.project('read-only-denied');
+  const id = s.engine.startTask(pid, { folder: 'repo', readOnly: true, instructions: 'investigate' });
+  assert.equal(s.task(id).status, 'blocked');
+  assert.match(s.task(id).result!, /백엔드는 강제 읽기 전용/);
+  assert.equal(s.runs(id).length, 0);
+  assert.throws(() => s.engine.startTask(pid, { folder: 'repo', readOnly: true, instructions: 'read', backend: 'openrouter', model: 'fixture/read' }), /confirmed:true/);
+  const old = await s.start(pid, { folder: 'docs' });
+  assert.equal(s.spec(old).readOnly, undefined);
+  const text = s.engine.startTask(pid, { folder: 'docs', instructions: 'readOnly:true, never write' });
+  s.waiting(text);
+  assert.equal(s.runs(old)[0].meta.readOnlyEnforced, undefined);
 });
 
 test('Deleting a project without preserved worktrees cleans up its project worktree override', async (t) => {

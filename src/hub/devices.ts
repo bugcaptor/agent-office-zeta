@@ -1,5 +1,6 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import type { WebSocket } from 'ws';
+import { READ_ONLY_PROTOCOL, READ_ONLY_UPGRADE, validateReadOnlyRun } from '../cli/read-only.ts';
 import type { RunEvent, RunSpec } from '../cli/types.ts';
 import type { Device, DeviceInfo } from '../device/device.ts';
 import type { Load } from '../device/load.ts';
@@ -73,6 +74,12 @@ export class Devices {
     }
     const remote = this.remotes.get(id);
     if (!remote?.info) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
+    if (method === 'run.startReadOnly' || (method === 'run.start' && (params as RunSpec)?.readOnly !== undefined && (params as RunSpec).readOnly !== false)) {
+      if (method !== 'run.startReadOnly' || remote.info.readOnlyTasks !== READ_ONLY_PROTOCOL) throw new HttpError(409, READ_ONLY_UPGRADE);
+      validateReadOnlyRun(params as RunSpec);
+    }
+    if (method === 'run.start' && (params as RunSpec)?.worktree !== undefined && remote.info.worktrees !== true)
+      throw new HttpError(409, 'Worktree를 사용하려면 실행 기기의 AOZ를 업데이트하세요');
     // An older daemon would ignore RunSpec.skill and run the task without checking the selection.
     if (remote.info.skillCatalog !== 1 && (method === 'skills.list' || (method === 'run.start' && (params as RunSpec)?.skill !== undefined)))
       throw new HttpError(409, '스킬을 확인하려면 실행 기기의 AOZ를 업데이트하세요');

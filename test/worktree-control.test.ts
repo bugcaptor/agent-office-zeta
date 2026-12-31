@@ -59,6 +59,17 @@ test('task start/show/list and integrate: control options and own-project person
   const { store, engine, control, make } = setup(t), pid = make('start'), other = make('other');
   const original = await control.run('task start', { project: pid, ...args }) as any;
   assert.equal(original.worktree, undefined);
+  assert.equal(original.readOnly, undefined);
+  const investigation = await control.run('task start', { project: pid, ...args, read_only: true }) as any;
+  assert.equal(investigation.readOnly, true);
+  assert.equal((await control.run('task show', { task: investigation.id }) as any).readOnly, true);
+  await assert.rejects(control.run('task start', { project: pid, ...args, read_only: true, readOnly: false }), { status: 400 });
+  await assert.rejects(control.run('task start', { project: pid, ...args, readOnly: 'true' }), { status: 400 });
+  await assert.rejects(control.run('task start', { project: pid, ...args, readOnly: true, worktree: true }), { status: 400 });
+  await assert.rejects(control.run('task start', { project: pid, ...args, readOnly: true, skill: 'skill-x' }), { status: 400 });
+  await assert.rejects(control.run('message send', { to: other, text: 'edit' }, { kind: 'task', task: store.task(investigation.id)!, chain: personChain }), { status: 403 });
+  await assert.rejects(engine.approveSwitch(store.task(investigation.id)!, { to: 'codex' }), /읽기 전용 작업은 다른 서비스로 전환/);
+  await assert.rejects(engine.changeTaskExecution(investigation.id, { backend: 'openrouter' }), /읽기 전용 작업은 다른 서비스로 전환/);
   await assert.rejects(control.run('task start', { project: pid, ...args, worktree: true, depends_on: '1,,2' }), { status: 400 });
   const started = await control.run('task start', { project: pid, ...args, worktree: true, paths: 'src/a, src/b', depends_on: ` ${original.id} ` }) as any;
   assert.deepEqual(started.worktree.paths, ['src/a', 'src/b']);
@@ -110,6 +121,10 @@ test('worktree HTTP routes: settings, task detail filtering, and blocked run hea
   await assert.rejects(request('PUT', settings, { max: '8' }), { status: 400 });
   await assert.rejects(request('PUT', '/projects/missing/worktree', { enabled: true }), { status: 404 });
   await assert.rejects(request('POST', `/projects/${pid}/tasks`, { ...args, worktree: true, paths: 'src/a,src/b' }), { status: 400 });
+  const { id: readId } = await request('POST', `/projects/${pid}/tasks`, { ...args, readOnly: true });
+  const read = await request('GET', `/tasks/${readId}`);
+  assert.equal(read.task.readOnly, true);
+  assert.ok(!read.log.some((row: any) => row.kind === 'read-only'));
   const { id } = await request('POST', `/projects/${pid}/tasks`, { ...args, worktree: true, paths: ['src/a'] });
   readyTask(store, id);
   const view = await request('GET', `/tasks/${id}`);

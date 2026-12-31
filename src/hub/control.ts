@@ -1,6 +1,7 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { composePortraitPrompt } from '../../web/prompt.js';
+import { READ_ONLY_SWITCH_DENIED } from '../cli/read-only.ts';
 import { isAccess, type PermissionDenial } from '../cli/types.ts';
 import { backendId, type Device, type Folder } from '../device/device.ts';
 import type { HubLink } from '../device/link.ts';
@@ -205,20 +206,24 @@ export class Control {
       alternatives: this.alternatives(t.id) } : undefined;
   }
   private alternatives(tid: number): object | undefined {
+    if (this.p.store.taskReadOnly(tid)) return { note: READ_ONLY_SWITCH_DENIED };
     const { waiting, ready } = this.p.engine.fallback.brief(tid);
     return waiting ? { note: '사용자가 바꾸지 않고 기다리기로 했습니다' } : ready.length ? { available: ready, note: '다른 AI로 바꾸는 것은 사용자가 웹의 작업 화면에서 허용해야 합니다' } : undefined;
   }
   taskView(t: Task, last = lastTaskExecution(this.taskRun(t.id))): object {
     const requested = this.requested(t, this.p.engine.fallback.requested(t.id)) ?? undefined;
     const { source: executionSource, backend, model, effort, effortState } = taskDisplay(t, last);
-    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskWorktree(t.id), updated: new Date(t.updated_at).toISOString() };
+    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t), updated: new Date(t.updated_at).toISOString() };
   }
-  taskWorktree(tid: number) {
-    const worktree = this.p.engine.worktrees.view(tid);
-    return worktree ? { worktree } : {};
+  taskMode(t: Pick<Task, 'id' | 'status' | 'device_id'>) {
+    const worktree = this.p.engine.worktrees.view(t.id), readOnly = this.p.store.taskReadOnly(t.id);
+    return { ...(worktree ? { worktree } : {}), ...(readOnly ? { readOnly, ...(t.status === 'queued' && !this.p.devices.online(t.device_id) ? { readOnlyWaiting: '읽기 전용 작업의 실행 기기가 오프라인입니다' } : {}) } : {}) };
   }
   queueView(pid: string) {
-    return this.p.engine.taskQueue.list(pid).map(({ id, device_id, folder_id, label, title, queuePosition }) => ({ id, deviceId: device_id, folderId: folder_id, folder: label, title, queuePosition, waiting: this.waiting({ id, status: 'queued' })?.for }));
+    return this.p.engine.taskQueue.list(pid).map(({ id, device_id, folder_id, label, title, queuePosition }) => {
+      const t = { id, device_id, status: 'queued' as const }, mode = this.taskMode(t);
+      return { id, deviceId: device_id, folderId: folder_id, folder: label, title, queuePosition, ...mode, waiting: this.waiting(t)?.for ?? mode.readOnlyWaiting ?? mode.worktree?.reason };
+    });
   }
   projectTasks(pid: string) {
     type Row = Pick<Task, 'id' | 'project_id' | 'device_id' | 'folder_id' | 'label' | 'title' | 'backend' | 'model' | 'effort' | 'status' | 'character_id' | 'created_at' | 'updated_at'>;
@@ -238,7 +243,7 @@ export class Control {
       ORDER BY t.id DESC`, pid, pid)
       .map(({ run_device_id, run_device_name, origin, runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported, ...t }) => {
         const hold = this.hold(t), last = lastTaskExecution({ runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported });
-        return { ...t, ...this.taskWorktree(t.id), hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
+        return { ...t, ...this.taskMode(t), hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
       });
     const queued = new Map(list.filter((t) => t.status === 'queued').map((t) => [t.id, t]));
     return [...this.p.engine.taskQueue.list(pid).map(({ id, queuePosition }) => ({ ...queued.get(id)!, queuePosition })),
@@ -340,6 +345,7 @@ export class Control {
 
   /** 이름 붙은 명령 하나를 돌린다. `aoz`와, 데몬이 돌리는 세션의 aoz 블록이 부른다. */
   async run(asked: string, p: any, by: Caller = { kind: 'cli' }): Promise<unknown> {
+    if (by.kind === 'task' && this.p.store.taskReadOnly(by.task.id)) throw new HttpError(403, '읽기 전용 조사에서는 데몬 명령을 실행할 수 없습니다');
     const name = asked.trim().replace(/^aoz\s+/, '').replace(/\s+/g, ' ');
     if (name === 'help' && by.kind !== 'cli') return sessionHelp(by.kind, p?.command);
     const op = Object.hasOwn(OPS, name) ? OPS[name] : null;
@@ -403,10 +409,11 @@ function worktreePolicyPatch({ enabled, max }: { enabled?: unknown; max?: unknow
     ...(max === undefined ? {} : { max: max === 'inherit' ? null : typeof max === 'string' && /^\d+$/.test(max) ? Number(max) : max }),
   };
 }
-function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: unknown }): Parameters<Engine['startTask']>[1] {
-  const { depends_on, dependsOn = depends_on, paths, ...rest } = a;
+function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: unknown; read_only?: unknown }): Parameters<Engine['startTask']>[1] {
+  const { depends_on, dependsOn = depends_on, read_only, readOnly = read_only, paths, ...rest } = a;
+  if (read_only !== undefined && a.readOnly !== undefined && read_only !== a.readOnly) throw new HttpError(400, 'readOnly와 read_only가 서로 다릅니다');
   return {
-    ...rest,
+    ...rest, readOnly,
     ...(paths === undefined ? {} : { paths: typeof paths === 'string' ? paths.split(',').map((v) => v.trim()) : paths }),
     ...(dependsOn === undefined ? {} : { dependsOn: typeof dependsOn === 'string' ? dependsOn.split(',').map((v) => {
       const id = Number(v);
@@ -457,7 +464,7 @@ export const OPS: Record<string, Op> = {
     const p = by.kind === 'project' ? c.project(by.project.id) : c.project(a.project);
     return projectSkills(c.p.store, c.p.devices, p, a);
   } },
-  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, device: { doc: '스킬 지정 시 skill list의 기기 id' }, skill: { doc: 'skill list 후보의 스킬 id' }, confirmed: { doc: '스킬 작업의 기본 백엔드/모델과 다른 실행 대상을 사용자가 확인함', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, paths: { doc: '작업할 저장소 상대 경로 (쉼표로 구분 또는 JSON 배열)' }, depends_on: { doc: '먼저 마칠 작업 번호 (쉼표로 구분 또는 JSON의 dependsOn 배열)' } },
+  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, device: { doc: '스킬 지정 시 skill list의 기기 id' }, skill: { doc: 'skill list 후보의 스킬 id' }, confirmed: { doc: '스킬·읽기 전용 작업의 기본 백엔드/모델과 다른 실행 대상을 사용자가 확인함', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, read_only: { doc: '강제 읽기 전용 조사 (JSON: readOnly). 지원 기기와 OpenRouter 필요', type: 'boolean' }, paths: { doc: '작업할 저장소 상대 경로 (쉼표로 구분 또는 JSON 배열)' }, depends_on: { doc: '먼저 마칠 작업 번호 (쉼표로 구분 또는 JSON의 dependsOn 배열)' } },
     run: (c, a, by) => {
       const p = c.project(a.project);
       if (a.skill !== undefined && by.kind === 'project' && p.id !== by.project.id) throw new HttpError(403, '스킬 작업은 자기 프로젝트에서만 시작할 수 있습니다');

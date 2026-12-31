@@ -7,6 +7,7 @@ import { EFFORTS } from '../../web/backends.js';
 import { ADAPTERS } from '../cli/adapters.ts';
 import { SKILL_ID, SKILL_QUERY_LIMIT } from '../cli/skills.ts';
 import { track } from '../cli/orphans.ts';
+import { READ_ONLY_PROTOCOL, validateReadOnlyRun } from '../cli/read-only.ts';
 import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
 import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type RunEvent, type RunSpec, type WorkModel, type WorktreeResult, type WorktreeSpec } from '../cli/types.ts';
 import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/openrouter.ts';
@@ -24,7 +25,7 @@ export interface Folder extends FolderPermissions { id: string; name: string; pa
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null; image?: true }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
-export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; skillCatalog?: 1; update?: UpdateView }
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; readOnlyTasks?: typeof READ_ONLY_PROTOCOL; skillCatalog?: 1; update?: UpdateView }
 
 const ROOT = resolve(import.meta.dirname, '../..');
 type Sink = (runId: string, seq: number, event: RunEvent) => void;
@@ -73,7 +74,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, skillCatalog: 1, update: publicUpdate(this.updates?.view) ?? undefined };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, readOnlyTasks: READ_ONLY_PROTOCOL, skillCatalog: 1, update: publicUpdate(this.updates?.view) ?? undefined };
   }
 
   async detect(): Promise<void> {
@@ -100,7 +101,12 @@ export class Device {
   async call(method: string, p: any): Promise<unknown> {
     switch (method) {
       case 'update.check': return this.updates?.request({ action: 'check' }); // fixed, read-only remote capability; never forwards inputs
-      case 'run.start': return this.start(p);
+      case 'run.start':
+        if (p?.readOnly !== undefined && p.readOnly !== false) throw new HttpError(400, '읽기 전용 실행에는 run.startReadOnly가 필요합니다');
+        return this.start(p);
+      case 'run.startReadOnly':
+        if (p?.readOnly !== true) throw new HttpError(400, '읽기 전용 실행에 readOnly:true가 필요합니다');
+        return this.start(p);
       case 'run.stop': return this.stop(p.runId);
       case 'run.ack': return this.ack(p.runId);
       case 'worktree.inspect': {
@@ -253,6 +259,7 @@ export class Device {
   }
 
   start(spec: RunSpec): null {
+    validateReadOnlyRun(spec);
     if (this.runs.has(spec.runId)) return null; // 재접속으로 두 번 온 요청
     if (spec.mode === 'image' && !this.backends.some((b) => b.id === spec.backend && b.image)) throw new HttpError(409, '이 기기에 선택한 이미지 생성 기능이 없습니다');
     const run: Run = { abort: new AbortController(), events: [], stopped: false, ended: false };
@@ -302,8 +309,9 @@ export class Device {
           this.emit(spec.runId, run, { t: 'worktree', worktree: checkout.running });
           folder = { ...authorize(), path: checkout.path };
           if (!checkout.resumed && spec.session) spec = { ...spec, session: undefined };
-        } else if (effectiveAccess(folder.access) !== 'read') {
-          // A plain non-Git folder (possibly a parent of a repo) still holds a path lease.
+        } else if (spec.readOnly !== true) {
+          // Only the enforced tool boundary can bypass a lease. Legacy CLI folder settings
+          // still apply at launch, but are not a certificate of read-only behavior.
           const repo = await worktreeRepo(folder.path).catch(() => undefined);
           release = this.worktrees.claim({ kind: 'direct', path: folder.path, repo });
         }
@@ -328,6 +336,7 @@ export class Device {
 
   private async executeBackend(spec: RunSpec, run: Run, folder: Folder | null): Promise<Extract<RunEvent, { t: 'end' }>> {
     const current = () => {
+      if (spec.readOnly && folder) return { ...this.folder(folder.id), access: 'read' as const };
       if ((!spec.worktree && !spec.skill) || !folder) return folder;
       const registered = this.folder(folder.id);
       if (effectiveAccess(registered.access) === 'read') throw new Error(spec.worktree ? 'Read-only folders cannot use worktrees' : '스킬을 지정한 작업에는 work 또는 full 폴더가 필요합니다');

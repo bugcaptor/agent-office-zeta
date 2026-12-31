@@ -186,4 +186,11 @@ test('실제 aoz 블록, 명령 도움말, CLI/HTTP를 통해 같은 순서를 �
   assert.deepEqual(view.tasks.filter((q: any) => q.status === 'queued').map((q: any) => q.id), [b, c, a]);
   const detail = await (await get(`/tasks/${b}`)).json() as any;
   assert.deepEqual(detail.log.map((r: any) => r.kind), ['user'], '순위 메타데이터는 사용자 이력이 아니다');
+  assert.match((await cli('start', '--help')).stdout, /--read-only/);
+  const reader = JSON.parse((await cli('start', '--project', p, '--folder', 'repo', '--instructions', 'Only inspect', '--read-only')).stdout);
+  assert.equal(reader.readOnly, true);
+  assert.equal(reader.status, 'blocked', 'an older CLI device is not silently treated as a writable worker');
+  assert.match(reader.result, /업데이트/);
+  assert.equal(s.runs(reader.id).length, 0);
+  assert.deepEqual(s.order(p), [b, c, a]);
 });

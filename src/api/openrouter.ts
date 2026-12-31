@@ -5,7 +5,8 @@ import type { Access, LimitWindow, RunEvent, RunSpec, WorkModel } from '../cli/t
 import { hasTokenCounts, noTokens } from '../cli/types.ts';
 import { clip, dataDir, digest, errorText, imageType, writeAtomic } from '../util.ts';
 import { secret } from './secrets.ts';
-import { toolsFor, useTool } from './tools.ts';
+import { validateReadOnlyRun } from '../cli/read-only.ts';
+import { readOnlyTools, toolsFor, useReadOnlyTool, useTool } from './tools.ts';
 
 const base = (): string => process.env.OPENROUTER_BASE_URL ?? 'https://openrouter.ai/api/v1';
 const MAX_STEPS = 100;
@@ -14,7 +15,7 @@ interface Message { role: string; content: any; tool_calls?: any[]; tool_call_id
 interface Saved { model: string; messages: Message[] }
 
 const finite = (n: number | undefined): number | undefined => (Number.isFinite(n) ? n : undefined);
-const file = (session: string): string => join(dataDir(), 'api-sessions', `${session.replace(/[^\w-]/g, '_')}.json`);
+const file = (session: string, readOnly: boolean): string => join(dataDir(), readOnly ? 'api-read-sessions' : 'api-sessions', `${session.replace(/[^\w-]/g, '_')}.json`);
 
 function headers(): Record<string, string> {
   const key = secret('openrouter');
@@ -211,12 +212,15 @@ async function request(body: any, signal: AbortSignal, onText: (d: string) => vo
 
 /** API 직접 호출. 대화는 요청 한 번, 작업은 도구를 다 쓸 때까지 반복한다. */
 export async function runApi(spec: RunSpec, folder: { path: string; access: Access } | null, signal: AbortSignal, emit: (e: RunEvent) => void): Promise<{ text: string; error?: string }> {
+  validateReadOnlyRun(spec);
+  const readOnly = spec.readOnly === true;
+  if (readOnly && !folder) throw new Error('읽기 전용 실행에 등록된 폴더가 없습니다');
   if (!spec.model) return { text: '', error: 'OpenRouter는 모델을 지정해야 합니다. 예: anthropic/claude-sonnet-5.6' };
   loadWindows();
   const session = spec.session ?? randomUUID();
   let messages: Message[] = [];
   if (spec.session) {
-    try { messages = (JSON.parse(readFileSync(file(session), 'utf8')) as Saved).messages; } catch { return { text: '', error: 'session not found: 저장된 API 대화가 없습니다' }; }
+    try { messages = (JSON.parse(readFileSync(file(session, readOnly), 'utf8')) as Saved).messages; } catch { return { text: '', error: 'session not found: 저장된 API 대화가 없습니다' }; }
   } else if (spec.system || folder) {
     messages.push({ role: 'system', content: [spec.system, folder && `You are a coding agent working in the folder ${folder.path} on ${process.platform}. Use the tools; paths are relative to that folder. When finished, reply with a short report of what you did and what you verified.`].filter(Boolean).join('\n\n') });
   }
@@ -233,7 +237,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
       if (step && text && !text.endsWith('\n')) emit({ t: 'text', delta: '\n\n' });
       const { message, usage, finish } = await request({
         model: spec.model, session_id: session, messages: withCacheMarks(spec.model, messages, ttl),
-        ...(folder ? { tools: toolsFor(folder.access) } : {}), ...(spec.effort ? { reasoning: { effort: spec.effort } } : {}),
+        ...(readOnly ? { tools: readOnlyTools(), provider: { allow_fallbacks: false } } : folder ? { tools: toolsFor(folder.access) } : {}), ...(spec.effort ? { reasoning: { effort: spec.effort } } : {}),
       }, signal, (delta) => emit({ t: 'text', delta }), (model) => emit({ t: 'model', model })).catch((e) => {
         emit({ t: 'usage-part', at: Date.now(), model: spec.model, tokens: null });
         throw e;
@@ -259,7 +263,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
         try {
           const args = JSON.parse(call.function.arguments || '{}');
           emit({ t: 'tool', name: call.function.name, detail: clip(String(args.command ?? args.path ?? args.pattern ?? ''), 200) });
-          result = await useTool(call.function.name, args, folder.path, folder.access, signal, spec.runId, !!spec.worktree);
+          result = readOnly ? useReadOnlyTool(call.function.name, args, folder.path, signal) : await useTool(call.function.name, args, folder.path, folder.access, signal, spec.runId, !!spec.worktree);
         } catch (e) { result = `오류: ${errorText(e)}`; }
         messages.push({ role: 'tool', tool_call_id: call.id, content: result });
       }
@@ -269,7 +273,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
   // 답을 받지 못한 끝부분은 저장하지 않는다. 짝이 없는 도구 호출이 남으면 다음 요청이 거절된다.
   while (messages.length && messages.at(-1)!.role !== 'assistant') messages.pop();
   if (messages.at(-1)?.tool_calls) messages.pop();
-  if (messages.some((m) => m.role === 'assistant')) writeAtomic(file(session), JSON.stringify({ model: spec.model, messages } satisfies Saved));
+  if (messages.some((m) => m.role === 'assistant')) writeAtomic(file(session, readOnly), JSON.stringify({ model: spec.model, messages } satisfies Saved));
   if (measured) emit({ t: 'usage', tokens, cumulative: false, costUsd: priced ? cost : undefined, context: context || undefined, window: finite(windows?.of.get(spec.model)), model: spec.model, ttl: tokens.cacheWrite1h ? '1h' : undefined });
   return { text, error };
 }

@@ -2,7 +2,7 @@ import { until } from './helpers.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -11,7 +11,7 @@ import { Device } from '../src/device/device.ts';
 import { DeviceWorktrees, validateWorktreeSpec } from '../src/device/worktree.ts';
 
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^git_/i.test(key))),
-  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+  LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'test@example.invalid',
   GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'test@example.invalid' };
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 function fixture(t: TestContext) {
@@ -52,7 +52,24 @@ test('worktree.inspect returns one canonical identity for primary, linked, and s
   const readonly = await worktrees.inspect(repo, false);
   assert.equal(readonly.repo, common);
   assert.match(readonly.reason!, /Read-only/);
-  assert.match((await worktrees.inspect(dir, true)).reason!, /not a Git repository/);
+  // TMP/TEMP can live inside a checkout. Check Git discovery independently so the
+  // test distinguishes a non-repository from a non-primary directory in an ancestor repo.
+  let ancestor: string | undefined;
+  try { ancestor = git(dir, 'rev-parse', '--absolute-git-dir'); }
+  catch (e) {
+    const gitError = e as { status?: number; stderr?: string };
+    assert.equal(gitError.status, 128);
+    assert.match(String(gitError.stderr), /not a git repository/i);
+  }
+  const outside = await worktrees.inspect(dir, true);
+  if (ancestor) {
+    t.diagnostic('Fixture temp directory is inside an ancestor repository; testing non-primary refusal');
+    assert.equal(outside.repo, realpathSync(git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir')));
+    assert.match(outside.reason!, /primary/);
+  } else {
+    assert.equal(outside.repo, undefined);
+    assert.match(outside.reason!, /not a Git repository/);
+  }
 });
 
 test('worktree.integrate lands independent same-base changes sequentially, removes only owned ready checkouts, and is idempotent', async (t) => {
@@ -229,9 +246,25 @@ test('worktrees refuse tracked or redirected reserved roots and redirected exclu
   const externalExclude = join(outside, 'exclude');
   writeFileSync(externalExclude, 'keep outside\n');
   rmSync(exclude);
-  symlinkSync(externalExclude, exclude, 'file');
-  assert.match((await worktrees.inspect(repo, true)).reason!, /Unsafe Git info\/exclude/);
-  assert.equal(readFileSync(externalExclude, 'utf8'), 'keep outside\n');
+  const rejectExclude = async () => {
+    assert.match((await worktrees.inspect(repo, true)).reason!, /Unsafe Git info\/exclude/);
+    await assert.rejects(worktrees.open('f', repo, spec('a.txt')), /Unsafe Git info\/exclude/);
+    assert.equal(readFileSync(externalExclude, 'utf8'), 'keep outside\n');
+  };
+  let fileSymlink = true;
+  try { symlinkSync(externalExclude, exclude, 'file'); }
+  catch (e) {
+    if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+    fileSymlink = false;
+    t.diagnostic('File symlinks are not permitted here; checking hard-link and junction refusal');
+  }
+  if (fileSymlink) { await rejectExclude(); rmSync(exclude); }
+  linkSync(externalExclude, exclude);
+  await rejectExclude();
+  const info = join(repo, '.git', 'info');
+  rmSync(info, { recursive: true });
+  symlinkSync(outside, info, 'junction'); // Redirection coverage even without file-symlink privilege.
+  await rejectExclude();
 });
 
 test('Git worktree operations do not execute configured hooks or overwrite ignored originals', async (t) => {
@@ -323,7 +356,7 @@ test('Device advertises worktree inspect and refuses worktree starts and integra
   parallel(); wt();
 });
 
-test('Device allows read-only runs on the same repository while a worktree run is active', async (t) => {
+test('Device does not treat a CLI read folder as a certified read-only run while a worktree lease is active', async (t) => {
   const { home, repo, spec } = fixture(t);
   const saved = process.env.AOZ_HOME, savedPath = process.env.PATH, bin = join(home, 'bin'), gate = join(home, 'gate');
   mkdirSync(bin, { recursive: true });
@@ -355,7 +388,8 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', result: isRead 
   await until(() => wtRunning, 'worktree run running');
   device.start({ runId: 'run-ro', backend: 'claude', mode: 'work', folderId: ro.id, prompt: 'ro' });
   await until(() => ends.has('run-ro'), 'read-only run finished');
-  assert.equal(ends.get('run-ro')?.ok, true, ends.get('run-ro')?.error);
+  assert.equal(ends.get('run-ro')?.ok, false);
+  assert.match(ends.get('run-ro')?.error ?? '', /busy/);
   writeFileSync(gate, 'go');
   await until(() => ends.has('run-wt'), 'worktree run finished');
   assert.equal(ends.get('run-wt')?.ok, true, ends.get('run-wt')?.error);

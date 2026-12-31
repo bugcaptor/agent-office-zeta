@@ -1,5 +1,5 @@
 import { home } from './helpers.ts';
-import { file, HOUR, LimitDevice, MIN, settle, setup, START, win } from './limit-device.ts';
+import { file, HOUR, LimitDevice, MIN, settle, setup, START, testFolder, win } from './limit-device.ts';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -78,7 +78,7 @@ test('넉넉하면 바로 시작하고, 부족하면 세워 두었다가 초기�
 test('주간 한도와 모델별 한도: 다른 모델의 작업은 막지 않는다', async (t) => {
   const s = setup(t), a = s.project('a', 'claude'), week = START + 60 * HOUR;
   s.dev.windows.claude = [win('5시간', 10), win('주간', 60, week), win('주간 Opus', 98, week)];
-  const opus = await s.start(a, { model: 'opus' }), sonnet = await s.start(a, { model: 'sonnet' });
+  const opus = await s.start(a, { model: 'opus' }), sonnet = await s.start(a, { model: 'sonnet', folder: 'repo' });
   assert.deepEqual([s.hold(opus)?.windows.map((w) => w.name), s.task(sonnet).status], [['주간 Opus'], 'running']);
   // 5시간 한도가 초기화되어도 주간 한도가 막고 있으면 기다린다
   s.dev.windows.claude = [win('5시간', 0, START + 8 * HOUR), win('주간', 60, week), win('주간 Opus', 98, week)];
@@ -94,7 +94,7 @@ test('기다리는 작업은 폴더, 다른 백엔드, 대화를 막지 않는�
   s.dev.windows.codex = [win('5시간', 99)];
   s.dev.windows.claude = [win('5시간', 10)];
   const held = await s.start(a, { folder: 'repo' });
-  const other = await s.start(a, { folder: 'repo', backend: 'claude' }), pi = await s.start(a, { backend: 'pi' }), api = await s.start(a, { backend: 'openrouter' });
+  const other = await s.start(a, { folder: 'repo', backend: 'claude' }), pi = await s.start(a, { backend: 'pi' }), api = await s.start(a, { backend: 'openrouter', folder: s.folder(a, 'api') });
   assert.deepEqual([held, other, pi, api].map((i) => s.task(i).status), ['queued', 'running', 'running', 'running']);
   assert.ok(!s.dev.asked.some((x) => x.backend === 'pi' || x.backend === 'openrouter'), '구독이 없는 백엔드에는 묻지 않는다');
   s.engine.say(a, '안녕');
@@ -167,17 +167,17 @@ test('한도를 모르거나 읽지 못하면 그대로 시작하고, 다 쓴 �
   s.dev.broken = true;
   assert.equal(s.task(await s.start(a)).status, 'running', '읽지 못함');
   s.dev.broken = false; s.dev.forget(); await s.pass(2 * MIN);
-  assert.equal(s.task(await s.start(a, { backend: 'agy' })).status, 'running', '한도 정보가 없음');
+  assert.equal(s.task(await s.start(a, { backend: 'agy', folder: s.folder(a, 'agy') })).status, 'running', '한도 정보가 없음');
 
   s.dev.windows.claude = [win('5시간', 97)];
-  const soft = await s.start(a, { backend: 'claude' });
+  const soft = await s.start(a, { backend: 'claude', folder: s.folder(a, 'claude') });
   assert.equal(s.hold(soft)?.kind, 'short');
   s.dev.broken = true;
   await s.pass(31 * MIN);
   assert.equal(s.task(soft).status, 'running', '오래된 예상만으로 계속 세워 두지 않는다');
 
   s.dev.broken = false; s.dev.windows.codex = [win('5시간', 100)]; await s.pass(10 * MIN);
-  const full = await s.start(a);
+  const full = await s.start(a, { folder: 'repo' });
   assert.equal(s.hold(full)?.kind, 'exhausted');
   s.dev.broken = true;
   await s.pass(31 * MIN);
@@ -199,7 +199,7 @@ test('기기가 한도를 답하지 않아도 작업은 20초 안에 시작한�
 test('함께 시작하는 작업: 필요량을 모르면 하나씩 여유를 더 두고, 사용량이 보이면 푼다', async (t) => {
   const s = setup(t), a = s.project('a'), b = s.project('b');
   s.dev.windows.codex = [win('5시간', 88)];
-  const ids = [s.engine.startTask(a, { folder: 'docs', instructions: '1' }), s.engine.startTask(b, { folder: 'docs', instructions: '2' }), s.engine.startTask(a, { folder: 'docs', instructions: '3' })];
+  const ids = [s.engine.startTask(a, { folder: 'docs', instructions: '1' }), s.engine.startTask(b, { folder: 'repo', instructions: '2' }), s.engine.startTask(a, { folder: s.folder(a, 'third'), instructions: '3' })];
   await settle();
   assert.equal(s.dev.asked.filter((x) => x.backend === 'codex').length, 1, '같은 한도는 한 번만 읽는다');
   const waiting = ids.filter((i) => s.task(i).status === 'queued');
@@ -231,7 +231,7 @@ test('실측으로 필요량을 배우고, 섞인 실행은 자료로 쓰지 않
   assert.equal(s.runs(mixed)[0].meta.quota.used, undefined);
 
   used = 74; read(); await s.pass(6 * MIN);
-  const list = [1, 2, 3].map(() => s.engine.startTask(a, { folder: 'docs', instructions: '일', model: 'gpt-6.3-astra' }));
+  const list = [1, 2, 3].map((n) => s.engine.startTask(a, { folder: s.folder(a, `budget-${n}`), instructions: '일', model: 'gpt-6.3-astra' }));
   await settle();
   assert.deepEqual(list.map((i) => s.task(i).status), ['running', 'running', 'queued'], '26% 남음: 9+5, 9+9+5, 9+9+9+5');
   const h = s.hold(list[2])!;
@@ -251,7 +251,7 @@ test('같은 계정의 기기끼리만 한도와 예산을 함께 본다', async
   s.store.insert('project_folders', { project_id: a, device_id: far.id, folder_id: 'f2', label: 'far' });
   s.dev.windows.codex = far.windows.codex = [win('5시간', 88)];
   await s.start(a); await s.start(a, { folder: 'far' });
-  const third = await s.start(a, { folder: 'far' });
+  const third = await s.start(a, { folder: s.folder(a, 'far-other', far) });
   assert.equal(s.hold(third)?.others, 2, '다른 기기에서 먼저 시작한 작업도 센다');
   // 계정이 다르면 따로다
   const u = setup(t), b = u.project('b');
@@ -295,7 +295,7 @@ test('설정: 끄면 바로 풀리고 묻지 않으며, 값은 남고 틀린 값
   const first = await s.start(a);
   assert.equal(s.task(first).status, 'running');
   await s.control.run('limits set', { reserve: 20 });
-  const id = await s.start(a);
+  const id = await s.start(a, { folder: 'repo' });
   assert.equal(s.hold(id)?.reserve, 20);
   for (const reserve of [-1, 51, 2.5, '', 'x']) await assert.rejects(s.control.run('limits set', { reserve }), /0~50/);
   await assert.rejects(s.control.run('limits set', { hold: 'maybe' }), /켜기/);
@@ -330,11 +330,10 @@ for (const width of [1440, 390]) test(`Chrome 사용량 회복 대기 ${width}px
   const call = dev.call.bind(dev);
   dev.call = (m, p) => (m === 'models.list' ? Promise.resolve([]) : call(m, p));
   store.insert('projects', { id: pid, name: '게임', device_id: dev.id, backend: 'pi', work_backend: 'codex', created_at: 1 });
-  store.insert('project_folders', { project_id: pid, device_id: dev.id, folder_id: 'f2', label: 'docs' });
   dev.windows.codex = [win('5시간', 97, reset), win('주간', 40, reset + 72 * HOUR)];
   dev.windows.claude = [win('5시간', 100, reset)];
   dev.windows.agy = [win('5시간 Gemini', 20, reset)];
-  const make = async (title: string, backend: string) => { const id = engine.startTask(pid, { folder: 'docs', title, instructions: '일', backend }); await eventually(() => store.task(id)!.status === 'running' || engine.quota.hold(id), title); return id; };
+  const make = async (title: string, backend: string) => { const id = engine.startTask(pid, { folder: testFolder(store, dev, pid, backend), title, instructions: '일', backend }); await eventually(() => store.task(id)!.status === 'running' || engine.quota.hold(id), title); return id; };
   await make('도는 작업', 'pi');
   const short = await make('저장 형식을 새로 정리하고 옛 파일을 옮기는 긴 제목의 작업', 'codex'), full = await make('다 쓴 한도', 'claude');
   const hub = new HttpHub({ store, devices, engine, device: dev as any, link: { status: () => ({ state: 'off' }) } as any }, 0);

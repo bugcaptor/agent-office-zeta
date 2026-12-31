@@ -1,5 +1,5 @@
 import { home } from './helpers.ts';
-import { HOUR, LimitDevice, MIN, settle, setup, START, win } from './limit-device.ts';
+import { HOUR, LimitDevice, MIN, settle, setup, START, testFolder, win } from './limit-device.ts';
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -30,7 +30,9 @@ function office(t: TestContext, o: Parameters<typeof setup>[1] & { pin?: boolean
   const own = async (pid: string, c: object) => { f.setProject(pid, { pin: PIN, ...c }); s.engine.recheck(); await settle(); };
   const show = async (id: number) => await s.control.run('task show', { task: id }) as any;
   const state = (id: number) => [s.task(id).status, s.task(id).backend];
-  return { ...s, f, choices, option, approve, set, own, show, state };
+  let lane = 0;
+  const parallel = (pid: string, args?: object) => s.start(pid, { folder: s.folder(pid, `job-${++lane}`), ...args });
+  return { ...s, f, choices, option, approve, set, own, show, state, parallel };
 }
 
 test('처음 정책은 전환 전 확인: 허용하기 전에는 바꾸지 않고, 이번만 허용은 그 작업만 바꾼다', async (t) => {
@@ -72,20 +74,20 @@ test('처음 정책은 전환 전 확인: 허용하기 전에는 바꾸지 않�
 
 test('프로젝트에서 항상 허용: 기억한 서비스만 묻지 않고 바꾸고, 거두면 다시 묻는다', async (t) => {
   const s = office(t), a = s.project('a'), b = s.project('b');
-  const first = await s.start(a), second = await s.start(a), elsewhere = await s.start(b);
+  const first = await s.start(a), second = await s.parallel(a), elsewhere = await s.parallel(b);
   await s.approve(first, 'claude', { scope: 'project' });
   assert.deepEqual([s.state(first), s.state(second), s.state(elsewhere)], [['running', 'claude'], ['running', 'claude'], ['queued', 'codex']], '함께 기다리던 같은 프로젝트의 작업만 바꾼다');
   assert.deepEqual([(await s.show(first)).switches[0].allowedBy, (await s.show(second)).switches[0].allowedBy], ['프로젝트에서 허용', '프로젝트에서 허용']);
   assert.deepEqual([(s.f.projectView(a) as any).mode, (s.f.projectView(a) as any).services, (s.f.projectView(b) as any).allowed], ['once', ['claude'], []]);
   s.f.setProject(a, { services: [] }); // 거두는 일에는 암호가 필요 없다
-  const third = await s.start(a);
+  const third = await s.parallel(a);
   assert.deepEqual([s.state(third), s.option(third, 'claude').ok], [['queued', 'codex'], true]);
   assert.deepEqual(s.state(first), ['running', 'claude'], '도는 작업은 건드리지 않는다');
   assert.throws(() => s.f.setProject(a, { services: ['claude'] }), /승인 암호를 입력/);
   // 매번 확인으로 바꾸면 기억한 것도 쓰지 않고, 새로 허용할 때 옛 허락이 되살아나지 않는다
   await s.set({ services: { agy: { model: 'gemini-4-pro' } } });
   await s.own(a, { services: ['claude'] }); s.f.setProject(a, { mode: 'ask' });
-  const fourth = await s.start(a);
+  const fourth = await s.parallel(a);
   assert.deepEqual(s.state(fourth), ['queued', 'codex']);
   await s.approve(fourth, 'agy', { scope: 'project' });
   assert.deepEqual([(s.f.projectView(a) as any).mode, (s.f.projectView(a) as any).services], ['once', ['agy']]);
@@ -102,36 +104,36 @@ test('전역 자동 전환: 고른 서비스만, 우선순위대로, 여유를 �
   assert.deepEqual([s.state(none), (await s.show(none)).switches[0].allowedBy], [['running', 'agy'], '전역 설정에서 허용']);
   assert.equal(s.dev.last.model, 'gemini-4-pro');
   await s.set({ order: ['agy', 'claude', 'codex', 'openrouter'], services: { claude: { auto: true } } });
-  assert.deepEqual(s.state(await s.start(a)), ['running', 'agy']);
+  assert.deepEqual(s.state(await s.parallel(a)), ['running', 'agy']);
   await s.set({ order: ['claude', 'agy', 'codex', 'openrouter'] });
-  assert.deepEqual(s.state(await s.start(a)), ['running', 'claude']);
+  assert.deepEqual(s.state(await s.parallel(a)), ['running', 'claude']);
   // 앞선 서비스가 모자라면 다음 것
   s.dev.windows.claude = [win('5시간', 100)]; s.dev.forget(); await s.pass(6 * MIN);
-  assert.deepEqual(s.state(await s.start(a)), ['running', 'agy']);
+  assert.deepEqual(s.state(await s.parallel(a)), ['running', 'agy']);
   // 함께 시작한 작업의 몫까지 세어, 자리가 모자라면 나머지는 기다린다
   s.dev.windows.claude = [win('5시간', 88)]; s.dev.windows.agy = [win('5시간 Gemini', 99)]; s.dev.forget(); await s.pass(6 * MIN);
-  const ids = [1, 2, 3].map((n) => s.engine.startTask(a, { folder: 'docs', instructions: String(n) })); await settle();
+  const ids = [1, 2, 3].map((n) => s.engine.startTask(a, { folder: s.folder(a, `budget-${n}`), instructions: String(n) })); await settle();
   assert.deepEqual(ids.map((i) => s.task(i).status), ['running', 'running', 'queued']);
   assert.deepEqual(ids.map((i) => s.runs(i).length), [1, 1, 0]);
   // 프로젝트에서 금지하면 전역 허용보다 앞선다
   const b = s.project('b');
   await s.own(b, { mode: 'never' });
   s.dev.windows.claude = [win('5시간', 10)]; s.dev.forget(); await s.pass(6 * MIN);
-  const held = await s.start(b), asked = s.dev.asked.length;
+  const held = await s.parallel(b), asked = s.dev.asked.length;
   assert.deepEqual([s.state(held), s.choices(held).mode, s.dev.asked.length], [['queued', 'codex'], 'never', asked]);
   await assert.rejects(s.approve(held, 'claude'), /바꾸지 않게/);
   // 후보에서 빼면 어디서도 쓰지 않는다
   const c = s.project('c');
   await s.own(c, { mode: 'auto', services: ['claude'] });
-  assert.deepEqual(s.state(await s.start(c)), ['running', 'claude']);
+  assert.deepEqual(s.state(await s.parallel(c)), ['running', 'claude']);
   await s.f.set({ services: { claude: { use: false } } });
-  assert.deepEqual(s.state(await s.start(c)), ['queued', 'codex']);
+  assert.deepEqual(s.state(await s.parallel(c)), ['queued', 'codex']);
 });
 
 test('백엔드나 모델을 짚어 시킨 작업과 원래 요청을 모르는 작업은 저절로 바꾸지 않는다', async (t) => {
   const s = office(t), a = s.project('a');
   await s.set({ mode: 'auto', services: { claude: { auto: true } } });
-  const named = await s.start(a, { backend: 'codex' }), model = await s.start(a, { model: 'gpt-6.3-astra' }), old = await s.start(a, { backend: 'codex' }), free = await s.start(a, { effort: 'high' });
+  const named = await s.start(a, { backend: 'codex' }), model = await s.parallel(a, { model: 'gpt-6.3-astra' }), old = await s.parallel(a, { backend: 'codex' }), free = await s.parallel(a, { effort: 'high' });
   s.store.run(`DELETE FROM task_log WHERE task_id=? AND kind='origin'`, old);
   await s.pass(31 * MIN);
   assert.deepEqual([named, model, old, free].map((i) => s.task(i).backend), ['codex', 'codex', 'codex', 'claude']);
@@ -251,11 +253,11 @@ test('데몬을 다시 켜도 정책이 이어지고 한 번만 바꾼다. 동�
   again.engine.start(); again.engine.stop(); await settle(); again.engine.recheck(); await settle(); await again.pass(20_000);
   assert.deepEqual([again.state(auto), again.runs(auto).length, again.f.switches(auto).length], [['running', 'claude'], 1, 1]);
   await again.set({ mode: 'ask' });
-  const id = await again.start(a), token = again.option(id, 'claude').token, go = () => again.engine.approveSwitch(again.task(id), { to: 'claude', token, pin: PIN });
+  const id = await again.parallel(a), token = again.option(id, 'claude').token, go = () => again.engine.approveSwitch(again.task(id), { to: 'claude', token, pin: PIN });
   const both = await Promise.allSettled([go(), go()]); await settle();
   assert.deepEqual([both.filter((r) => r.status === 'fulfilled').length, again.runs(id).length, again.f.switches(id).length], [1, 1, 1]);
   // 허용하려는 순간 원래 구독이 회복되었으면 바꾸지 않는다
-  const back = await again.start(a), seen = again.option(back, 'claude').token;
+  const back = await again.parallel(a), seen = again.option(back, 'claude').token;
   again.dev.windows.codex = [win('5시간', 5)]; await again.pass(2 * MIN);
   await assert.rejects(again.engine.approveSwitch(again.task(back), { to: 'claude', token: seen, pin: PIN }), /이미 시작했거나/); await settle();
   assert.deepEqual([again.state(back), again.runs(back).length], [['running', 'codex'], 1]);
@@ -301,7 +303,7 @@ test('서비스별 기본 모델: 작업, 프로젝트, 전역, CLI 순서이고
   const s = office(t), a = s.project('a');
   s.dev.windows.codex = [win('5시간', 5)];
   await s.set({ services: { codex: { model: 'gpt-6.3-astra', effort: 'low' }, claude: { model: 'opus', effort: 'max' } } });
-  const spec = async (o: object = {}) => { await s.start(a, o); const { backend, model, effort } = s.dev.last; return [backend, model, effort]; };
+  const spec = async (o: object = {}) => { await s.parallel(a, o); const { backend, model, effort } = s.dev.last; return [backend, model, effort]; };
   assert.deepEqual(await spec(), ['codex', 'gpt-6.3-astra', 'low']);
   assert.deepEqual(await spec({ model: 'gpt-7' }), ['codex', 'gpt-7', undefined], '다른 모델의 생각 깊이를 섞지 않는다');
   assert.deepEqual(await spec({ backend: 'claude' }), ['claude', 'opus', 'max']);
@@ -346,15 +348,20 @@ test('HTTP: 작업의 요청과 LAN 밖 규칙을 지키고, 도는 작업이 �
 
 test('Worktree 작업도 원래 요청(origin)을 보존해 자동 전환과 요청 표시가 동작한다', async (t) => {
   const s = office(t), a = s.project('a');
+  s.engine.setWorktreePolicy(a, { enabled: true });
+  const info = s.dev.info.bind(s.dev), call = s.dev.call.bind(s.dev);
+  t.mock.method(s.dev, 'info', () => ({ ...info(), worktrees: true }));
+  t.mock.method(s.dev, 'call', (method: string, p: any) => method === 'worktree.inspect' ? Promise.resolve({ repo: `/fixture-git/${p.folderId}` }) : call(method, p));
   await s.f.set({ mode: 'auto', services: { claude: { auto: true } }, pin: PIN });
-  const id = await s.start(a, { folder: 'docs', worktree: true, paths: ['a.ts'] });
+  const id = await s.start(a, { folder: 'repo', worktree: true, paths: ['a.ts'] });
   assert.equal(s.task(id).status, 'running');
   assert.equal(s.task(id).backend, 'claude');
   assert.equal(s.f.origin(id)?.backend, 'codex');
+  assert.deepEqual(s.dev.last.worktree?.paths, ['a.ts']);
   assert.equal((s.control.projectTasks(a).find((x) => x.id === id) as any).requested?.backend, 'codex');
   // 이전 커밋이 저장한 DB(worktree 행이 origin 행보다 먼저 기록된 경우)에서도 origin을 찾는다.
   await s.f.set({ mode: 'ask', pin: PIN });
-  const legacy = await s.start(a, { folder: 'docs', worktree: true, paths: ['b.ts'] });
+  const legacy = await s.parallel(a, { worktree: true, paths: ['b.ts'] });
   const rows = s.store.all<{ id: number; kind: string; body: string }>(`SELECT id,kind,body FROM task_log WHERE task_id=? ORDER BY id`, legacy);
   const originRow = rows.find((r) => r.kind === 'origin')!, wtRow = rows.find((r) => r.kind === 'worktree')!;
   s.store.update('task_log', { id: originRow.id }, { kind: 'worktree', body: wtRow.body });
@@ -370,8 +377,8 @@ for (const width of [1440, 390]) test(`Chrome 대체 AI ${width}px: 암호, 설�
   dev.models = { claude: ['opus', 'sonnet'], codex: ['gpt-6.3-astra'], agy: ['gemini-4-pro'], openrouter: ['z/one'], pi: ['p/one'] };
   dev.windows = { codex: [win('5시간', 97, reset), win('주간', 40, reset + 72 * HOUR)], claude: [win('5시간', 20, reset)], agy: [win('5시간 Gemini', 100, reset)] };
   store.insert('projects', { id: pid, name: '게임', device_id: dev.id, backend: 'pi', work_backend: 'codex', created_at: 1 });
-  store.insert('project_folders', { project_id: pid, device_id: dev.id, folder_id: 'f2', label: 'docs' });
-  const make = async (title: string) => { const id = engine.startTask(pid, { folder: 'docs', title, instructions: '저장 형식을 정리해' }); await eventually(() => store.task(id)!.status === 'running' || engine.fallback.brief(id).ready.length, title); return id; };
+  let lane = 0;
+  const make = async (title: string) => { const id = engine.startTask(pid, { folder: testFolder(store, dev, pid, `job-${++lane}`), title, instructions: '저장 형식을 정리해' }); await eventually(() => store.task(id)!.status === 'running' || engine.fallback.brief(id).ready.length, title); return id; };
   const one = await make('이번만 바꿀 긴 제목의 작업입니다'), two = await make('항상 허용할 작업'), wait = await make('기다릴 작업');
   const hub = new HttpHub({ store, devices, engine, device: dev as any, link: { status: () => ({ state: 'off' }) } as any }, 0);
   t.after(() => { hub.close(); store.close(); });

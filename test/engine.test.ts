@@ -99,7 +99,7 @@ test('모델을 바꾸면 새로 열고, 밖에서 바뀐 기억은 알리고, �
   assert.ok(dev.last.system!.includes('사람이 씀') && dev.last.system!.includes('mine'));
 });
 
-test('작업: 쓰는 폴더는 하나씩, 읽는 폴더는 함께, 결과는 대화로 돌아온다', () => {
+test('작업: 같은 폴더는 하나씩, 다른 폴더는 함께, 결과는 대화로 돌아온다', () => {
   const { dev, engine, pid, messages, store } = setup();
   engine.say(pid, '해줘');
   dev.answer('시작' + aoz({ do: 'task.start', folder: 'repo', title: '첫째', instructions: 'A' }, { do: 'task.start', folder: 'repo', title: '둘째', instructions: 'B' }, { do: 'task.start', folder: 'docs', title: '셋째', instructions: 'C' }));

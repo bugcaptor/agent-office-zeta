@@ -26,7 +26,8 @@ export class LimitDevice extends FakeDevice {
   broken = false;
   silent = false;
   private cache = new Map<BackendId, any>();
-  info(): any { return { ...super.info(), backends: ['claude', 'codex', 'pi', 'agy', 'openrouter'].map((id) => ({ id, label: id, kind: 'cli', ready: !this.missing.includes(id as BackendId), detail: '1' })) }; }
+  readonly extraFolders: { id: string; name: string; path: string; access: 'work' }[] = [];
+  info(): any { const info = super.info(); return { ...info, folders: [...info.folders, ...this.extraFolders], backends: ['claude', 'codex', 'pi', 'agy', 'openrouter'].map((id) => ({ id, label: id, kind: 'cli', ready: !this.missing.includes(id as BackendId), detail: '1' })) }; }
   async call(method: string, p: any): Promise<any> {
     if (method === 'models.list') {
       const b = p.backend as BackendId, names = this.models[b];
@@ -45,6 +46,14 @@ export class LimitDevice extends FakeDevice {
   }
   /** 기기의 데몬을 다시 켠 것처럼 읽은 값을 잊는다. */
   forget(): void { this.cache.clear(); }
+}
+
+// Keep concurrency tests about subscription limits, not legacy folder permission flags.
+export function testFolder(store: Store, dev: LimitDevice, pid: string, label: string): string {
+  const folder = { id: `fixture-${label}`, name: label, path: `/fixture-${label}`, access: 'work' as const };
+  dev.extraFolders.push(folder);
+  store.insert('project_folders', { project_id: pid, device_id: dev.id, folder_id: folder.id, label });
+  return label;
 }
 
 export const win = (name: string, usedPercent: number, resetsAt: number | null = START + 2 * HOUR): LimitWindow => ({ name, usedPercent, resetsAt });
@@ -66,5 +75,5 @@ export function setup(t: TestContext, o: { keep?: boolean; store?: Store; dev?: 
   const runs = (id: number) => store.all<RunRow>('SELECT * FROM runs WHERE task_id=? ORDER BY rowid', id);
   const finish = async (id: number, session = `s${id}`) => { const r = runs(id).at(-1)!; dev.send(r.id, { t: 'session', id: session }); dev.end(r.id, '끝'); await settle(); };
   const work = () => dev.specs.filter((s) => s.mode === 'work').length;
-  return { store, dev, devices, engine, control, project, start, task, hold, pass, runs, finish, work };
+  return { store, dev, devices, engine, control, project, start, task, hold, pass, runs, finish, work, folder: (pid: string, label: string, device = dev) => testFolder(store, device, pid, label) };
 }

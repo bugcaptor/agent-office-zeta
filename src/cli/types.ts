@@ -49,6 +49,8 @@ export interface RunSpec {
   /** work에서만 쓴다. 등록된 폴더의 id. */
   folderId?: string;
   worktree?: WorktreeSpec;
+  /** Per-task enforced read-only mode, never inferred from prompt text or folder access. */
+  readOnly?: boolean;
   /** Opaque device-local selection for a Pi worker; rechecked on every launch. */
   skill?: string;
   /** chat에서만 쓴다. CLI가 돌 빈 디렉터리의 이름. */

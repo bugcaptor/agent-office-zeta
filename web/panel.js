@@ -4,7 +4,7 @@ import { brainName, ProjectFallback, SwitchCard, SwitchLog } from '/fallback.js'
 import { MediaScope } from '/media.js';
 import { Pane } from '/pane.js';
 import { ExecutionEditor, ExecutionInfo, ExecutionLog, TaskModel } from '/task-execution.js';
-import { TaskWorktree, WorktreePolicy, worktreeStatus } from '/worktree.js';
+import { TaskWorktree, WorktreePolicy, worktreeLabel, worktreeStatus } from '/worktree.js';
 
 export function Panel({ pid, tab, taskId, view, state, onClose }) {
   const go2 = (t) => go(`/p/${pid}/${t}`);
@@ -24,7 +24,7 @@ function TaskMachine({ task, devices }) {
 const dot = (t) => `dot ${t.hold ? 'held' : t.status}`;
 // Worktree가 통합을 기다릴 때도 작업은 blocked지만 권한에 막힌 것은 아니다.
 const worktreeBlocking = (t) => t.status === 'blocked' && t.worktree && (t.worktree.canIntegrate || ['ready', 'dirty', 'integrating', 'conflict'].includes(t.worktree.status));
-const taskPhase = (t) => worktreeBlocking(t) ? `Git worktree · ${worktreeStatus(t.worktree)}` : taskStatus(t);
+const taskPhase = (t) => worktreeBlocking(t) ? `${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}` : taskStatus(t);
 /** 무엇이 모자라 기다리는지. 짐작한 값은 짐작이라고 적는다. */
 function HoldNote({ task: t }) {
   const now = useNow(30_000), h = t.hold, [busy, run] = useBusy(), full = h.kind === 'exhausted', need = h.windows.find((w) => w.need)?.need;
@@ -42,7 +42,8 @@ function TaskList({ pid, view, state }) {
   const divider = pending.length ? ended[0]?.id : undefined;
   return html`<${Pane} id=${`${pid}/tasks`}>${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${[...pending, ...ended].map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id} class=${t.id === divider ? 'task-divider' : undefined}><${Link} to=${`/p/${pid}/tasks/${t.id}`} class=${t.status === 'done' || t.status === 'stopped' ? 'task-muted' : undefined}><${Portrait} who=${who} /><div><b>${t.title}</b>
     <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${t.status === 'expired' ? '만료' : taskPhase(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 · 작업 #${t.id}</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small>
-    ${t.worktree && (!worktreeBlocking(t) || t.worktree.branch) && html`<small>${!worktreeBlocking(t) && `Git worktree · ${worktreeStatus(t.worktree)}${t.worktree.branch ? ' · ' : ''}`}${t.worktree.branch && html`<code>${t.worktree.branch}</code>`}</small>`}</div><//></li>`; })}</ul>`}<//>`;
+    ${t.readOnly && html`<small>읽기 전용 조사${t.readOnlyWaiting ? ` · ${t.readOnlyWaiting}` : ''}</small>`}
+    ${t.worktree && (!worktreeBlocking(t) || t.worktree.branch) && html`<small>${!worktreeBlocking(t) && `${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}${t.worktree.branch ? ' · ' : ''}`}${t.worktree.branch && html`<code>${t.worktree.branch}</code>`}</small>`}</div><//></li>`; })}</ul>`}<//>`;
 }
 
 function TaskView({ pid, id, state }) {
@@ -56,6 +57,7 @@ function TaskView({ pid, id, state }) {
   return pane(html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
     <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim task-meta"><span><i class=${dot(t)} />${taskPhase(t)}, ${t.label}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
       <${ExecutionInfo} task=${t} />
+      ${t.readOnly && html`<p class="dim">읽기 전용 조사 · 현재 작업 폴더${t.readOnlyWaiting ? ` · ${t.readOnlyWaiting}` : ''}</p>`}
       ${t.requested && html`<p class="requested">요청한 AI: ${brainName(t.requested)}</p>`}
       ${t.requestedPermissionMode && html`<p class="dim">${t.status === 'queued' ? '이전 실행 ' : ''}Claude 권한: 요청 ${t.requestedPermissionMode} · 보고 ${t.permissionMode ?? '확인되지 않음'}</p>`}
       ${u.runs > 0 && html`<p class="dim">토큰 ${tokens(u.input + u.cache_read + u.cache_write)} 읽음 (캐시 ${hitRate(u)}%), ${tokens(u.output)} 씀, ${u.unpriced ? '비용 알 수 없음' : `약 ${money(u.cost)}`}</p>`}
