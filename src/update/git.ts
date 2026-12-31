@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from 'node:fs';
-import { devNull, tmpdir } from 'node:os';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, writeFileSync, writeSync } from 'node:fs';
+import { devNull, homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitSha } from './daemon.ts';
+import { owned, removeTree, WINDOWS } from './platform.ts';
 import { bounded, durable, MAX_BUNDLE, PACKAGE, safePath, sha, stable, verifyTree, type Release } from './release.ts';
 
 export interface GitSource { source: string; remote: string; branch: string | null; localIdentity?: string }
@@ -18,22 +19,26 @@ const MAX_OUTPUT = 1024 * 1024;
 const CHARS = /^[\x20-\x7e]+$/;
 const privateDirectory = (path: string): void => {
   const s = lstatSync(path);
-  if (!s.isDirectory() || s.uid !== process.getuid?.() || (s.mode & 0o022) !== 0) throw new Error('로컬 Git 디렉터리는 현재 사용자 소유이며 다른 사용자가 쓸 수 없어야 합니다');
+  if (!s.isDirectory() || !owned(s, 0o022)) throw new Error('로컬 Git 디렉터리는 현재 사용자 소유이며 다른 사용자가 쓸 수 없어야 합니다');
 };
 
-interface CommandOptions { input?: Buffer; limit?: number; timeout?: number; disk?: () => void; allowFailure?: boolean; signal?: AbortSignal }
+interface CommandOptions { input?: Buffer; limit?: number; timeout?: number; disk?: () => void; allowFailure?: boolean; signal?: AbortSignal; ssh?: boolean }
 /** Do not include process output, repository strings, environment settings or command arguments in status/logs. */
 async function run(program: 'git' | 'npm', args: string[], cwd: string, home: string, options: CommandOptions = {}): Promise<{ out: Buffer; code: number }> {
   if (options.signal?.aborted) throw new Error('Git 관리 프로그램이 종료 중입니다');
+  // Git for Windows cannot open Node's name for the null device.
+  const none = WINDOWS ? '/dev/null' : devNull;
   const environment: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home, TMPDIR: home,
-    LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_SYSTEM: devNull, GIT_CONFIG_GLOBAL: devNull,
+    // Its ssh finds known_hosts and keys through HOME, not through the account, and cannot reach the
+    // Windows agent. Only for SSH, use the user's own .ssh there; the options below still win over its config.
+    PATH: process.env.PATH, HOME: WINDOWS && options.ssh ? homedir() : home, XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home, TMPDIR: home, ...(WINDOWS ? { TEMP: home, TMP: home } : {}),
+    LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_SYSTEM: none, GIT_CONFIG_GLOBAL: none,
     GIT_ATTR_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_CEILING_DIRECTORIES: dirname(cwd),
-    GIT_SSH_COMMAND: 'ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ConnectTimeout=12 -o ClearAllForwardings=yes',
+    GIT_SSH_COMMAND: `ssh${WINDOWS ? '' : ' -F /dev/null'} -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ConnectTimeout=12 -o ClearAllForwardings=yes`,
     GIT_SSH_VARIANT: 'ssh', SSH_AUTH_SOCK: program === 'git' ? process.env.SSH_AUTH_SOCK : undefined,
   };
   return await new Promise((ok, no) => {
-    const child = spawn(process.execPath, [COMMAND, program, ...args], { cwd, env: environment, stdio: ['pipe', 'pipe', 'ignore', 'ipc'] });
+    const child = spawn(process.execPath, [COMMAND, program, ...args], { cwd, env: environment, stdio: ['pipe', 'pipe', 'ignore', 'ipc'], windowsHide: true });
     const output: Buffer[] = [];
     let size = 0, reason: string | undefined;
     const stop = (message: string): void => {
@@ -65,7 +70,7 @@ async function run(program: 'git' | 'npm', args: string[], cwd: string, home: st
 const settings = (home: string): string[] => ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'protocol.ssh.allow=always', '-c', 'protocol.file.allow=always',
   '-c', 'http.followRedirects=false', '-c', 'http.sslVerify=true', '-c', 'credential.helper=', '-c', 'core.askPass=',
   '-c', `core.hooksPath=${join(home, 'no-hooks')}`, '-c', 'init.templateDir=', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
-  '-c', 'fetch.fsckObjects=true', '-c', 'fetch.unpackLimit=1', '-c', 'fetch.recurseSubmodules=false'];
+  '-c', 'fetch.fsckObjects=true', '-c', 'fetch.unpackLimit=1', '-c', 'fetch.recurseSubmodules=false', ...(WINDOWS ? ['-c', 'core.longpaths=true'] : [])];
 const git = (args: string[], cwd: string, home: string, options?: CommandOptions) => run('git', [...settings(home), ...args], cwd, home, options);
 
 function localOrigin(path: string): string {
@@ -133,7 +138,7 @@ export async function resolveGitSource(source: string, branch: string | null, si
     const fields = out.toString('utf8').split('\0');
     if (fields.length !== 2 || fields[1] !== '') throw new Error('로컬 Git 저장소에는 단일 origin URL이 필요합니다');
     return { source: path, ...canonicalRemote(fields[0], path), branch };
-  } finally { rmSync(home, { recursive: true, force: true }); }
+  } finally { removeTree(home); }
 }
 
 function packSize(objects: string): number {
@@ -303,6 +308,7 @@ export class GitRepository {
     const source = await resolveGitSource(pinned.source, pinned.branch, this.signal);
     if (source.remote !== pinned.remote || source.localIdentity !== pinned.localIdentity) throw new Error('설정한 Git origin이 바뀌었습니다. 로컬 관리자 신뢰 승인이 필요합니다');
     let remote = pinned.remote, scratch: string | undefined;
+    const ssh = !/^(?:https|file):/.test(remote);
     try {
       if (remote.startsWith('file://')) {
         scratch = mkdtempSync(join(this.workDir, 'file-'));
@@ -313,12 +319,12 @@ export class GitRepository {
         remote = pathToFileURL(scratch).href;
       }
       const ref = source.branch === null ? 'HEAD' : `refs/heads/${source.branch}`;
-      const listed = await this.cmd(['ls-remote', '--symref', '--', remote, ref], { limit: 8192 });
+      const listed = await this.cmd(['ls-remote', '--symref', '--', remote, ref], { limit: 8192, ssh });
       const found = tip(listed.out, source.branch);
       const budget = (): void => { packSize(join(this.repo, 'objects')); };
       budget();
       await this.cmd(['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--no-auto-maintenance', '--', remote,
-        `+${found.sha}:refs/aoz/fetched`], { timeout: 60_000, disk: budget });
+        `+${found.sha}:refs/aoz/fetched`], { timeout: 60_000, disk: budget, ssh });
       budget();
       const fetched = (await this.cmd(['rev-parse', '--verify', 'refs/aoz/fetched'], { limit: 256 })).out.toString().trim();
       if (fetched !== found.sha) throw new Error('원격에서 확인한 Git SHA와 가져온 참조가 일치하지 않습니다');
@@ -326,7 +332,7 @@ export class GitRepository {
       const pkg = JSON.parse((await this.blob(`${found.sha}:package.json`, MAX_CONFIG)).toString('utf8'));
       if (pkg?.name !== PACKAGE || !stable(pkg?.version)) throw new Error('확인한 Git 커밋에 올바른 AOZ 패키지 이름과 버전이 없습니다');
       return { ...found, version: pkg.version };
-    } finally { if (scratch) rmSync(scratch, { recursive: true, force: true }); }
+    } finally { if (scratch) removeTree(scratch); }
   }
   async isAncestor(older: string, newer: string): Promise<boolean> {
     if (!gitSha(older) || !gitSha(newer)) return false;
@@ -425,7 +431,7 @@ export class GitRepository {
         durable(join(target, '.verified.json'), { ...release, paths });
         verifyTree(target, paths, release);
         return release;
-      } catch (e) { rmSync(target, { recursive: true, force: true }); throw e; }
-    } finally { rmSync(install, { recursive: true, force: true }); }
+      } catch (e) { removeTree(target); throw e; }
+    } finally { removeTree(install); }
   }
 }

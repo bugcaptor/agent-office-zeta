@@ -1,6 +1,7 @@
 import { createHash, createPublicKey, randomUUID, verify, type KeyObject } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { rename, WINDOWS } from './platform.ts';
 
 export const PACKAGE = 'agent-office-zeta';
 export const DATA_EPOCH = 6;
@@ -118,11 +119,12 @@ export function verifyTree(dir: string, paths: unknown, expected: Release): void
 }
 
 export function syncDirectory(path: string): void {
+  if (WINDOWS) return; // a directory cannot be flushed there; NTFS journals the rename itself
   const fd = openSync(path, constants.O_RDONLY);
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 export function durable(file: string, value: unknown): void {
   const tmp = join(dirname(file), `.state-${randomUUID()}`);
-  try { writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flag: 'wx', flush: true }); renameSync(tmp, file); syncDirectory(dirname(file)); }
+  try { writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flag: 'wx', flush: true }); rename(tmp, file); syncDirectory(dirname(file)); }
   finally { rmSync(tmp, { force: true }); }
 }

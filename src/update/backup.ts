@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeSync, type Stats } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, writeSync, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { MANAGED_MARKER } from './daemon.ts';
+import { owned, removeTree, rename } from './platform.ts';
 import { bounded, durable, syncDirectory } from './release.ts';
 
 const MAX_MANIFEST = 32 * 1024 * 1024;
@@ -18,12 +19,10 @@ function stat(path: string): Stats | null {
   try { return lstatSync(path); }
   catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e; }
 }
-function safeStat(s: Stats): boolean {
-  return s.uid === process.getuid?.() && (s.mode & 0o022) === 0;
-}
+const safeStat = (s: Stats): boolean => owned(s, 0o022);
 function requireDir(path: string, isPrivate = false): void {
   const s = lstatSync(path);
-  if (!s.isDirectory() || !safeStat(s) || (isPrivate && (s.mode & 0o077) !== 0)) throw new Error('백업에 현재 사용자 소유의 안전한 디렉터리가 필요합니다');
+  if (!s.isDirectory() || !safeStat(s) || (isPrivate && !owned(s, 0o077))) throw new Error('백업에 현재 사용자 소유의 안전한 디렉터리가 필요합니다');
 }
 function canonicalLeaf(path: string): string {
   const name = resolve(path);
@@ -121,7 +120,7 @@ function checkDatabase(data: string, scratch: string, requireIdle: Activity): vo
           throw new Error(requireIdle === 'drained' ? '백업할 데이터에 아직 진행 중인 대화·작업이 있습니다' : '백업할 데이터에 진행 중이거나 대기 중인 대화·작업이 있습니다');
       }
     } finally { sql.close(); }
-  } finally { rmSync(tmp, { recursive: true, force: true }); }
+  } finally { removeTree(tmp); }
 }
 
 /** Snapshot actual stopped data + optional old service definition. The backup is published only after verification and fsync. */
@@ -141,9 +140,9 @@ export function snapshotData(snapshotPath: string, dataPath: string, serviceFile
     checkDatabase(copied, temp, requireIdle);
     assertStoppedData(data);
     verifySnapshot(temp);
-    renameSync(temp, snapshot);
+    rename(temp, snapshot);
     syncDirectory(parent);
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally { removeTree(temp); }
 }
 
 function verified(snapshot: string): Manifest {
@@ -174,22 +173,22 @@ function installData(snapshot: string, data: string, importMarker = false, skipL
   if (current && displaced) {
     const actual = tree(data).filter(([name]) => !importMarker || name !== MANAGED_MARKER);
     if (!matches(actual)) throw new Error('중단된 복원 대상이 검증한 백업과 다릅니다. 자동으로 덮어쓰지 않습니다');
-    rmSync(removed, { recursive: true });
-    rmSync(stage, { recursive: true, force: true });
+    removeTree(removed);
+    removeTree(stage);
     syncDirectory(parent);
     return;
   }
-  rmSync(stage, { recursive: true, force: true });
+  removeTree(stage);
   if (!matches(tree(join(snapshot, 'data'), stage)) || !matches(tree(stage))) throw new Error('복원용 사본이 검증한 백업과 다릅니다');
   if (importMarker) {
     const fd = openSync(join(stage, MANAGED_MARKER), 'wx', 0o600);
     try { fsyncSync(fd); } finally { closeSync(fd); }
     syncDirectory(stage);
   }
-  if (current) { renameSync(data, removed); syncDirectory(parent); }
-  renameSync(stage, data);
+  if (current) { rename(data, removed); syncDirectory(parent); }
+  rename(stage, data);
   syncDirectory(parent);
-  rmSync(removed, { recursive: true, force: true });
+  removeTree(removed);
   syncDirectory(parent);
 }
 

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { privateDir } from './git-runtime.ts';
 import type { GitCandidate, GitRepository } from './git.ts';
+import { removeTree, rename } from './platform.ts';
 import { bounded, syncDirectory, verifyTree, type Release } from './release.ts';
 
 export interface GitRelease { tip: GitCandidate; artifact: Release }
@@ -24,10 +25,10 @@ export async function stageGitRelease(root: string, git: GitRepository, tip: Git
     if (!existsSync(dest)) {
       const flush = (dir: string): void => { for (const ent of readdirSync(dir, { withFileTypes: true })) if (ent.isDirectory()) flush(join(dir, ent.name)); syncDirectory(dir); };
       flush(temp);
-      renameSync(temp, dest);
+      rename(temp, dest);
       syncDirectory(releases);
     }
     verifiedGitRelease(root, staged);
     return staged;
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally { removeTree(temp); }
 }

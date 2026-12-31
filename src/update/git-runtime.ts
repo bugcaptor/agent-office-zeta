@@ -4,6 +4,7 @@ import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { GitTip } from './daemon.ts';
+import { owned } from './platform.ts';
 
 export const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 export const portOK = (p: number): boolean => Number.isInteger(p) && p > 1023 && p < 65536;
@@ -12,7 +13,7 @@ export function gitSupported(): void {
 }
 export function privateDir(dir: string): void {
   const s = lstatSync(dir);
-  if (!s.isDirectory() || s.uid !== process.getuid?.() || (s.mode & 0o077) !== 0) throw new Error('Git 관리형 디렉터리는 현재 사용자 소유의 비공개 경로여야 합니다');
+  if (!s.isDirectory() || !owned(s, 0o077)) throw new Error('Git 관리형 디렉터리는 현재 사용자 소유의 비공개 경로여야 합니다');
 }
 export function lockPort(port: number): Promise<Server> {
   const server = createServer((s) => s.destroy());
