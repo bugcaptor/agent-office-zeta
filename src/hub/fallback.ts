@@ -2,6 +2,7 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { EFFORTS } from '../../web/backends.js';
+import { SKILL_SWITCH_DENIED } from '../cli/skills.ts';
 import { API_IDS, CLI_IDS, type BackendId } from '../cli/types.ts';
 import { bytes, dataDir, digest, errorText, HttpError, log, writeAtomic } from '../util.ts';
 import type { Devices } from './devices.ts';
@@ -219,7 +220,7 @@ export class Fallback {
 
   /** 전역 기본 모델이 실행할 기기에도 있는지 본다. 없으면 CLI의 기본 모델로 시작한다. false면 목록을 읽는 중이다. */
   vet(t: Task): boolean {
-    if (t.native_id || !t.model || this.store.taskConfig(t.id)) return true;
+    if (t.native_id || !t.model || this.store.taskConfig(t.id) || this.store.taskSkill(t.id) !== undefined) return true;
     const o = this.origin(t.id);
     if (!o?.preset || o.backend !== t.backend || o.model !== t.model) return true;
     const l = this.lists.get(`${t.device_id} ${t.backend}`);
@@ -259,6 +260,7 @@ export class Fallback {
 
   /** 기다리게 된 작업. 후보를 확인해 두고, 미리 허락한 곳이 있으면 돌려준다. 기다릴 까닭이 바뀔 때만 다시 확인한다. */
   consider(t: Task): (Option & { by: By }) | null {
+    if (this.store.taskSkill(t.id) !== undefined) return null;
     const h = this.quota.hold(t.id), d = this.read(), rule = this.rule(d, t.project_id);
     if (!h || rule.mode === 'never' || this.waiting(d, t.id)) { this.seen.delete(t.id); return null; }
     const key = `${h.since} ${h.read} ${h.next} ${t.backend} ${this.rev}`, s = this.seen.get(t.id);
@@ -290,6 +292,7 @@ export class Fallback {
 
   /** 작업을 다른 서비스로 옮긴다. 원래 세션은 넘기지 않는다. 시작은 부른 쪽이 한다. */
   move(t: Task, o: Option, by: By, handoff?: string): void {
+    if (this.store.taskSkill(t.id) !== undefined) throw new HttpError(409, SKILL_SWITCH_DENIED);
     const h = this.quota.hold(t.id)!, to: Brain = { backend: o.backend, model: o.model, effort: o.effort };
     const row: Switch = { at: Date.now(), from: { backend: t.backend, model: t.model, effort: t.effort }, to, by, kind: h.kind, windows: h.windows, reserve: h.reserve, room: o.windows, read: o.read, handoff: handoff !== undefined };
     this.store.tx(() => {
@@ -317,6 +320,7 @@ export class Fallback {
   private token(t: Task, o: Brain, resumed: boolean): string { return digest(String(t.id), String(this.store.taskConfig(t.id)?.id ?? 0), t.title, t.next_prompt ?? '', t.backend, t.model ?? '', t.effort ?? '', o.backend, o.model ?? '', o.effort ?? '', String(resumed)); }
 
   async approve(id: number, b: any): Promise<void> {
+    if (this.store.taskSkill(id) !== undefined) throw new HttpError(409, SKILL_SWITCH_DENIED);
     this.verify(b.pin);
     const { t: before } = this.held(id), scope = b.scope === 'project' ? 'project' : 'task';
     // 원래 서비스도 다시 읽는다. 회복되었으면 바꾸지 않고 저절로 시작한다.
@@ -350,6 +354,7 @@ export class Fallback {
   }
   async check(id: number): Promise<void> {
     const { t } = this.held(id);
+    if (this.store.taskSkill(id) !== undefined) throw new HttpError(409, SKILL_SWITCH_DENIED);
     await Promise.all([this.quota.refresh(t.device_id, t.backend, true), this.look(t, this.read(), true)]);
     const s = this.seen.get(id);
     if (s && !s.busy) this.settle(id, s);
@@ -360,7 +365,7 @@ export class Fallback {
     return { waiting: this.waiting(this.read(), taskId), ready: (this.seen.get(taskId)?.options ?? []).filter((o) => o.ok).map((o) => o.backend) };
   }
   choices(t: Task): object | null {
-    if (!this.quota.hold(t.id)) return null;
+    if (!this.quota.hold(t.id) || this.store.taskSkill(t.id) !== undefined) return null;
     const d = this.read(), rule = this.rule(d, t.project_id), s = this.seen.get(t.id), resumed = this.resumed(t), pinned = this.pinned(t), waiting = this.waiting(d, t.id);
     return { mode: rule.mode, source: rule.own.mode === 'inherit' ? 'global' : 'project', waiting, checking: !waiting && rule.mode !== 'never' && (!s || s.busy), at: s?.at || null, resumed, pinned, pin: !!d.pin,
       options: (s?.options ?? []).map((o) => ({ ...o, allowed: !resumed && !pinned && !!rule.allowed(o.backend), token: this.token(t, o, resumed) })),

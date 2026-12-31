@@ -10,6 +10,7 @@ import type { Devices, DeviceView } from './devices.ts';
 import { IMAGE_BACKENDS, type Caller, type Engine } from './engine.ts';
 import type { Brain } from './fallback.ts';
 import type { Hold } from './quota.ts';
+import { projectSkills } from './skills.ts';
 import type { Character, Message, Project, RunRow, Store, Task } from './store.ts';
 import { lastTaskExecution, RUN_DISPLAY, taskDisplay, type RunDisplay } from './task-display.ts';
 
@@ -259,7 +260,7 @@ export class Control {
   async taskResult(tid: number, wait: unknown, timeout: unknown): Promise<unknown> {
     const done = !wait || await this.wait(() => !['queued', 'running'].includes(this.task(tid).status), timeout), t = this.task(tid), run = this.taskRun(tid);
     const lastExecution = lastTaskExecution(run);
-    return { ...this.taskView(t, lastExecution), ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
+    return { ...this.taskView(t, lastExecution), skillBound: this.p.store.taskSkill(tid) !== undefined || undefined, ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
   }
 
   async integrateTask(t: Task, head: unknown, projectId?: string) {
@@ -447,10 +448,28 @@ export const OPS: Record<string, Op> = {
 
   'task list': { open: true, doc: '작업 목록 (최근 30개)', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.store.all<Task>('SELECT * FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 30', c.project(a.project).id) : c.p.store.all<Task>('SELECT * FROM tasks ORDER BY id DESC LIMIT 30')).map((t) => c.taskView(t)) },
   'task show': { open: true, doc: '작업 상태와 결과', args: { task: { doc: '작업 번호', type: 'number', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.taskResult(c.task(a.task).id, a.wait, a.timeout) },
-  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, paths: { doc: '작업할 저장소 상대 경로 (쉼표로 구분 또는 JSON 배열)' }, depends_on: { doc: '먼저 마칠 작업 번호 (쉼표로 구분 또는 JSON의 dependsOn 배열)' } },
-    run: (c, a) => c.taskResult(c.p.engine.startTask(c.project(a.project).id, taskStartArgs(a)), a.wait, a.timeout) },
+  'skill list': { doc: '프로젝트에 연결된 폴더에서 기기 로컬 스킬 후보를 조회한다. 본문은 읽어 오지 않는다', args: {
+    project: { ...project, required: false }, folder: { doc: '프로젝트 폴더 라벨. 생략하면 조회 대상 목록' }, backend: { doc: `${BACKENDS} (기본 pi)` },
+    query: { doc: '이름/설명 검색어 (공백으로 구분)' }, offset: { doc: '다음 페이지: 이전 결과의 next', type: 'number' },
+  }, run: (c, a, by) => {
+    if (by.kind === 'project' && a.project !== undefined) throw new HttpError(403, '프로젝트 대화에서는 자기 프로젝트의 스킬만 조회할 수 있습니다. project를 빼세요');
+    if (by.kind === 'task') throw new HttpError(403, '작업 세션은 다른 폴더의 로컬 스킬을 조회할 수 없습니다');
+    const p = by.kind === 'project' ? c.project(by.project.id) : c.project(a.project);
+    return projectSkills(c.p.store, c.p.devices, p, a);
+  } },
+  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, device: { doc: '스킬 지정 시 skill list의 기기 id' }, skill: { doc: 'skill list 후보의 스킬 id' }, confirmed: { doc: '스킬 작업의 기본 백엔드/모델과 다른 실행 대상을 사용자가 확인함', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, paths: { doc: '작업할 저장소 상대 경로 (쉼표로 구분 또는 JSON 배열)' }, depends_on: { doc: '먼저 마칠 작업 번호 (쉼표로 구분 또는 JSON의 dependsOn 배열)' } },
+    run: (c, a, by) => {
+      const p = c.project(a.project);
+      if (a.skill !== undefined && by.kind === 'project' && p.id !== by.project.id) throw new HttpError(403, '스킬 작업은 자기 프로젝트에서만 시작할 수 있습니다');
+      return c.taskResult(c.p.engine.startTask(p.id, taskStartArgs(a), by.kind === 'project' ? by.chain.hops : 0, by.kind !== 'project' || by.chain.person), a.wait, a.timeout);
+    } },
   'task integrate': { person: true, doc: '검토한 Git worktree 커밋을 원래 브랜치에 통합한다', args: { task: { doc: '작업 번호', type: 'number', required: true }, head: { doc: 'task show에 나온 검토한 작업 커밋의 전체 해시', required: true } }, run: (c, a, by) => c.integrateTask(c.task(a.task), a.head, by.kind === 'project' ? by.project.id : undefined) },
-  'task send': { doc: '같은 작업 세션에 이어서 시킨다', args: { task: { doc: '작업 번호', type: 'number', required: true }, text: { doc: '할 말. -이면 표준 입력', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => { c.p.engine.sendTask(c.task(a.task), a.text); return c.taskResult(a.task, a.wait, a.timeout); } },
+  'task send': { doc: '같은 작업 세션에 이어서 시킨다', args: { task: { doc: '작업 번호', type: 'number', required: true }, text: { doc: '할 말. -이면 표준 입력', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a, by) => {
+    const t = c.task(a.task);
+    if (by.kind === 'project' && c.p.store.taskSkill(t.id) !== undefined && t.project_id !== by.project.id) throw new HttpError(403, '스킬 작업은 자기 프로젝트에서만 이어 할 수 있습니다');
+    c.p.engine.sendTask(t, a.text, by.kind === 'project' ? by.chain.hops : 0, by.kind !== 'project' || by.chain.person);
+    return c.taskResult(t.id, a.wait, a.timeout);
+  } },
   'task stop': { doc: '작업을 멈춘다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: (c, a) => c.p.engine.stopTask(c.task(a.task)) },
   'task queue': { doc: '대기 작업을 실행 검토 순서로 본다. 순번은 같은 프로젝트·기기·폴더 기준이다', args: { project: { doc: 'CLI에서는 프로젝트 이름이나 id. 프로젝트 대화에서는 인자를 생략한다' } }, run: (c, a, by) => {
     if (by.kind === 'project' && a.project !== undefined) throw new HttpError(403, '프로젝트 대화에서는 자기 대기열만 볼 수 있습니다. project를 빼세요');

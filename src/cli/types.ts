@@ -49,6 +49,8 @@ export interface RunSpec {
   /** work에서만 쓴다. 등록된 폴더의 id. */
   folderId?: string;
   worktree?: WorktreeSpec;
+  /** Opaque device-local selection for a Pi worker; rechecked on every launch. */
+  skill?: string;
   /** chat에서만 쓴다. CLI가 돌 빈 디렉터리의 이름. */
   projectId?: string;
   /** 이어 갈 세션. 없으면 새로 연다. */

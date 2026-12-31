@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { SKILL_ID } from '../cli/skills.ts';
 import { noTokens, type BackendId, type RunEvent, type RunSpec, type Tokens } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
 import type { Load } from '../device/load.ts';
@@ -102,7 +103,7 @@ export class Engine {
     this.quota.onChange = this.fallback.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
     devices.onEvent = (device, runId, seq, event) => {
       const r = this.store.runRow(runId);
-      if (r && (!(r.meta.worktree || r.kind === 'image') || r.device_id === device)) this.onEvent(runId, seq, event);
+      if (r && (!(r.meta.worktree || r.meta.skillBound || r.kind === 'image') || r.device_id === device)) this.onEvent(runId, seq, event);
     };
     devices.onOnline = (deviceId) => this.resume(deviceId);
   }
@@ -562,6 +563,7 @@ export class Engine {
       this.tick(p.id);
       return mid;
     }
+    if (this.store.taskSkill((to as Task).id) !== undefined) throw new HttpError(403, '스킬 작업에 새 지시를 보내려면 사용자에게 확인한 뒤 task send를 쓰세요');
     this.feed((to as Task).id, 'host', `<event>\n${body}\n</event>`, { ...START, hops });
     return 0;
   }
@@ -569,8 +571,8 @@ export class Engine {
   /** 조회면 결과를, 상태를 바꾸는 일이면 null을 돌려준다. */
   private action(pid: string, a: Action, chain: Chain): string | null {
     switch (a.do) {
-      case 'task.start': this.startTask(pid, a as any, chain.hops); return null;
-      case 'task.send': this.sendTask(this.ownTask(pid, a.task), String(a.text ?? ''), chain.hops); return null;
+      case 'task.start': this.startTask(pid, a as any, chain.hops, chain.person); return null;
+      case 'task.send': this.sendTask(this.ownTask(pid, a.task), String(a.text ?? ''), chain.hops, chain.person); return null;
       case 'task.stop': this.settle(this.stopTask(this.ownTask(pid, a.task)).catch((e) => log('작업 중단 실패:', errorText(e)))); return null;
       case 'task.read': { const t = this.ownTask(pid, a.task); return `[${t.status}] ${clip(t.result ?? '(no report yet)', 16_000, '… [cut]')}`; }
       case 'memory.save': case 'memory.forget': this.memoryAction(pid, a); return null;
@@ -617,12 +619,23 @@ export class Engine {
     return t;
   }
 
-  startTask(pid: string, a: { folder: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string } & WorktreeInput, hops = 0): number {
+  startTask(pid: string, a: { folder: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string; device?: string; skill?: string; confirmed?: boolean } & WorktreeInput, hops = 0, person = true): number {
     const p = this.store.project(pid)!, folder = this.store.folders(pid).find((f) => f.label === a.folder);
     if (!folder) throw new HttpError(400, `no linked folder "${a.folder}"; linked: ${this.store.folders(pid).map((f) => f.label).join(', ') || 'none'}`);
     if (!String(a.instructions ?? '').trim()) throw new HttpError(400, 'instructions are empty');
     const backend: BackendId = a.backend ? backendId(a.backend) : p.work_backend, base = this.fallback.brain(p, backend), named = a.model ?? null;
     const model = named ?? base.model, effort = a.effort ?? (named === null ? base.effort : backend === p.work_backend ? p.work_effort : null);
+    if (a.skill !== undefined) {
+      if (!person || p.solo || p.archived) throw new HttpError(403, '스킬 지정은 활성 프로젝트에서 사용자가 요청한 작업에만 할 수 있습니다');
+      if (typeof a.skill !== 'string' || !SKILL_ID.test(a.skill) || a.backend !== 'pi' || a.device !== folder.device_id)
+        throw new HttpError(400, 'skill list의 스킬 id, 기기 id와 명시적인 Pi 백엔드를 지정하세요');
+      if ((backend !== p.work_backend || (named !== null && named !== base.model)) && a.confirmed !== true)
+        throw new HttpError(409, '기본 작업 백엔드/모델과 다릅니다. 사용자가 이 실행 대상을 확인한 뒤 confirmed:true로 다시 요청하세요');
+      const d = this.devices.get(folder.device_id), registered = d?.folders.find((r) => r.id === folder.folder_id);
+      if (!d?.online) throw new HttpError(503, '실행 기기가 연결되어 있지 않습니다');
+      if (d.skillCatalog !== 1) throw new HttpError(409, '실행 기기의 스킬 지원을 확인하지 못했습니다');
+      if (registered?.access !== 'work' && registered?.access !== 'full') throw new HttpError(403, '스킬을 지정한 작업에는 work 또는 full 폴더가 필요합니다');
+    }
     const worktree = this.worktrees.prepare(pid, a);
     const tid = this.store.tx(() => {
       const tid = this.store.insert('tasks', {
@@ -631,6 +644,7 @@ export class Engine {
       });
       this.logTask(tid, 'origin', JSON.stringify({ backend, model, effort, explicit: !!(a.backend || a.model), preset: named === null && base.preset } satisfies Origin));
       if (worktree) this.worktrees.save(tid, worktree);
+      if (a.skill !== undefined) this.logTask(tid, 'skill', a.skill);
       this.logTask(tid, 'user', String(a.instructions));
       return tid;
     });
@@ -640,7 +654,8 @@ export class Engine {
     return tid;
   }
 
-  sendTask(t: Task, text: string, hops = 0): void {
+  sendTask(t: Task, text: string, hops = 0, person = true): void {
+    if (!person && this.store.taskSkill(t.id) !== undefined) throw new HttpError(403, '스킬 작업에 새 지시를 보내려면 사용자에게 확인하세요');
     if (!text.trim()) throw new HttpError(400, 'text is empty');
     this.feed(t.id, 'user', text, { ...START, hops });
   }
@@ -723,6 +738,27 @@ export class Engine {
   private wake(): void { for (const pid of this.quota.waiting()) this.pump(pid); }
   private pumpAll(): void { for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT project_id FROM tasks WHERE status='queued'`)) this.pump(p.project_id); }
 
+  private skillDispatchAllowed(t: Task, device: ReturnType<Devices['get']>, access: unknown): boolean {
+    const pid = t.project_id, tid = t.id, project = this.store.project(pid);
+    const bound = project && !project.archived && this.store.folders(pid).some((f) => f.label === t.label && f.device_id === t.device_id && f.folder_id === t.folder_id);
+    if (bound && (access === 'work' || access === 'full') && device?.skillCatalog === 1 && t.backend === 'pi') return true;
+    const error = '스킬 작업의 폴더 연결, 권한 또는 실행 환경이 바뀌었습니다. 사용자에게 확인하고 다시 조회하세요';
+    this.store.tx(() => {
+      this.store.update('tasks', { id: tid, status: 'queued' }, { status: 'blocked', next_prompt: null, updated_at: Date.now(), result: error });
+      this.taskQueue.clear(tid);
+      this.logTask(tid, 'error', error);
+    });
+    const chain = this.chains.get(tid) ?? START;
+    this.chains.delete(tid);
+    this.quota.clear(tid);
+    this.fallback.done(tid);
+    this.store.addMessage({ project_id: pid, role: 'event', state: 0, meta: { kind: 'task', taskId: tid, status: 'blocked', hops: chain.hops }, body: `task ${tid} blocked: ${error}` });
+    this.emit({ type: 'task', projectId: pid, id: tid });
+    this.emit({ type: 'project', id: pid });
+    queueMicrotask(() => this.tick(pid));
+    return false;
+  }
+
   /** Assign from the existing queue; only a dispatched run reserves an execution slot. */
   private pump(pid: string): void {
     if (this.paused) return;
@@ -730,6 +766,8 @@ export class Engine {
       const queued = this.store.task(tid);
       if (queued?.status !== 'queued' || !queued.next_prompt || !this.devices.online(queued.device_id)) continue;
       const device = this.devices.get(queued.device_id), access = device?.folders.find((f) => f.id === queued.folder_id)?.access;
+      const skill = this.store.taskSkill(tid);
+      if (skill !== undefined && !this.skillDispatchAllowed(queued, device, access)) continue;
       const plan = this.worktrees.plan(queued, device);
       const hold = plan.waiting ?? this.worktrees.busy(queued, plan, access);
       if (hold) {
@@ -762,8 +800,8 @@ export class Engine {
         this.taskQueue.clear(t.id);
         this.worktrees.begin(now, plan);
         this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
-          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, repo: plan.repo, folderPath: plan.folderPath, ...(access === 'read' ? { readOnly: true } : {}) } });
-        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, worktree: plan.spec, system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
+          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: this.chains.get(t.id), given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, ...(skill !== undefined ? { skillBound: true } : {}), repo: plan.repo, folderPath: plan.folderPath, ...(access === 'read' ? { readOnly: true } : {}) } });
+        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, worktree: plan.spec, ...(skill === undefined ? {} : { skill }), system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
           prompt: `${plan.spec ? `Expected edit scope (repo-relative): ${JSON.stringify(plan.spec.paths)}\n\n` : ''}${now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}`}` };
       });
       if (!spec) continue;

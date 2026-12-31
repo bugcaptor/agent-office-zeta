@@ -5,12 +5,15 @@ import { homedir, platform } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { EFFORTS } from '../../web/backends.js';
 import { ADAPTERS } from '../cli/adapters.ts';
+import { SKILL_ID, SKILL_QUERY_LIMIT } from '../cli/skills.ts';
 import { track } from '../cli/orphans.ts';
 import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
 import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type RunEvent, type RunSpec, type WorkModel, type WorktreeResult, type WorktreeSpec } from '../cli/types.ts';
 import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { LoadMeter } from './load.ts';
+import { piSkillRun } from './pi-skill-run.ts';
+import { listPiSkills, skillUnavailable, verifyPiSkill } from './skills.ts';
 import { DeviceWorktrees, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
 import { clip, dataDir, errorText, HttpError, id, imageType, log, machineName, VERSION, writeAtomic } from '../util.ts';
@@ -21,7 +24,7 @@ export interface Folder extends FolderPermissions { id: string; name: string; pa
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null; image?: true }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
-export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; update?: UpdateView }
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; skillCatalog?: 1; update?: UpdateView }
 
 const ROOT = resolve(import.meta.dirname, '../..');
 type Sink = (runId: string, seq: number, event: RunEvent) => void;
@@ -70,7 +73,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, update: publicUpdate(this.updates?.view) ?? undefined };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, skillCatalog: 1, update: publicUpdate(this.updates?.view) ?? undefined };
   }
 
   async detect(): Promise<void> {
@@ -110,6 +113,7 @@ export class Device {
       case 'folders.remove': return this.removeFolder(p.id);
       case 'dirs.list': return p.start ? this.startDirs() : this.listDirs(p.path, !!p.hidden);
       case 'limits.get': return { ...(await this.limits.get(backendId(p.backend), !!p.force)), now: Date.now() }; // 허브가 값의 나이를 알 수 있게 이 기기의 시각을 붙인다
+      case 'skills.list': return this.skills(p);
       case 'load.get': return this.meter.get();
       case 'models.list': return p.efforts === true ? this.workModels(backendId(p.backend)) : this.listModels(backendId(p.backend));
       case 'image.models': return listImageModels();
@@ -118,6 +122,19 @@ export class Device {
       case 'device.refresh': await this.detect(); return this.info();
       default: throw new HttpError(400, `모르는 요청: ${method}`);
     }
+  }
+
+  private skillTarget(folderId: string): string { return JSON.stringify([this.id, folderId]); }
+
+  private skills(p: { folderId?: string; backend?: unknown; query?: unknown; offset?: unknown }) {
+    const folder = this.folder(p?.folderId), backend = backendId(p.backend), query = p.query ?? '', offset = p.offset ?? 0;
+    if (typeof query !== 'string' || query.length > SKILL_QUERY_LIMIT || typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > 1000)
+      throw new HttpError(400, '스킬 조회 인자가 올바르지 않습니다');
+    if (effectiveAccess(folder.access) === 'read') return { status: 'permission-required' };
+    if (backend !== 'pi') return { status: 'unsupported' };
+    // A filesystem presence check only, with the same PATH as a worker. Never launch a CLI here.
+    if (!which('pi')) return { status: 'not-installed' };
+    return listPiSkills(this.skillTarget(folder.id), folder.path, query, offset);
   }
 
   private integrateWorktree(p: { folderId: string; worktree: WorktreeSpec; head: string }): Promise<WorktreeResult> {
@@ -240,6 +257,10 @@ export class Device {
     if (spec.mode === 'image' && !this.backends.some((b) => b.id === spec.backend && b.image)) throw new HttpError(409, '이 기기에 선택한 이미지 생성 기능이 없습니다');
     const run: Run = { abort: new AbortController(), events: [], stopped: false, ended: false };
     const folder = spec.mode === 'work' ? this.folder(spec.folderId) : null;
+    if (spec.skill !== undefined) {
+      if (!folder || spec.backend !== 'pi' || typeof spec.skill !== 'string' || !SKILL_ID.test(spec.skill)) throw skillUnavailable();
+      if (effectiveAccess(folder.access) === 'read') throw new HttpError(403, '스킬을 지정한 작업에는 work 또는 full 폴더가 필요합니다');
+    }
     if (spec.worktree !== undefined) {
       validateWorktreeSpec(spec.worktree);
       if (!folder || effectiveAccess(folder.access) === 'read') throw new HttpError(403, 'Worktrees require a writable work folder');
@@ -307,10 +328,10 @@ export class Device {
 
   private async executeBackend(spec: RunSpec, run: Run, folder: Folder | null): Promise<Extract<RunEvent, { t: 'end' }>> {
     const current = () => {
-      if (!spec.worktree || !folder) return folder;
+      if ((!spec.worktree && !spec.skill) || !folder) return folder;
       const registered = this.folder(folder.id);
-      if (effectiveAccess(registered.access) === 'read') throw new Error('Read-only folders cannot use worktrees');
-      return { ...registered, path: folder.path };
+      if (effectiveAccess(registered.access) === 'read') throw new Error(spec.worktree ? 'Read-only folders cannot use worktrees' : '스킬을 지정한 작업에는 work 또는 full 폴더가 필요합니다');
+      return { ...registered, path: spec.worktree ? folder.path : registered.path };
     };
     if (spec.backend === 'openrouter' && spec.mode === 'image') {
       try {
@@ -345,6 +366,13 @@ export class Device {
 
   private async executeCli(spec: RunSpec, run: Run, folder: Folder | null, cli: Exclude<BackendId, 'openrouter'>, file: string, cwd: string): Promise<Extract<RunEvent, { t: 'end' }>> {
     const adapter = ADAPTERS[cli], drawing = spec.mode === 'image', newSession = randomUUID();
+    const env = childEnv({ AOZ_RUN: spec.runId }, drawing || !!spec.worktree);
+    const verify = spec.skill && folder ? () => {
+      const registered = this.folder(folder.id);
+      if (effectiveAccess(registered.access) === 'read' || registered.access !== folder.access) throw skillUnavailable();
+      return verifyPiSkill(this.skillTarget(folder.id), registered.path, cwd, spec.skill!, env);
+    } : undefined;
+    verify?.(); // Before starting Pi (and its local extensions), check the actual worktree/cwd.
     let systemFile: string | null = null;
     if (spec.system && !drawing) {
       systemFile = join(dataDir(), 'tmp', `${safeName(spec.runId)}.md`);
@@ -355,7 +383,8 @@ export class Device {
     const access = drawing ? 'work' : effectiveAccess(folder?.access);
     const { args, stdin, permissionMode } = adapter.launch(spec, { access, claudePermissionMode: folder?.claudePermissionMode, systemFile, newSession });
     const parser = adapter.parser(spec, newSession, access);
-    const before = Date.now(), child = launch(file, args, cwd, childEnv({ AOZ_RUN: spec.runId }, drawing || !!spec.worktree));
+    const before = Date.now(), child = launch(file, args, cwd, env);
+    const skillRun = verify ? piSkillRun(child, stdin, spec.model, verify, () => run.stopped) : undefined;
     if (permissionMode !== undefined && spec.mode === 'work') this.emit(spec.runId, run, { t: 'permission', folderAccess: access, requestedPermissionMode: permissionMode,
       executable: file, launcher: usesCmdLauncher(file) ? 'cmd' : 'direct', launchCwd: cwd });
     track(child, spec.runId, before);
@@ -363,26 +392,28 @@ export class Device {
     let stderr = '';
     child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr = (stderr + d).slice(-4000); });
     child.stdin!.on('error', () => {});
-    child.stdin!.end(stdin);
+    if (skillRun) skillRun.start(); else child.stdin!.end(stdin);
     let unread = 0;
     const linesClosed = eachLine(child.stdout!, (line) => {
       if (!line.startsWith('{')) return;
       let json: unknown;
       try { json = JSON.parse(line); } catch { unread++; return; }
+      if (skillRun && !skillRun.line(json)) return;
       for (const e of parser.line(json)) {
         if (e.t === 'usage' && cli === 'pi') e.window = this.piWindows.get(e.model ?? '') || undefined;
         if (e.t === 'limits') this.limits.observe(cli, e.windows);
         else if (!drawing || ['usage', 'usage-part', 'session'].includes(e.t)) this.emit(spec.runId, run, e);
       }
     });
-    if (cli === 'pi') void this.listModels('pi').catch(() => {}); // 문맥 한도를 알려 줄 수 있게 받아 둔다
-    let timedOut = false, code: number | null;
+    if (cli === 'pi' && !skillRun) void this.listModels('pi').catch(() => {}); // 문맥 한도를 알려 줄 수 있게 받아 둔다
+    let timedOut = false, code: number | null, skillError: string | undefined;
     const timer = drawing ? setTimeout(() => { timedOut = true; run.abort.abort(); }, 300_000).unref() : undefined;
     try {
       code = await new Promise<number | null>((res, rej) => { child.on('error', rej); child.on('close', res); });
       await linesClosed;
     } finally {
       clearTimeout(timer);
+      skillError = skillRun?.finish();
       if (systemFile) try { unlinkSync(systemFile); } catch { /* 이미 없음 */ }
     }
     const r = parser.result();
@@ -400,7 +431,7 @@ export class Device {
       // The CLI can echo an upstream response containing credentials; never return or log raw output here.
       return { t: 'end', ok: !error, text: '', error };
     }
-    const failure = r.error ?? (r.done ? undefined : clip(stderr.trim() || `CLI가 코드 ${code}로 끝났습니다`, 1000));
+    const failure = skillError ?? r.error ?? (r.done && (!skillRun || code === 0) ? undefined : clip((skillRun ? '' : stderr.trim()) || `CLI가 코드 ${code}로 끝났습니다`, 1000));
     const denied = r.permissionDenials ?? [];
     // 실패 결과에 거부가 같이 왔을 때도 세션 오류로 간주해 같은 지시를 자동 재실행하지 않는다.
     const blocked = !run.stopped && denied.length > 0;

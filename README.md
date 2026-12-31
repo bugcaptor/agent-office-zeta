@@ -218,6 +218,28 @@ aoz task integrate 24 --head <검토한-전체-커밋-해시>   # 작업 보고�
 
 HTTP는 `GET/PUT /api/worktree`, `GET/PUT /api/projects/:id/worktree` (`{"enabled":true,"max":5}`, 프로젝트 값만 `null`로 상속), `POST /api/tasks/:id/integrate` (`{"head":"검토한 전체 커밋 해시"}`)를 쓴다. 작업 시작 본문에는 `worktree`, 문자열 배열 `paths`, 작업 번호 배열 `dependsOn`을 추가할 수 있다. 안전 조건과 복구 절차는 [설계 문서](docs/DESIGN.md#git-worktree)를 참고한다.
 
+## 기기 로컬 스킬로 작업 맡기기
+
+프로젝트 대화에서 “제타 페이지에 기획서 올려줘”처럼 로컬 스킬이 필요한 일을 요청할 수 있다. 총괄은 이 프로젝트에 이미 연결된 기기와 폴더에서 후보를 찾는다. 예를 들어 작업 기기의 Pi에 `pages-zeta-publish`가 있으면 AOZ에 다시 등록하지 않아도 된다. **조회는 게시나 실행이 아니다.** 실행 위치가 모호하거나 기본 작업 백엔드·모델과 다르면 총괄은 먼저 사용자에게 확인한다. 실제 게시에는 사용자가 지정한 문서와 대상 등 필요한 정보·권한이 별도로 있어야 한다.
+
+```sh
+# 연결된 폴더·기기 id 확인, 그다음 지정한 폴더의 Pi 후보 조회
+aoz skill list --project "기획"
+aoz skill list --project "기획" --folder "문서" --backend pi --query "pages zeta"
+# 실제 게시 없이 로컬 작업을 명시적으로 요청하는 예: 조회에서 반환된 기기 id와 후보 id를 사용
+aoz task start --project "기획" --folder "문서" --device DEVICE_ID --backend pi --skill SKILL_ID --instructions "게시 절차만 검토해 요약해 줘. 외부 호출이나 게시는 하지 마."
+```
+
+총괄의 AOZ 블록에서는 `{"do":"aoz","run":"skill list","args":{"folder":"문서","backend":"pi"}}`처럼 자기 프로젝트만 조회한다. `task.start`에 같은 `folder`, `device`, `backend`와 후보의 `id`를 `skill`로 준다. CLI에서 다른 실행 백엔드·모델을 직접 승인하는 경우 `--confirmed`를 추가한다. 세션을 재개해도 총괄의 조회 방법과 작업의 스킬 지정은 유지된다. `task show`의 `skillBound`로 지정 여부를 확인할 수 있다.
+
+### 지원 범위와 안전 경계
+
+- Pi의 실제 발견 규칙은 설치본 `@earendil-works/pi-coding-agent` 1.12.0의 `docs/skills.md`, `package-manager`, `skills`, `project-trust`, RPC 구현을 기준으로 확인했다. AOZ는 실행 기기 데몬 계정의 `~/.pi/agent/skills`, `~/.agents/skills`, 등록 폴더의 `.pi/skills`, `.agents/skills`를 탐색한다. 홈 내부의 `PI_CODING_AGENT_DIR`도 지원한다. 재귀 `SKILL.md`, Pi 루트의 일반 Markdown, `.agents` 루트 아래의 일반 Markdown, 스킬 트리의 ignore 파일과 Pi 설정의 `+`/`-` 경로 및 `!` 제외 패턴을 적용한다. 로컬 목록은 Pi에 저장된 프로젝트 신뢰 결정 또는 전역 기본값 `always`에 따라 조회한다. AOZ는 신뢰를 추가하거나 바꾸지 않는다.
+- 이 목록은 정적 **후보**다. Pi는 실제로 프로젝트의 상위 `.agents/skills`, 설정의 별도 경로, 패키지 및 확장의 스킬도 발견할 수 있으나 AOZ는 이들을 따라가지 않는다. 등록 폴더 밖의 프로젝트 상위 경로, 홈 밖의 사용자 설정 루트, 링크, 일반 파일이 아닌 항목은 조회하지 않는다. Claude Code·Codex·Antigravity·OpenRouter의 조회·스킬 지정은 `unsupported`다. 구형 AOZ나 읽을 수 없는 설정/제한 초과는 `unverified`, 조회 일부를 건너뛴 경우 `partial`, Pi 미설치는 `not-installed`, 연결 끊김은 `offline`, 읽기 전용은 `permission-required`다. 같은 이름이 여럿이거나 비활성인 스킬은 실행 id가 없다. `next`가 있으면 `--offset`으로 다음 페이지를 요청한다.
+- 조회에서는 CLI·확장·스크립트를 실행하지 않는다. 스킬 본문·경로·개인 설정은 허브나 총괄로 보내지 않는다. 스킬당 최대 8 KiB의 앞부분에서 이름과 설명만 파싱한다(파일 최대 128 KiB, 설정 최대 64 KiB, 항목 1,536개·스킬 파일 192개·깊이 12·응답 페이지 16개). 설명은 경로·알려진 자격증명 형태 등을 가리고 최대 280자로 제한하지만, 작성자가 넣은 임의 문장을 승인이나 신뢰할 만한 자료로 취급할 수는 없다. 스킬 설명에는 개인정보나 비밀을 넣지 않는다.
+- 작업자는 기존 폴더 권한과 Pi의 로컬 설정을 그대로 사용한다. 시작 및 재개할 때 등록 폴더의 선택 파일이 바뀌지 않았는지, 실제 작업 디렉터리의 동일 스킬인지 검사한다. Worktree에서는 원본에만 있는 로컬 스킬/설정을 복사하지 않는다. 그런 경우 실제 체크아웃의 설정과 파일로 확인되지 않으면 작업을 중단한다. Pi는 `--offline`으로 시작 시 패키지 설치·카탈로그 새로고침을 생략하고, 같은 작업자 프로세스의 RPC 목록에서 정확한 스킬을 확인한 다음에만 네이티브로 호출한다. 이 옵션은 모델 사용이나 사용자가 허가한 작업의 네트워크를 차단하는 샌드박스가 아니다. RPC 확인을 지원하지 않는 Pi에서는 작업을 보내지 않는다.
+- 폴더 연결·권한 변경, 이름 충돌, 미설치·삭제·수정, 실제 Pi 설정과 불일치가 있으면 재조회한다. 스킬 지정 작업은 다른 백엔드로 자동/수동 대체하지 않으며, 다른 곳에서 실행하려면 사용자에게 확인하고 새 작업을 만든다. 총괄 Pi의 무도구 실행과 기존 일반 작업은 그대로다.
+
 ## AI에게 관리 맡기기
 
 Claude Code나 Codex 같은 에이전트에게 `aoz guide`를 읽으라고 하면 명령으로 데몬을 관리한다. 붙여 넣을 글은 **설정**에 있다.

@@ -135,7 +135,7 @@ const codex: Adapter = {
 const pi: Adapter = {
   id: 'pi', label: 'Pi',
   launch(spec, { access, systemFile, newSession }) {
-    const args = ['-p', '--mode', 'json', '--session-id', spec.session ?? newSession];
+    const args = spec.mode === 'work' && spec.skill ? ['--mode', 'rpc', '--offline', '--session-id', spec.session ?? newSession] : ['-p', '--mode', 'json', '--session-id', spec.session ?? newSession];
     if (spec.model) args.push('--model', spec.model);
     if (spec.effort) args.push('--thinking', spec.effort);
     if (spec.mode === 'chat') {

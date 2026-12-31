@@ -19,9 +19,11 @@
   "dependencies": {
     "dompurify": "^3.5.2",
     "htm": "^3.1.1",
+    "ignore": "^7.0.8",
     "marked": "^18.4.5",
     "preact": "^11.3.0",
-    "ws": "^8.23.4"
+    "ws": "^8.23.4",
+    "yaml": "^2.9.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
