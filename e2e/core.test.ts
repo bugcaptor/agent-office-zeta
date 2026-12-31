@@ -14,6 +14,13 @@ const sendChat = async (b: Browser, message: string) => {
   await b.wait(`${el('textarea[aria-label="메시지"]')}?.value === ''`, '보낸 메시지의 입력창 정리');
 };
 const row = (id: number) => `.tasks li[data-row="${id}"]`;
+const projectCard = (id: string) => `.projects a[href="/p/${id}"]`;
+function projectCounts(b: Browser, card: string, running: number, queued: number) {
+  const expected = [running && [`진행 중 ${running}개`, String(running), true], queued && [`대기 ${queued}개`, String(queued), true]].filter(Boolean);
+  return b.wait(`JSON.stringify([...document.querySelectorAll(${JSON.stringify(`${card} .project-count`)})].map(e =>
+    [e.getAttribute('aria-label'), e.checkVisibility() && e.textContent, !!e.querySelector('svg')])) === ${JSON.stringify(JSON.stringify(expected))}`,
+  `프로젝트 목록 ${card}: 진행 ${running} / 대기 ${queued}`);
+}
 const detail = async (hub: Daemon, id: number) => (await hub.api('GET', `/tasks/${id}`)).task;
 const waitTask = (hub: Daemon, id: number, check: (task: any) => boolean, label: string) => eventually(async () => {
   const task = await detail(hub, id);
@@ -51,6 +58,9 @@ test('첫 접속·프로젝트 생성·스트리밍·재접속 후 대화와 첨
     assert.equal((await control('task queue-resume', {})).paused, false);
     assert.equal((await control('limits set', { reserve: 7 })).reserve, 7);
     await control('project delete', { project: pid }, 409);
+    await b.text(`${projectCard(pid)} small`, '답하는 중');
+    await projectCounts(b, projectCard(pid), 0, 0);
+    await b.wait(`!!${el(`${projectCard(pid)} .dot.running`)}`, '작업 없는 답변 상태의 기존 점 표시');
     f.release('chat');
     await b.text('.chat .msg[data-message-id] .said', '처음: 브라우저 첫 메시지');
 
@@ -144,6 +154,82 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
   });
 });
 
+test('프로젝트 목록 진행·대기 아이콘과 숫자, 접근성 및 좁은 화면', { timeout }, async (t) => {
+  const f = fixture(t), hub = await f.daemon('hub');
+  await hub.api('POST', '/setup', { done: true });
+  const long = '제목이 아주 길어도 프로젝트 목록에서 작업 숫자를 가리지 않는 프로젝트 이름'.repeat(3);
+  const cases: { id: string; name: string; running: number; queued: number }[] = [];
+  for (const [name, running, queued] of [[long, 2, 3], ['대기만', 0, 4], ['진행만', 1, 0], ['유휴', 0, 0]] as const) {
+    const { id } = await hub.api<{ id: string }>('POST', '/projects', { name });
+    cases.push({ id, name, running, queued });
+  }
+  const card = projectCard(cases[0].id), tip = `${card} .project-count-tip`;
+  await browser(f.home, hub.origin, async (b) => {
+    // 표현 조합을 고정한다. 실제 집계 갱신은 아래 대기열 E2E에서 검증한다.
+    await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `{
+      const fetchState = window.fetch.bind(window), cases = ${JSON.stringify(cases)};
+      window.fetch = async (...args) => {
+        const response = await fetchState(...args);
+        if (args[0] !== '/api/state' || !response.ok) return response;
+        const state = await response.json();
+        for (const p of state.projects) {
+          const counts = cases.find(c => c.id === p.id);
+          if (counts) Object.assign(p, { runningTasks: counts.running, queuedTasks: counts.queued });
+        }
+        return Response.json(state);
+      };
+    }` });
+    for (const mobile of [false, true]) {
+      const width = mobile ? 320 : 1440, height = mobile ? 640 : 900;
+      await b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
+      await b.send('Emulation.setTouchEmulationEnabled', { enabled: mobile });
+      for (const value of ['light', 'dark']) {
+        await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value }] });
+        await b.open();
+        await b.wait(`${el(`${card} b`)}?.textContent === ${JSON.stringify(long)}`, '긴 프로젝트명 전체가 DOM에 유지됨');
+        const { root: { nodeId } } = await b.send('DOM.getDocument');
+        for (const { id, name, running, queued } of cases) {
+          const selector = projectCard(id);
+          await projectCounts(b, selector, running, queued);
+          const target = await b.send('DOM.querySelector', { nodeId, selector });
+          const { nodes } = await b.send('Accessibility.queryAXTree', { nodeId: target.nodeId });
+          const labels = [running && `진행 중 ${running}개`, queued && `대기 ${queued}개`].filter(Boolean);
+          assert.deepEqual(nodes.filter((n: any) => !n.ignored && n.role.value === 'image').map((n: any) => n.name.value), labels);
+          assert.equal(nodes.find((n: any) => n.role.value === 'link')?.name.value,
+            [name, ...(labels.length ? labels : ['아직 대화가 없습니다'])].join(' '));
+        }
+        await b.text(`${projectCard(cases[3].id)} small`, '아직 대화가 없습니다');
+        assert.ok(await b.js(`!${el(`${projectCard(cases[3].id)} .dot`)}`), '유휴 프로젝트의 상태 점도 숨김');
+        assert.ok(await b.js(`(() => {
+          const title = ${el(`${card} b`)}, counts = ${el(`${card} .project-counts`)};
+          const box = counts.getBoundingClientRect();
+          return title.scrollWidth > title.clientWidth && getComputedStyle(title).textOverflow === 'ellipsis' &&
+            title.getBoundingClientRect().right <= box.left && box.right <= Math.min(${el(card)}.getBoundingClientRect().right, innerWidth);
+        })()`), '긴 이름은 줄임표로 표시되고 건수는 링크 안에 남음');
+        const point = await b.js<{ x: number; y: number }>(`(() => {
+          const { x, y, width, height } = ${el(`${card} .project-count.running`)}.getBoundingClientRect();
+          return { x: x + width / 2, y: y + height / 2 };
+        })()`);
+        await b.wait(`!${el(tip)}.checkVisibility()`, '기본 상태에서 상태 문구를 숨김');
+        if (mobile) {
+          await b.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+          await b.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          await b.wait(`location.pathname === ${JSON.stringify(`/p/${cases[0].id}`)}`, '건수 영역을 터치해 프로젝트 선택');
+        } else {
+          await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+          await b.wait(`${el(tip)}.checkVisibility() && ${el(tip)}.textContent === '진행 중 2개 · 대기 3개'`, '마우스 툴팁');
+          await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: width - 1, y: height - 1 });
+          await b.wait(`!${el(tip)}.checkVisibility()`, '마우스를 떼면 툴팁 닫힘');
+          await b.js(`${el('button[aria-label="새 프로젝트"]')}.focus()`);
+          await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          await b.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          await b.wait(`document.activeElement === ${el(card)} && ${el(tip)}.checkVisibility()`, '프로젝트 링크 Tab 포커스 툴팁');
+        }
+      }
+    }
+  });
+});
+
 test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경합·목표 의존성', { timeout }, async (t) => {
   const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device'), pin = 'e2e-ordinary-not-user-review';
   await hub.api('POST', '/setup', { done: true });
@@ -166,8 +252,7 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
   await online(false);
 
   await browser(f.home, hub.origin, async (b) => {
-    const path = `/p/${id}/tasks`, card = `.projects a[href="/p/${id}"]`;
-    const counts = (text: string) => b.wait(`${el(`${card} small`)}?.textContent === ${JSON.stringify(text)}`, `프로젝트 목록: ${text}`);
+    const path = `/p/${id}/tasks`, card = projectCard(id);
     await b.open(path);
     await sendChat(b, 'Delegate fixture: queued');
     await b.text('.tasks', '대화로 맡긴 작업');
@@ -185,8 +270,7 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     await b.click(`${row(queued)} a`);
     await b.button('.panel button', '작업 보류');
     await b.text('.panel .lead', '보류');
-    await counts('대기 2');
-    assert.ok(await b.js(`!!${el(`${card} .dot.queued`)} && !${el(`${card} .dot.running`)}`));
+    await projectCounts(b, card, 0, 2);
 
     await hub.stop();
     await b.text('.offline', '연결이 끊겼습니다');
@@ -206,7 +290,7 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     assert.ok(!existsSync(join(f.gates, 'queued.started')));
     await b.text(row(held), '진행 중');
     await b.text(row(held), '격리 실행 기기');
-    await counts('진행 중 1 · 대기 1');
+    await projectCounts(b, card, 1, 1);
     await b.click(`${row(held)} a`);
     const hostMessage = (text: string) => hub.api('POST', '/control', { op: 'message send', params: { to: `task ${held}`, text } });
     await hostMessage('실행 중 참고 메시지');

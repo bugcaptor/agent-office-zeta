@@ -28,14 +28,26 @@ function App() {
 }
 
 const plain = (t) => t.replace(/[*_`#>|]+|:?-{3,}:?/g, '').replace(/\s+/g, ' ').trim();
+function ProjectCounts({ running, queued }) {
+  const runningLabel = `진행 중 ${running}개`, queuedLabel = `대기 ${queued}개`;
+  return html`<span class="project-counts">
+    ${running > 0 && html`<span class="project-count running" role="img" aria-label=${runningLabel}><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4l13 8-13 8z" /></svg>${running}</span>`}
+    ${queued > 0 && html`<span class="project-count queued" role="img" aria-label=${queuedLabel}><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5h4" /></svg>${queued}</span>`}
+    <span class="project-count-tip" aria-hidden="true">${[running > 0 && runningLabel, queued > 0 && queuedLabel].filter(Boolean).join(' · ')}</span>
+  </span>`;
+}
+
 function Sidebar({ state, section, current }) {
   const [creating, create] = useState(false), [starting, start] = useState(false), open = state.projects.filter((p) => !p.archived), stored = state.projects.filter((p) => p.archived);
   const shown = open.filter((p) => !p.solo), chats = open.filter((p) => p.solo).sort((a, b) => (b.last?.at ?? 0) - (a.last?.at ?? 0));
   const down = state.devices.filter((d) => !d.online).length, ill = new Set(troubles(state).map((x) => x.device)).size;
   const card = (p) => {
-    const counts = [p.runningTasks && `진행 중 ${p.runningTasks}`, p.queuedTasks && `대기 ${p.queuedTasks}`].filter(Boolean).join(' · ');
-    const dot = p.busy || p.runningTasks ? 'running' : p.queuedTasks ? 'queued' : '';
-    return html`<li key=${p.id}><${Link} to=${`/p/${p.id}`} aria-current=${section === 'p' && current === p.id ? 'page' : undefined}><${Portrait} who=${faceOf(state, p)} /><div><b>${p.name}</b><small>${p.busy ? '답하는 중' : counts || (p.last && plain(p.last.body)) || '아직 대화가 없습니다'}</small></div>${dot && html`<i class=${`dot ${dot}`} aria-hidden="true" />`}<//></li>`;
+    const hasTasks = p.runningTasks > 0 || p.queuedTasks > 0;
+    const subtitle = p.busy ? '답하는 중' : !hasTasks && ((p.last && plain(p.last.body)) || '아직 대화가 없습니다');
+    return html`<li key=${p.id}><${Link} to=${`/p/${p.id}`} aria-current=${section === 'p' && current === p.id ? 'page' : undefined}>
+      <${Portrait} who=${faceOf(state, p)} /><div><b>${p.name}</b>${subtitle && html`<small>${subtitle}</small>`}</div>
+      ${hasTasks ? html`<${ProjectCounts} running=${p.runningTasks} queued=${p.queuedTasks} />` : p.busy && html`<i class="dot running" aria-hidden="true" />`}
+    <//></li>`;
   };
   return html`<nav class="side" aria-label="프로젝트와 대화"><div class="scroll"><header><h2>프로젝트</h2><button class="ghost" aria-label="새 프로젝트" title="새 프로젝트" onClick=${() => create(true)}><${Icon} name="plus" /></button></header><ul class="projects">${shown.map(card)}</ul>${shown.length === 0 && html`<div class="pad"><button class="primary" onClick=${() => create(true)}>새 프로젝트</button></div>`}
       <header><h2>대화</h2><button class="ghost" aria-label="새 대화" title="캐릭터와 새 대화" onClick=${() => start(true)}><${Icon} name="plus" /></button></header>
