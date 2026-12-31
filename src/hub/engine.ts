@@ -860,7 +860,9 @@ export class Engine {
   }
 
   canConfirmGoal(t: Task): boolean {
-    return this.confirmable(t, this.goals.goal(t), this.goals.lastRun(t.id));
+    const goal = this.goals.goal(t);
+    // The authenticated approval route is not an alternate owner for an ordinary goal.
+    return goal?.review === 'user' && this.confirmable(t, goal, this.goals.lastRun(t.id));
   }
 
   private acceptGoal(t: Task, goal: Goal, decision: GoalDecision): void {
@@ -881,7 +883,8 @@ export class Engine {
     this.store.tx(() => {
       const now = this.store.task(t.id)!, goal = this.goals.goal(now), run = this.goals.lastRun(t.id);
       if (!this.confirmable(now, goal, run) || goal.runId !== runId) throw new HttpError(409, '현재 확인을 기다리는 결과가 아닙니다. 최신 실행 결과를 확인하세요');
-      if ((goal.review === 'user' || this.goals.policy(t.id).review === 'user') && actor.startsWith('lead:')) throw new HttpError(403, '이 완료 조건은 사용자가 직접 확인해야 합니다');
+      if (goal.review !== 'user') throw new HttpError(409, '일반 작업은 총괄이 판정합니다. 사용자 승인 대상이 아닙니다');
+      if (actor.startsWith('lead:')) throw new HttpError(403, '이 완료 조건은 사용자가 직접 확인해야 합니다');
       this.acceptGoal(now, goal, { action: 'success', actor, at: Date.now(), reason: '기존 사용자 확인 경로로 최신 결과 확인' });
     });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
@@ -1344,6 +1347,7 @@ export class Engine {
         goal.outcome = 'review'; goal.reason = this.worktrees.view(t.id)?.reason ?? '요청한 Worktree 검증 결과가 없습니다';
       } else if (worktree === 'ready' && policy.changedPaths?.length && !policy.review) {
         goal.outcome = 'integration'; goal.reason = '사용자 Worktree 통합 승인 대기';
+        // Honor already registered machine-only Worktree completion policies; new tasks default to lead review.
         goal.decision = { action: 'success', actor: 'scheduler', at: Date.now(), reason: '구조화 완료 보고, Worktree 검증 보고 및 기기 커밋 필수 변경 경로 확인' };
       } else {
         goal.outcome = 'review'; goal.review = policy.review ?? 'lead';

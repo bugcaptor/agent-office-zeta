@@ -534,7 +534,7 @@ export const OPS: Record<string, Op> = {
     c.p.engine.resumeTask(t, a.text, actor(by), by.kind === 'project' ? by.chain.hops : 0);
     return c.taskResult(t.id, a.wait, a.timeout);
   } },
-  'task confirm': { person: true, doc: '최신 실행의 목표 달성을 확인한다. Worktree 통합은 별도 승인이다', args: { task: taskArg, run: { doc: '검토한 실행의 goal.runId', required: true }, confirmed: { doc: '총괄이 현재 턴에 사용자의 명시적 확인을 받음', type: 'boolean' }, pin: { doc: '사용자 확인에는 승인 암호가 필요함. -이면 표준 입력' } }, run: (c, a, by) => {
+  'task confirm': { person: true, doc: '사용자 검토로 지정된 최신 결과만 확인한다. 일반 작업은 총괄이 판정하고 Worktree 통합은 별도 승인이다', args: { task: taskArg, run: { doc: '검토한 실행의 goal.runId', required: true }, confirmed: { doc: '총괄이 현재 턴에 사용자의 명시적 확인을 받음', type: 'boolean' }, pin: { doc: '사용자 확인에는 승인 암호가 필요함. -이면 표준 입력' } }, run: (c, a, by) => {
     const t = queueTask(c, a.task, by);
     if (by.kind === 'cli') c.p.engine.fallback.verify(a.pin);
     else if (a.confirmed !== true) throw new HttpError(409, '검토한 결과에 대한 사용자의 명시적 확인이 필요합니다');

@@ -73,8 +73,9 @@ test('첫 접속·프로젝트 생성·스트리밍·재접속 후 대화와 첨
 });
 
 test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경합·목표 의존성', { timeout }, async (t) => {
-  const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device');
+  const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device'), pin = 'e2e-ordinary-not-user-review';
   await hub.api('POST', '/setup', { done: true });
+  await hub.api('PUT', '/fallback/pin', { pin });
   const remote = (await device.api('GET', '/state')).devices[0].id;
   await device.api('POST', `/devices/${remote}/call`, { method: 'device.rename', params: { name: '격리 실행 기기' } });
   const pair = await hub.api('POST', '/pair-code');
@@ -217,6 +218,13 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     await eventually(() => existsSync(join(f.gates, 'judge-race-review.started')), '총괄이 이전 실행의 검토 자료를 받음');
     const prior = await detail(hub, race);
     assert.equal(prior.goal.outcome, 'review');
+    assert.equal(prior.goal.review, 'lead');
+    assert.equal(prior.canConfirmGoal, false);
+    await b.open(`/p/${id}/tasks/${race}`);
+    await b.text('.panel', '총괄 완료 조건 확인 대기');
+    assert.equal(await b.js(`!!${el('.panel input[type="password"]')}`), false, '총괄 판정 대기에 사용자 승인 폼이 없어야 한다');
+    await hub.api('POST', `/tasks/${race}/confirm`, { run: prior.goal.runId, pin }, 409);
+    assert.equal((await detail(hub, race)).goal.decision, undefined);
     await hub.api('POST', `/tasks/${race}/resume`, { text: 'Fixture job: race-fixed' });
     const replacement = await waitTask(hub, race, (x) => x.goal && x.goal.runId !== prior.goal.runId, '검토 도중 새 실행으로 교체');
     assert.equal(replacement.goal.outcome, 'review');
@@ -228,7 +236,7 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     await waitTask(hub, dependent, (x) => x.goal?.outcome === 'success', '최신 판정이 의존성 해제');
     const messages = (await hub.api('GET', `/projects/${id}`)).messages;
     assert.ok(messages.some((m: any) => m.body.includes('현재 검토할 최신 실행 결과가 아닙니다')));
-    const preamble = await start('judge-preamble');
+    const preamble = await start('judge-preamble'), afterPreamble = await start('after-preamble', [preamble]);
     await eventually(() => existsSync(join(f.gates, 'judge-preamble-review.started')), '총괄의 중간 출력에 성공 판정이 든 경우');
     const recovered = await waitTask(hub, preamble, (x) => x.goal?.outcome === 'success', '중간 출력은 판정하지 않고 새 검토 자료로 한 번만 자동 복구');
     const preambleState = await hub.api('GET', `/tasks/${preamble}`);
@@ -237,6 +245,7 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     assert.notEqual(deliveries[0].message, recovered.goal.decision.evidenceMessage);
     assert.equal(deliveries[1].message, recovered.goal.decision.evidenceMessage);
     assert.equal(preambleState.log.filter((l: any) => l.kind === 'queue-event' && l.body.includes('목표 달성 확인')).length, 1);
+    await waitTask(hub, afterPreamble, (x) => x.goal?.outcome === 'success', '추가 사용자 발화 없이 선행 판정 복구 뒤 후속 배정');
     await hub.api('POST', '/control', { op: 'message send', params: { to: id, text: `\`\`\`aoz\n{"do":"task.judge","task":${cancelled},"run":"${stopped.goal.runId}","decision":"success"}\n\`\`\`` } });
     assert.equal((await detail(hub, cancelled)).goal.outcome, 'stopped');
   });
@@ -280,7 +289,10 @@ test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 �
   const original = await detail(hub, explicit);
   const explicitRun = original.goal.runId;
   assert.equal(original.goal.review, 'user');
-  assert.equal((await detail(hub, one)).goal.review, 'user');
+  assert.equal(original.canConfirmGoal, true);
+  const locked = await detail(hub, one);
+  assert.equal(locked.goal.review, 'user');
+  assert.equal(locked.canConfirmGoal, true);
   const child = await start('after-legacy', undefined, [one]), cannotRun = await start('after-legacy-two', undefined, [two]);
   await hub.api('POST', path, { tasks: [one], pin }, 403, { 'x-aoz-run': explicitRun });
   await hub.api('POST', path, { tasks: [one] }, 403);
@@ -449,7 +461,9 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
   const f = fixture(t, true);
   // This browser scenario opts into the current head-bound verification protocol. Keep the
   // other scenarios on the shared fixture (including old/ambiguous terminal reports).
-  customizeClaude(f, (source) => source.replace("passed: verify })", "passed: verify, ...(verify === true ? { head: git('rev-parse', 'HEAD') } : {}) })").replace(
+  customizeClaude(f, (source) => source.replace("passed: verify })", "passed: verify, ...(verify === true ? { head: git('rev-parse', 'HEAD') } : {}) })")
+    .replace('const observed = cli ||', `const observed = cli || (worktree?.status === 'ready' && worktree.check?.gitStatus === 'ready' &&
+      worktree.check.report === 'reported-pass' && worktree.check.deviceHead === worktree.head && worktree.changedPaths.length > 0) ||`).replace(
     '  const isolated =', String.raw`  const scenario = /^verify-([a-z]+)$/.exec(job)?.[1];
   if (scenario) {
     const { mkdirSync, rmSync } = require('node:fs');
@@ -538,9 +552,12 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
       folder: 'repo', title: '통합 후 실행', instructions: 'Fixture job: follow', dependsOn: [left.task, right.task],
     });
 
-    for (const w of [left, right]) f.release(`edit-${w.job}`);
+    f.release('edit-left');
     await b.click('.panel .backlink');
-    await waitTask(hub, left.task, (x) => x.goal?.outcome === 'integration' && x.goal.decision.actor === 'scheduler', '기기 검증으로 자동 통합 대기');
+    const leftReady = await waitTask(hub, left.task, (x) => x.goal?.outcome === 'integration', '필수 변경 경로만 요청해도 총괄이 기본 판정');
+    assert.equal(leftReady.goal.decision.actor, `lead:${id}`);
+    assert.equal(leftReady.canConfirmGoal, false);
+    f.release('edit-right');
     await eventually(() => existsSync(join(f.gates, 'worktree-review.started')), '총괄이 두 번째 Worktree 검토 중');
     await hub.api('POST', `/tasks/${right.task}/integrate`, { head: head(right.cwd) }, 409);
     assert.equal((await detail(hub, right.task)).worktree.canIntegrate, false);
@@ -599,6 +616,7 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
     await resume('retest');
     const retested = await waitTask(hub, task, (x) => x.goal?.outcome === 'integration', '동일 HEAD를 이번 실행에서 격리 검증한 뒤 다시 통합 대기');
     assert.equal(retested.worktree.head, tested);
+    assert.equal(retested.goal.decision.actor, `lead:${id}`);
     assert.equal(retested.worktree.check.runId, retested.goal.runId);
     assert.equal(f.git(checkout, 'status', '--porcelain', '--ignored'), '');
     assert.equal(readFileSync(join(retested.worktree.retainedScratch, 'verification.txt'), 'utf8'), 'verified content');

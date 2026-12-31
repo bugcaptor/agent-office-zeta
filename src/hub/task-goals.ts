@@ -46,7 +46,8 @@ export function completion(input: unknown, paths: string[] | undefined): Complet
   const { review, changedPaths } = input as Completion;
   if (review !== undefined && review !== 'lead' && review !== 'user') throw new HttpError(400, 'completion.review는 lead 또는 user입니다');
   if (changedPaths !== undefined && (!Array.isArray(changedPaths) || !changedPaths.length || changedPaths.length > 40 || changedPaths.some((p) => typeof p !== 'string' || !paths?.includes(p)))) throw new HttpError(400, 'completion.changedPaths에는 Worktree 수정 범위에 등록한 정확한 파일 경로를 지정하세요');
-  return { review: review ?? (changedPaths ? undefined : 'lead'), ...(changedPaths ? { changedPaths: [...new Set(changedPaths)] } : {}) };
+  // Required committed paths add a machine check; they do not replace the lead's judgment.
+  return { review: review ?? 'lead', ...(changedPaths ? { changedPaths: [...new Set(changedPaths)] } : {}) };
 }
 
 /** A claim, never an authorization. Other keys (including approvals/evidence) are rejected. */
