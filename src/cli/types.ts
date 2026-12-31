@@ -80,7 +80,10 @@ export interface LimitWindow { name: string; usedPercent: number; resetsAt: numb
 
 export type RunFailure = 'transient' | 'permission' | 'interrupted' | 'subscription';
 
+export interface DefaultCheckout { path: string; branch?: string; detached?: true }
+
 export type RunEvent =
+  | { t: 'checkout'; checkout: DefaultCheckout }
   | { t: 'session'; id: string; model?: string; permissionMode?: string; cliVersion?: string; cliCwd?: string }
   /** CLI/제공자가 보고한 모델 ID. 실행 옵션으로 넘긴 이름과는 다를 수 있다. */
   | { t: 'model'; model: string }

@@ -212,17 +212,18 @@ export class Control {
     const { waiting, ready } = this.p.engine.fallback.brief(tid);
     return waiting ? { note: '사용자가 바꾸지 않고 기다리기로 했습니다' } : ready.length ? { available: ready, note: '다른 AI로 바꾸는 것은 사용자가 웹의 작업 화면에서 허용해야 합니다' } : undefined;
   }
-  taskView(t: Task, last = lastTaskExecution(this.taskRun(t.id))): object {
+  taskView(t: Task, run = this.taskRun(t.id)): object {
     const requested = this.requested(t, this.p.engine.fallback.requested(t.id)) ?? undefined;
-    const { source: executionSource, backend, model, effort, effortState } = taskDisplay(t, last);
-    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, queuePosition: t.status === 'queued' ? this.p.engine.taskQueue.list(t.project_id).find((q) => q.id === t.id)?.queuePosition : undefined, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t), updated: new Date(t.updated_at).toISOString() };
+    const { source: executionSource, backend, model, effort, effortState } = taskDisplay(t, lastTaskExecution(run));
+    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, queuePosition: t.status === 'queued' ? this.p.engine.taskQueue.list(t.project_id).find((q) => q.id === t.id)?.queuePosition : undefined, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t, run?.meta.checkout), updated: new Date(t.updated_at).toISOString() };
   }
-  taskMode(t: Pick<Task, 'id' | 'status' | 'device_id' | 'project_id'>) {
+  taskMode(t: Pick<Task, 'id' | 'status' | 'device_id' | 'project_id'>, checkout?: unknown) {
     const { engine, store, devices } = this.p, worktree = engine.worktrees.view(t.id), readOnly = store.taskReadOnly(t.id);
     const goal = engine.goals.goal(t), { held, retry } = engine.goals.state(t.id);
     const scope = engine.worktrees.record(t.id), editPaths = !scope?.requested && scope?.paths.length ? scope.paths : undefined;
     return { goal, ...(editPaths ? { editPaths, scopedEdit: t.status !== 'queued' && !!engine.goals.lastRun(t.id)?.meta.scopedEdit } : {}), dependencies: engine.dependencies(t), queueWait: engine.taskWait(t), held, retry,
       ...(worktree ? { worktree } : {}),
+      ...(t.status !== 'queued' && checkout ? { checkout } : {}),
       ...(readOnly ? { readOnly, ...(t.status === 'queued' && !devices.online(t.device_id) ? { readOnlyWaiting: '읽기 전용 작업의 실행 기기가 오프라인입니다' } : {}) } : {}) };
   }
   queueView(pid: string) {
@@ -234,22 +235,22 @@ export class Control {
   projectTasks(pid: string) {
     type Row = Pick<Task, 'id' | 'project_id' | 'device_id' | 'folder_id' | 'label' | 'title' | 'backend' | 'model' | 'effort' | 'status' | 'character_id' | 'created_at' | 'updated_at'>;
     // 최근 50개보다 오래된 작업도 실행 중이거나 대기 중이면 작업 탭과 요약에서 빠지지 않는다.
-    const list = this.p.store.all<Row & RunDisplay & { run_device_id: string | null; run_device_name: string | null; startedAt: number | null; origin: string | null }>(`
+    const list = this.p.store.all<Row & RunDisplay & { runCheckout: string | null; run_device_id: string | null; run_device_name: string | null; startedAt: number | null; origin: string | null }>(`
       WITH shown AS (
         SELECT id FROM (SELECT id FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 50)
         UNION SELECT id FROM tasks WHERE project_id=? AND status IN ('running','queued','blocked')
       )
       SELECT t.id,t.project_id,t.device_id,t.folder_id,t.label,t.title,t.backend,t.model,t.effort,t.status,t.character_id,t.created_at,t.updated_at,
-        ${RUN_DISPLAY}, r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name,
+        ${RUN_DISPLAY}, r.meta -> '$.checkout' AS runCheckout, r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name,
         CASE WHEN t.status='running' AND r.status='running' THEN r.started_at END AS startedAt,
         coalesce((SELECT json_extract(body,'$.to') FROM task_log WHERE task_id=t.id AND kind='execution' ORDER BY id DESC LIMIT 1),
           (SELECT body FROM task_log WHERE task_id=t.id AND kind='origin' ORDER BY id LIMIT 1)) AS origin
       FROM shown JOIN tasks t ON t.id=shown.id
       LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY rowid DESC LIMIT 1)
       ORDER BY t.id DESC`, pid, pid)
-      .map(({ run_device_id, run_device_name, origin, runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported, ...t }) => {
+      .map(({ runCheckout, run_device_id, run_device_name, origin, runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported, ...t }) => {
         const hold = this.hold(t), last = lastTaskExecution({ runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported });
-        return { ...t, ...this.taskMode(t), hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
+        return { ...t, ...this.taskMode(t, runCheckout && JSON.parse(runCheckout)), hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
       });
     type Listed = (typeof list)[number];
     const running: (Listed & { queuePosition: null })[] = [], other: typeof running = [], queued = new Map<number, Listed>();
@@ -280,7 +281,7 @@ export class Control {
   async taskResult(tid: number, wait: unknown, timeout: unknown): Promise<unknown> {
     const done = !wait || await this.wait(() => !['queued', 'running'].includes(this.task(tid).status), timeout), t = this.task(tid), run = this.taskRun(tid);
     const lastExecution = lastTaskExecution(run);
-    return { ...this.taskView(t, lastExecution), ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
+    return { ...this.taskView(t, run), ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
   }
 
   async integrateTask(t: Task, head: unknown, actor: Actor = 'browser') {

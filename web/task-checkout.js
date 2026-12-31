@@ -6,14 +6,15 @@ function checkout(task, devices) {
   // 요청·선행 작업 기록만으로 실제로 만들어진 Worktree라고 표시하지 않는다.
   if (w?.requested && w.status !== 'serial') return { kind: 'pending', label: 'Worktree 요청 (실행 위치 미확인)' };
 
+  if (task.status !== 'queued' && task.checkout) return { kind: 'default', label: '기본 체크아웃', ...task.checkout };
   const actual = task.status !== 'queued' && task.claudeLaunch?.launchCwd;
   const folder = devices.find((d) => d.id === (task.executionDevice?.id ?? task.device_id))?.folders?.find((f) => f.id === task.folder_id);
-  // 서버는 기본 실행의 Git 브랜치를 제공하지 않는다. Worktree의 기준 브랜치나 main을 대신 쓰지 않는다.
+  // 이전 기기의 실행 경로와 현재 등록 경로를 구분한다.
   return { kind: 'default', label: '기본 체크아웃', path: actual || folder?.path, registered: !actual && !!folder?.path };
 }
 
 export function TaskCheckout({ task, devices, surface }) {
-  const { kind, label, branch, path, registered } = checkout(task, devices);
+  const { kind, label, branch, detached, path, registered } = checkout(task, devices);
   const id = `task-checkout-${surface}-${task.id}`, body = `${id}-facts`;
   const trigger = useRef(null), popup = useRef(null), timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -43,7 +44,7 @@ export function TaskCheckout({ task, devices, surface }) {
     <div class="task-checkout-popover" id=${id} popover="auto" ref=${popup} onPointerLeave=${onPointerLeave}>
       <p>${label}</p>
       <dl class="facts" id=${body}>
-        <dt>작업 브랜치</dt><dd>${branch ? html`<code>${branch}</code>` : '확인할 수 없음'}</dd>
+        <dt>${kind === 'default' ? '실행 시작 시 브랜치' : '작업 브랜치'}</dt><dd>${detached ? '브랜치 없음 (detached HEAD)' : branch ? html`<code>${branch}</code>` : '확인할 수 없음'}</dd>
         <dt>${registered ? '등록된 작업 폴더' : '작업 경로'}</dt><dd>${path ? html`<code>${path}</code>` : '확인할 수 없음'}</dd>
       </dl>
     </div>

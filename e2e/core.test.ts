@@ -98,6 +98,15 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
   });
   const { id: ended } = await start('finished');
   await waitTask(hub, ended, (task) => task.status === 'done', '종료 이력');
+  assert.deepEqual((await detail(hub, ended)).checkout, { path: repo });
+  const branch = 'feature/기본-실행-' + 'long'.repeat(24);
+  f.git(repo, 'init', '--quiet', '--initial-branch=' + branch, '--template=');
+  f.git(repo, 'commit', '--allow-empty', '-qm', 'base');
+  f.git(repo, 'checkout', '--detach', '-q');
+  const { id: detached } = await start('detached');
+  const prior = await waitTask(hub, detached, (task) => task.status === 'done', 'detached HEAD 실행');
+  assert.deepEqual(prior.checkout, { path: repo, detached: true });
+  f.git(repo, 'checkout', '-q', branch);
   const { id: running } = await start('hold');
   await eventually(() => existsSync(join(f.gates, 'hold.started')), '진행 작업 시작');
   await hub.api('PUT', '/task-queue', { paused: true });
@@ -116,8 +125,8 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
       await b.js(`${el(pane)}.scrollTop = ${el(pane)}.scrollHeight`);
       await b.wait(`${box(target)}.bottom < ${box(pane)}.top`, '목록을 끝까지 내려 진행 작업을 화면 밖으로 보냄');
     };
-    const point = () => b.js<{ x: number; y: number }>(`(() => {
-      const { x, y, width, height } = ${box(source)};
+    const point = (selector = source) => b.js<{ x: number; y: number }>(`(() => {
+      const { x, y, width, height } = ${box(selector)};
       return { x: x + width / 2, y: y + height / 2 };
     })()`);
     const enter = async () => {
@@ -127,6 +136,22 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
     await b.open(`${path}/${queued}`);
     await b.text('.panel h2 .task-number', `#${queued}`);
     await b.text(`${source} .task-number`, `#${running}`);
+    const trigger = `${source} + [data-checkout="default"] button`, popup = `#task-checkout-summary-${running}`;
+    const shown = () => b.wait(`${el(popup)}.matches(':popover-open') && ${el(popup)}.innerText.includes('${branch}')`, '기본 실행 브랜치 표시');
+    assert.ok(!await b.js(`${el('.task-summary')}.innerText.includes('${branch}')`));
+    const { root: { nodeId } } = await b.send('DOM.getDocument');
+    const button = await b.send('DOM.querySelector', { nodeId, selector: trigger });
+    const { nodes } = await b.send('Accessibility.queryAXTree', { nodeId: button.nodeId });
+    const ax = nodes.find((n: any) => n.role.value === 'button');
+    assert.equal(ax.name.value, '기본 체크아웃 정보');
+    assert.ok(ax.description.value.includes(branch) && ax.description.value.includes(repo));
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...await point(trigger) });
+    await shown();
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+    await b.wait(`!${el(popup)}.matches(':popover-open')`, '마우스가 떠나면 닫힘');
+    await b.js(`${el(source)}.focus()`);
+    for (const type of ['keyDown', 'keyUp']) await b.send('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    await shown();
     await b.js(`${el(source)}.focus()`);
     await enter(); // 작업 상세를 열어 둔 상태에서 키보드로 목록으로 이동
     await focused();
@@ -134,6 +159,10 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
     await b.text(row(queued), '기기·폴더 대기열 1번 (실행 검토)');
     assert.equal(await b.js(`${el(`${row(ended)} a`)}.classList.contains('task-muted')`), true);
 
+    await b.text(`#task-checkout-list-${detached}`, 'detached HEAD');
+    await b.text(`#task-checkout-list-${ended}`, '확인할 수 없음');
+    await b.text(`#task-checkout-list-${queued}`, '확인할 수 없음');
+    assert.ok(!await b.js(`${el('.tasks')}.innerText.includes('${branch}')`));
     await scrollAway();
     const mouse = { ...await point(), button: 'left', clickCount: 1 };
     await b.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse });
@@ -146,6 +175,9 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
     await scrollAway();
     await b.click('.panel button[aria-label="닫기"]');
     await b.wait(`getComputedStyle(${el('.panel')}).display === 'none'`, '모바일에서 작업 패널 닫힘');
+    await b.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await point(trigger)] });
+    await b.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await shown();
     await b.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await point()] });
     await b.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await focused();
@@ -244,6 +276,7 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
   await online(true);
   const repo = join(f.home, 'remote folder');
   mkdirSync(repo);
+  f.git(repo, 'init', '--quiet', '--initial-branch=remote/topic', '--template=');
   const { id, folder } = await project(hub, remote, repo, '원격 대기열');
   await hub.api('POST', `/devices/${remote}/call`, { method: 'run.start', params: {} }, 400);
   await hub.api('POST', `/devices/${remote}/call`, { method: 'folders.update', params: { id: folder, claudePermissionMode: 'bypassPermissions' } }, 400);
@@ -299,12 +332,14 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     await hostMessage('중단 후 참고 메시지');
     assert.equal((await detail(hub, held)).status, 'stopped');
     assert.equal((await detail(hub, held)).next_prompt, null);
+    assert.equal((await detail(hub, held)).checkout.branch, 'remote/topic');
     await hub.api('PUT', '/task-queue', { paused: true });
     await b.fill('.panel textarea[aria-label="이 작업에 이어서 지시"]', 'Fixture job: resumed');
     await b.button('.panel button', '이어서 지시');
     await b.click('.panel .backlink');
     await b.text(row(held), '대기열 1번');
     await b.text(row(queued), '대기열 2번');
+    assert.equal((await detail(hub, held)).checkout, undefined, '이전 실행 브랜치를 다음 배정에 쓰지 않음');
     await b.button('.panel button', '전체 대기열 재개');
     await b.text(`${row(held)} small`, '완료');
     const resumed = JSON.parse(readFileSync(join(f.gates, 'resumed.started'), 'utf8'));
@@ -315,6 +350,12 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     await b.click('.panel .backlink');
     await b.text(`${row(queued)} small`, '완료');
     const done = await detail(hub, queued);
+    f.git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/later');
+    const snapshot = { path: repo, branch: 'remote/topic' };
+    assert.deepEqual((await detail(hub, queued)).checkout, snapshot);
+    const list = await hub.api('POST', '/control', { op: 'task list', params: {} });
+    assert.deepEqual(list.find((task: any) => task.id === queued).checkout, snapshot);
+    assert.deepEqual((await hub.api('POST', '/control', { op: 'task show', params: { task: queued } })).checkout, snapshot);
     assert.deepEqual([done.status, done.result, done.executionDevice.id, done.permissionMode], ['done', '완료 응답: queued', remote, 'auto']);
     assert.deepEqual([done.goal.outcome, done.goal.decision], ['success', undefined], '작업자가 성공을 보고하면 확인 절차 없이 끝난다');
     assert.equal(JSON.parse(readFileSync(join(f.gates, 'queued.started'), 'utf8')).cwd, repo);
@@ -395,6 +436,7 @@ test('총괄과 작업자는 같은 폴더와 인자로 실행하고, 예전에 
     await hub.stop();
     const db = new DatabaseSync(join(f.home, 'hub', 'aoz.db'));
     try {
+      db.prepare("UPDATE runs SET meta=json_remove(meta,'$.checkout') WHERE task_id=?").run(blocked);
       db.prepare("DELETE FROM task_log WHERE kind='goal' AND task_id IN (?,?)").run(old, blocked);
       const last = db.prepare('SELECT id FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1').get(blocked)!;
       db.prepare("INSERT INTO task_log(task_id,kind,body,created_at) VALUES (?,'goal',?,?)").run(blocked, JSON.stringify({ outcome: 'review', runId: last.id, review: 'user', legacy: true }), Date.now());
@@ -409,6 +451,8 @@ test('총괄과 작업자는 같은 폴더와 인자로 실행하고, 예전에 
     await hub.api('POST', `/tasks/${blocked}/confirm`, {}, 404);
     await b.open(`/p/${id}/tasks/${blocked}`);
     await b.text('.panel .lead .task-meta', '총괄 판단 대기');
+    await b.text(`#task-checkout-detail-${blocked}`, '확인할 수 없음');
+    await b.text(`#task-checkout-detail-${blocked}`, repo);
     assert.equal(await b.js(`!!${el('.panel input[type="password"]')}`), false, '승인 암호를 묻지 않는다');
     await b.button('.panel button', '완료로 정하기');
     await waitTask(hub, child, (x) => x.status === 'done', '완료로 정하면 후속 배정');
@@ -472,6 +516,14 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
     const path = `/p/${id}/tasks`, worktree = '[data-row="worktree"]';
     await b.open(path);
     for (const w of workers) await b.text(row(w.task), '작업 중');
+    const visible = workers.toSorted((a, b) => b.task - a.task)[0];
+    for (const surface of ['list', 'summary']) {
+      const popup = `#task-checkout-${surface}-${visible.task}`;
+      await b.text(popup, visible.branch);
+      await b.text(popup, visible.cwd);
+      assert.equal(await b.js(`${el(popup)}.parentElement.dataset.checkout`), 'worktree');
+      assert.ok(!await b.js(`${el(popup)}.closest('.task-checkout-row').innerText.includes('${visible.branch}')`));
+    }
     await b.click(`${row(cancel.task)} a`);
     await b.button('.panel button', '작업 중단');
     await b.text(`${worktree} h3`, '중단');
@@ -605,7 +657,8 @@ test('Worktree 없이 검증된 파일만 병렬 수정하고 공유 Git·중단
   const done = (task: number) => waitTask(hub, task, (x) => x.goal?.outcome === 'success', '목표 성공');
   const left = await edit('left', ['left.txt']), right = await edit('right', ['src/right.txt']);
   for (const [task, job] of [[left, 'left'], [right, 'right']] as const) {
-    await waitTask(hub, task, (x) => x.status === 'running' && x.scopedEdit && gates.has(job), '두 원본 파일의 동시 수정');
+    const running = await waitTask(hub, task, (x) => x.status === 'running' && x.scopedEdit && gates.has(job) && x.checkout, '두 원본 파일의 동시 수정');
+    assert.deepEqual(running.checkout, { path: repo, branch: 'main' });
     const [write, other, metadata, shell] = replies.get(job)!;
     assert.match(write, /저장/); assert.match(other, /수정 파일 밖/); assert.match(metadata, /수정 파일 밖/); assert.match(shell, /쓸 수 없는 도구/);
   }

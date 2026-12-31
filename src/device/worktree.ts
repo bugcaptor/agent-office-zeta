@@ -3,7 +3,7 @@ import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, 
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inheritedGitRedirect, which } from '../cli/process.ts';
-import type { WorktreeResult, WorktreeSpec } from '../cli/types.ts';
+import type { DefaultCheckout, WorktreeResult, WorktreeSpec } from '../cli/types.ts';
 import { disjointEdits, pathOverlap, validEditPath, workspaceOverlap, type ScopedEdit, type Workspace } from '../cli/workspace.ts';
 import { clip, errorText, writeAtomic } from '../util.ts';
 
@@ -76,11 +76,11 @@ function gitCommand(args: string[], inspectUserConfig = false) {
 const git = (cwd: string, ...args: string[]): Promise<string> => callGit(cwd, args);
 const discoverGit = (cwd: string, ...args: string[]): Promise<string> => callGit(cwd, ['rev-parse', ...args], true);
 
-async function callGit(cwd: string, args: string[], inspectUserConfig = false): Promise<string> {
+async function callGit(cwd: string, args: string[], inspectUserConfig = false, timeout = 15_000): Promise<string> {
   const { binary, env, argv } = gitCommand(args, inspectUserConfig);
   return new Promise((ok, no) => {
     execFile(binary, argv,
-      { cwd, env, timeout: 15_000, maxBuffer: 16 * 1024 * 1024, encoding: 'buffer', windowsHide: true }, (e, stdout, stderr) => {
+      { cwd, env, timeout, maxBuffer: 16 * 1024 * 1024, encoding: 'buffer', windowsHide: true }, (e, stdout, stderr) => {
         if (e) no(new GitError(e.code ?? null, args[0], stderr.toString()));
         else {
           try { ok(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(stdout)); }
@@ -88,6 +88,18 @@ async function callGit(cwd: string, args: string[], inspectUserConfig = false): 
         }
       });
   });
+}
+
+// 실행 위치의 HEAD만 읽는다. --short는 같은 이름의 태그가 있을 때 heads/를 남길 수 있다.
+export async function defaultCheckout(path: string): Promise<DefaultCheckout> {
+  if (inheritedGitRedirect()) return { path };
+  try {
+    const ref = line(await callGit(path, ['symbolic-ref', '--quiet', 'HEAD'], false, 1500));
+    const branch = /^refs\/heads\/([^\s\x00-\x1f\x7f]+)$/.exec(ref)?.[1];
+    return branch ? { path, branch } : { path };
+  } catch (e) {
+    return e instanceof GitError && e.code === 1 ? { path, detached: true } : { path };
+  }
 }
 
 const records = (s: string): string[] => s ? s.slice(0, -1).split('\0') : [];

@@ -64,7 +64,7 @@ function TaskList({ pid, taskAnchor, view, state }) {
     <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${t.status === 'expired' ? '만료' : taskPhase(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 (실행 검토)</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small>
     ${(t.queueWait || t.goal?.reason) && html`<small>${t.queueWait ?? t.goal.reason}</small>`}${t.retry && html`<small>${retryNote(t.retry)}</small>`}
     ${t.readOnly && html`<small>읽기 전용 조사${t.readOnlyWaiting ? ` · ${t.readOnlyWaiting}` : ''}</small>`}
-    ${t.worktree && (!worktreeBlocking(t) || t.worktree.branch) && html`<small>${!worktreeBlocking(t) && `${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}${t.worktree.branch ? ' · ' : ''}`}${t.worktree.branch && html`<code>${t.worktree.branch}</code>`}${t.status === 'queued' && !t.hold && !t.queueWait && t.worktree.reason ? ` · ${t.worktree.reason}` : ''}</small>`}</div><//><${TaskCheckout} task=${t} devices=${state.devices} surface="list" /></div></li>`; })}</ul>`}<//>`;
+    ${t.worktree && !worktreeBlocking(t) && html`<small>${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}${t.status === 'queued' && !t.hold && !t.queueWait && t.worktree.reason ? ` · ${t.worktree.reason}` : ''}</small>`}</div><//><${TaskCheckout} task=${t} devices=${state.devices} surface="list" /></div></li>`; })}</ul>`}<//>`;
 }
 
 function QueueDetails({ task: t, pid, tasks, reload }) {

@@ -370,6 +370,12 @@ export class Engine {
             this.store.update('runs', { id: runId }, { seq });
           });
         }
+      } else if (e.t === 'checkout') {
+        if (run.task_id === null || run.meta.worktree || run.meta.checkout) return;
+        const { path, branch, detached } = e.checkout;
+        if (typeof path !== 'string' || !path) return;
+        const checkout = { path, ...(detached === true ? { detached } : typeof branch === 'string' ? { branch } : {}) };
+        this.store.update('runs', { id: runId }, { meta: { ...run.meta, checkout }, seq });
       } else if (e.t === 'permission') {
         const { folderAccess, requestedPermissionMode, executable, launcher, launchCwd } = e;
         this.store.update('runs', { id: runId }, { meta: { ...run.meta, folderAccess, requestedPermissionMode, executable, launcher, launchCwd }, seq });

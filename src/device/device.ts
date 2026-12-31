@@ -13,7 +13,7 @@ import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/ope
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { HealthMonitor, type HealthView } from './health.ts';
 import { LoadMeter } from './load.ts';
-import { checkScopedEdit, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
+import { checkScopedEdit, defaultCheckout, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { sameWorkspace } from '../cli/workspace.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
 import { clip, dataDir, errorText, HttpError, id, imageType, log, machineName, VERSION, writeAtomic } from '../util.ts';
@@ -363,6 +363,13 @@ export class Device {
     this.end(spec.runId, run, run.stopped ? { ...end, ok: false, error: '중단됨', failure: 'interrupted' } : end);
   }
 
+  private observeCheckout(spec: RunSpec, run: Run, folder: Folder | null): void {
+    if (spec.mode !== 'work' || spec.worktree || !folder) return;
+    // 실행과 병행한다. 종료 뒤 도착한 관측값은 emit에서 버린다.
+    void defaultCheckout(folder.path).then((checkout) => this.emit(spec.runId, run, { t: 'checkout', checkout }))
+      .catch((e) => log('실행 위치 기록 실패', e));
+  }
+
   private async executeBackend(spec: RunSpec, run: Run, folder: Folder | null): Promise<Extract<RunEvent, { t: 'end' }>> {
     const current = () => {
       if (spec.readOnly && folder) return { ...this.folder(folder.id), access: 'read' as const };
@@ -383,7 +390,9 @@ export class Device {
       } catch (e) { return { t: 'end', ok: false, text: '', error: run.stopped ? '중단됨' : errorText(e) }; }
     }
     if (isApi(backendId(spec.backend))) {
-      const r = await runApi(spec, current(), run.abort.signal, (e) => this.emit(spec.runId, run, e), spec.scopedEdit ? current : undefined);
+      const workspace = current();
+      this.observeCheckout(spec, run, workspace);
+      const r = await runApi(spec, workspace, run.abort.signal, (e) => this.emit(spec.runId, run, e), spec.scopedEdit ? current : undefined);
       return { t: 'end', ok: !run.stopped && !r.error, text: r.text, terminalText: true, error: run.stopped ? '중단됨' : r.error, failure: r.failure };
     }
     const cli = spec.backend as Exclude<BackendId, 'openrouter'>;
@@ -415,6 +424,7 @@ export class Device {
     const access = folder ? effectiveAccess(folder.access) : 'work';
     const { args, stdin, permissionMode } = adapter.launch(spec, { access, claudePermissionMode: folder?.claudePermissionMode, newSession, version: this.backends.find((b) => b.id === cli)?.detail });
     const parser = adapter.parser(spec, newSession, access);
+    this.observeCheckout(spec, run, folder);
     const before = Date.now(), child = launch(file, args, cwd, env);
     if (permissionMode !== undefined && spec.mode === 'work') this.emit(spec.runId, run, { t: 'permission', folderAccess: access, requestedPermissionMode: permissionMode,
       executable: file, launcher: usesCmdLauncher(file) ? 'cmd' : 'direct', launchCwd: cwd });
