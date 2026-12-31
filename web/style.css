@@ -160,7 +160,21 @@ fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 1re
 .cast { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: 1.5rem 1.1rem; } .cast a { display: grid; gap: .1rem; color: inherit; text-decoration: none; overflow-wrap: anywhere; } .cast .portrait { margin-bottom: .45rem; } .cast a:hover .portrait, .picks button:hover .portrait { box-shadow: 0 0 0 2px var(--tie); } .cast .leads { color: var(--teal); }
 .lead { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1rem; align-items: start; } .lead h2 { overflow-wrap: anywhere; } .lead select.bare { width: auto; max-width: 100%; margin-top: .4rem; font-size: max(.88rem, var(--edit-font-min, 0px)); padding: .2rem .4rem; min-height: 0; }
 .picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.25rem, 1fr)); gap: .8rem; } .picks button { display: grid; gap: .3rem; padding: 0; border: 0; background: none; white-space: normal; font-size: .85rem; line-height: 1.3; justify-items: center; align-content: start; overflow-wrap: anywhere; } .picks [aria-pressed=true] .portrait { box-shadow: 0 0 0 3px var(--tie); } .picks [aria-pressed=true] span { font-weight: 700; }
-.list.tasks a { align-items: center; gap: .75rem; } .list.tasks a > div { min-width: 0; }
+.task-checkout-row { display: flex; align-items: center; }
+.task-checkout-row > :is(a, h2) { min-width: 0; }
+.task-checkout { flex: none; }
+button.task-checkout-trigger { color: var(--soft); }
+button.task-checkout-trigger:is(:hover, :focus-visible) { color: var(--tie); background: var(--ground); }
+.task-checkout[data-checkout=worktree] .task-checkout-trigger { color: var(--teal); }
+.task-checkout[data-checkout=pending] .icon { stroke-dasharray: 2 2; }
+.task-checkout-popover { width: min(21rem, calc(100vw - 1rem)); max-height: calc(100dvh - 1rem); padding: .55rem .75rem; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); box-shadow: 0 .2rem .8rem #0002; overflow: auto; font-size: .88rem; }
+.task-checkout-popover > p { font-weight: 650; margin-bottom: .25rem; }
+@supports (position-area: block-end span-inline-start) {
+  .task-checkout-popover { inset: auto; margin: 0; position-area: block-end span-inline-start; justify-self: end; position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; position-visibility: anchors-visible; }
+}
+@media (pointer: coarse) { button.task-checkout-trigger { width: 2.75rem; min-height: 2.75rem; } }
+.list.tasks a { align-items: center; gap: .75rem; flex: 1; } .list.tasks a > div { min-width: 0; }
+.tasks .task-checkout { margin-inline-end: .5rem; }
 .list.tasks > .task-divider { border-top: 0; padding-top: .4rem; }
 .list.tasks > .task-divider::before { content: ''; display: block; margin: 0 1rem .4rem; border-top: 1px solid color-mix(in srgb, var(--line) 65%, var(--soft)); }
 .list .task-meta, .task-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem .5rem; overflow-wrap: anywhere; }

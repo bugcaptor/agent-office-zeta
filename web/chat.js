@@ -9,6 +9,7 @@ import { useChatWindow } from '/chat-window.js';
 import { dailyCostText, localDay } from '/daily-cost.js';
 import { MediaScope } from '/media.js';
 import { MAX_MEDIA, MEDIA_ACCEPT } from '/media-source.js';
+import { TaskCheckout } from '/task-checkout.js';
 
 const DID = { 'task.start': '작업 시작', 'task.send': '작업에 이어서 지시', 'task.stop': '작업 중단', 'task.read': '작업 결과 읽기', 'memory.save': '기억함', 'memory.read': '기억 읽기', 'memory.forget': '기억 지움', 'log.search': '지난 대화 찾기', 'log.read': '지난 대화 읽기', aoz: '데몬 명령' };
 const did = (a) => { const i = a.indexOf(' '); const k = i < 0 ? a : a.slice(0, i); return `${DID[k] ?? k}${i < 0 ? '' : `: ${a.slice(i + 1)}`}`; };
@@ -89,7 +90,7 @@ function TaskSummary({ pid, tasks, devices }) {
   return html`<nav class="task-summary" aria-label="현재 프로젝트 작업">
     <${Link} class="task-summary-count" to=${url} aria-label=${`${counts}${extra ? ` · 실행 작업 ${extra}개 더 있음` : ''}. 작업 탭 열기`}>${counts}${extra > 0 && html`<small>+${extra}개</small>`}<//>
     ${shown.length > 0 && html`<${RunningTasks} tasks=${shown} devices=${devices} url=${url} />`}
-    ${held.length > 0 && html`<${HeldTask} task=${held[0]} url=${url} />`}
+    ${held.length > 0 && html`<${HeldTask} key=${held[0].id} task=${held[0]} devices=${devices} url=${url} />`}
   </nav>`;
 }
 
@@ -97,14 +98,14 @@ function RunningTasks({ tasks, devices, url }) {
   const now = useNow(30_000);
   return html`<ul>${tasks.map((t) => {
     const meta = [taskDeviceName(t, devices), t.startedAt != null && `${duration(now - t.startedAt)} 경과`].filter(Boolean).join(' · ');
-    return html`<li key=${t.id}><${Link} class="task-summary-item" to=${`${url}#task-${t.id}`} aria-description="작업 목록에서 보기"><i class="dot running" aria-hidden="true" /><span class="task-number">#${t.id}</span><span title=${t.title}>${t.title}</span>${meta && html`<small>${meta}</small>`}<//></li>`;
+    return html`<li class="task-checkout-row" key=${t.id}><${Link} class="task-summary-item" to=${`${url}#task-${t.id}`} aria-description="작업 목록에서 보기"><i class="dot running" aria-hidden="true" /><span class="task-number">#${t.id}</span><span title=${t.title}>${t.title}</span>${meta && html`<small>${meta}</small>`}<//><${TaskCheckout} task=${t} devices=${devices} surface="summary" /></li>`;
   })}</ul>`;
 }
 
 /** 대기열 맨 앞의 회복 대기 작업 하나만 보인다. 나머지는 수로 알 수 있다. */
-function HeldTask({ task: t, url }) {
+function HeldTask({ task: t, devices, url }) {
   const now = useNow(30_000), text = t.hold.windows.map((w) => holdLimit(w, now)).join(', ') + canSwitch(t);
-  return html`<${Link} class="task-summary-item held" to=${`${url}/${t.id}`} title=${`${t.title}\n${text}`}><i class="dot held" aria-hidden="true" /><span class="task-number">#${t.id}</span><span>${t.title}</span><small>${text}</small><//>`;
+  return html`<div class="task-checkout-row"><${Link} class="task-summary-item held" to=${`${url}/${t.id}`} title=${`${t.title}\n${text}`}><i class="dot held" aria-hidden="true" /><span class="task-number">#${t.id}</span><span>${t.title}</span><small>${text}</small><//><${TaskCheckout} task=${t} devices=${devices} surface="summary" /></div>`;
 }
 
 export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {

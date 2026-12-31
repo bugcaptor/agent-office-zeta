@@ -150,6 +150,7 @@ export const holdLimit = (w, now) => [`${w.name} ${w.left}% 남음`, w.resetsAt 
 export const canSwitch = (t) => (t.alternatives?.ready.length && !t.alternatives.waiting ? ` · ${LABEL[t.alternatives.ready[0]]}(으)로 바꿀 수 있음, 확인 필요` : '');
 
 const PATHS = {
+  worktree: 'M7 8v8M17 8c0 4-2 5-5 5H7M7 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM17 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM7 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
   plus: 'M12 5v14M5 12h14', back: 'M15 5l-7 7 7 7', close: 'M6 6l12 12M18 6L6 18', send: 'M12 19V5M6 11l6-6 6 6', stop: 'M7 7h10v10H7z', device: 'M4 5h16v11H4zM9 20h6M12 16v4',
   chart: 'M5 20v-7M12 20V5M19 20v-11', panel: 'M4 5h16v14H4zM14 5v14', folder: 'M3 7h6l2 2h10v10H3z', refresh: 'M20 11a8 8 0 1 0-2 6M20 5v6h-6', trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13', up: 'M12 19V5M5 12l7-7 7 7', person: 'M12 11.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM5 20c.6-3.6 3.4-5.5 7-5.5s6.4 1.9 7 5.5', settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5',
 };
