@@ -72,6 +72,8 @@ export interface Tokens {
 
 export interface LimitWindow { name: string; usedPercent: number; resetsAt: number | null }
 
+export type RunFailure = 'transient' | 'permission' | 'interrupted' | 'subscription';
+
 export type RunEvent =
   | { t: 'session'; id: string; model?: string; permissionMode?: string; cliVersion?: string; cliCwd?: string }
   /** CLI/제공자가 보고한 모델 ID. 실행 옵션으로 넘긴 이름과는 다를 수 있다. */
@@ -101,7 +103,7 @@ export type RunEvent =
   /** base64로 담은 그림 파일 */
   | { t: 'image'; data: string }
   | { t: 'worktree'; worktree: WorktreeResult }
-  | { t: 'end'; ok: boolean; text: string; error?: string; blocked?: boolean; permissionDenials?: PermissionDenial[] };
+  | { t: 'end'; ok: boolean; text: string; terminalText?: true; error?: string; failure?: RunFailure; blocked?: boolean; permissionDenials?: PermissionDenial[] };
 
 export const noTokens = (): Tokens => ({ input: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 0 });
 export const hasTokenCounts = (usage: Record<string, unknown> | undefined, ...keys: string[]): boolean => keys.some((key) => Number.isFinite(usage?.[key]));
@@ -112,7 +114,7 @@ export interface Launch { args: string[]; stdin: string; env?: Record<string, st
 export interface Parser {
   line(json: any): RunEvent[];
   /** 프로세스가 끝난 뒤 한 번. 끝 이벤트를 만들 결과. */
-  result(): { text: string; error?: string; done: boolean; permissionDenials?: PermissionDenial[] };
+  result(): { text: string; error?: string; done: boolean; failure?: RunFailure; permissionDenials?: PermissionDenial[] };
 }
 
 export interface Adapter {

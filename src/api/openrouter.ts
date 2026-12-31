@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Access, LimitWindow, RunEvent, RunSpec, WorkModel } from '../cli/types.ts';
+import type { Access, LimitWindow, RunEvent, RunFailure, RunSpec, WorkModel } from '../cli/types.ts';
 import { hasTokenCounts, noTokens } from '../cli/types.ts';
 import { clip, dataDir, digest, errorText, imageType, writeAtomic } from '../util.ts';
 import { secret } from './secrets.ts';
@@ -163,17 +163,29 @@ function mergeReasoning(all: any[], parts: any[]): void {
   }
 }
 
-async function request(body: any, signal: AbortSignal, onText: (d: string) => void, onModel?: (id: string) => void): Promise<{ message: Message; usage: any; finish: string }> {
+class ProviderFailure extends Error {
+  readonly failure: RunFailure;
+  constructor(message: string, failure: RunFailure) { super(message); this.failure = failure; }
+}
+
+async function request(body: any, signal: AbortSignal, onText: (d: string) => void, onModel?: (id: string) => void, retry = true): Promise<{ message: Message; usage: any; finish: string }> {
   let res: Response;
   for (let attempt = 0; ; attempt++) {
-    res = await fetch(`${base()}/chat/completions`, { method: 'POST', headers: headers(), body: JSON.stringify({ ...body, stream: true }), signal });
+    res = await fetch(`${base()}/chat/completions`, { method: 'POST', headers: headers(), body: JSON.stringify({ ...body, stream: true }), signal }).catch((e) => {
+      if (signal.aborted) throw e;
+      throw new ProviderFailure(`OpenRouter 연결 실패: ${errorText(e)}`, 'transient');
+    });
     if (res.ok) break;
     const text = await res.text();
     // 아직 아무것도 내보내지 않았으므로 다시 보내도 안전하다.
-    if ((res.status === 429 || res.status >= 500) && attempt < 3) { await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt)); signal.throwIfAborted(); continue; }
+    if (retry && (res.status === 429 || res.status >= 500) && attempt < 3) { await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt)); signal.throwIfAborted(); continue; }
     let message = text;
     try { message = JSON.parse(text).error.message; } catch { /* 원문을 쓴다 */ }
-    throw new Error(`OpenRouter ${res.status}: ${clip(message, 500)}`);
+    const description = `OpenRouter ${res.status}: ${clip(message, 500)}`;
+    if (res.status === 401 || res.status === 403) throw new ProviderFailure(description, 'permission');
+    if (res.status === 402) throw new ProviderFailure(description, 'subscription');
+    if (res.status === 429 || res.status >= 500) throw new ProviderFailure(description, 'transient');
+    throw new Error(description);
   }
   const message: Message = { role: 'assistant', content: '' };
   const calls: any[] = [], reasoning: any[] = [];
@@ -204,14 +216,14 @@ async function request(body: any, signal: AbortSignal, onText: (d: string) => vo
       }
     }
   }
-  if (!finish) throw new Error('OpenRouter 응답이 중간에 끊겼습니다');
+  if (!finish) throw new ProviderFailure('OpenRouter 응답이 중간에 끊겼습니다', 'transient');
   if (calls.length) message.tool_calls = calls.filter(Boolean);
   if (reasoning.length) message.reasoning_details = reasoning;
   return { message, usage, finish };
 }
 
 /** API 직접 호출. 대화는 요청 한 번, 작업은 도구를 다 쓸 때까지 반복한다. */
-export async function runApi(spec: RunSpec, folder: { path: string; access: Access } | null, signal: AbortSignal, emit: (e: RunEvent) => void): Promise<{ text: string; error?: string }> {
+export async function runApi(spec: RunSpec, folder: { path: string; access: Access } | null, signal: AbortSignal, emit: (e: RunEvent) => void): Promise<{ text: string; error?: string; failure?: RunFailure }> {
   validateReadOnlyRun(spec);
   const readOnly = spec.readOnly === true;
   if (readOnly && !folder) throw new Error('읽기 전용 실행에 등록된 폴더가 없습니다');
@@ -229,6 +241,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
 
   const tokens = noTokens();
   let cost = 0, priced = false, measured = false, context = 0, text = '', error: string | undefined;
+  let failure: RunFailure | undefined;
   const ttl = folder ? '5m' : '1h';
   const anthropic = /^~?anthropic\//.test(spec.model);
   try {
@@ -238,7 +251,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
       const { message, usage, finish } = await request({
         model: spec.model, session_id: session, messages: withCacheMarks(spec.model, messages, ttl),
         ...(readOnly ? { tools: readOnlyTools(), provider: { allow_fallbacks: false } } : folder ? { tools: toolsFor(folder.access) } : {}), ...(spec.effort ? { reasoning: { effort: spec.effort } } : {}),
-      }, signal, (delta) => emit({ t: 'text', delta }), (model) => emit({ t: 'model', model })).catch((e) => {
+      }, signal, (delta) => emit({ t: 'text', delta }), (model) => emit({ t: 'model', model }), !readOnly).catch((e) => {
         emit({ t: 'usage-part', at: Date.now(), model: spec.model, tokens: null });
         throw e;
       });
@@ -255,8 +268,16 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
       emit({ t: 'usage-part', at: Date.now(), model: spec.model, tokens: observed ? part : null, costUsd });
       context = u.total_tokens ?? context;
       messages.push(message);
-      text = message.content || text;
-      if (!message.tool_calls?.length) { if (finish === 'length') error = '출력 한도에 걸려 답이 잘렸습니다'; break; }
+      // Only a final assistant answer can contain a worker's completion record.
+      // A tool-call preamble can be shown in the log, but cannot substitute for it.
+      if (!folder) text = message.content || text;
+      if (!message.tool_calls?.length) {
+        if (folder) text = message.content ?? '';
+        if (finish === 'length') error = '출력 한도에 걸려 답이 잘렸습니다';
+        else if (finish === 'error' || finish === 'content_filter') error = '공급자가 응답을 완료하지 않았습니다';
+        if (!message.content?.trim()) messages.pop();
+        break;
+      }
       if (!folder) { error = '도구 없는 대화에서 도구를 불렀습니다'; messages.pop(); break; }
       for (const call of message.tool_calls) {
         let result: string;
@@ -269,11 +290,19 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
       }
       signal.throwIfAborted();
     }
-  } catch (e) { error = signal.aborted ? '중단됨' : errorText(e); }
+  } catch (e) {
+    error = signal.aborted ? '중단됨' : errorText(e);
+    if (!signal.aborted && e instanceof ProviderFailure) failure = e.failure;
+    else if (!signal.aborted && e instanceof TypeError && (e as Error & { cause?: { code?: string } }).cause?.code === 'UND_ERR_SOCKET') failure = 'transient';
+  }
   // 답을 받지 못한 끝부분은 저장하지 않는다. 짝이 없는 도구 호출이 남으면 다음 요청이 거절된다.
-  while (messages.length && messages.at(-1)!.role !== 'assistant') messages.pop();
-  if (messages.at(-1)?.tool_calls) messages.pop();
-  if (messages.some((m) => m.role === 'assistant')) writeAtomic(file(session, readOnly), JSON.stringify({ model: spec.model, messages } satisfies Saved));
+  while (messages.length && messages.at(-1)!.role !== 'system') {
+    const last = messages.at(-1)!;
+    if (last.role === 'assistant' && !last.tool_calls) break;
+    messages.pop();
+  }
+  // Keep even an empty read-only session so a bounded retry can resume the very same id.
+  if (readOnly || messages.some((m) => m.role === 'assistant')) writeAtomic(file(session, readOnly), JSON.stringify({ model: spec.model, messages } satisfies Saved));
   if (measured) emit({ t: 'usage', tokens, cumulative: false, costUsd: priced ? cost : undefined, context: context || undefined, window: finite(windows?.of.get(spec.model)), model: spec.model, ttl: tokens.cacheWrite1h ? '1h' : undefined });
-  return { text, error };
+  return { text, error, failure };
 }

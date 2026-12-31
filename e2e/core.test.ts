@@ -61,7 +61,7 @@ test('첫 접속·프로젝트 생성·스트리밍·재접속 후 대화와 첨
   });
 });
 
-test('기기 페어링·대화로 작업 생성·오프라인 대기열 저장과 순서·재연결·중단', { timeout }, async (t) => {
+test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경합·목표 의존성', { timeout }, async (t) => {
   const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device');
   await hub.api('POST', '/setup', { done: true });
   const remote = (await device.api('GET', '/state')).devices[0].id;
@@ -90,9 +90,16 @@ test('기기 페어링·대화로 작업 생성·오프라인 대기열 저장�
     await b.text(row(queued), '대기열 1번');
     const { id: held } = await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', title: '먼저 실행 후 중단', instructions: 'Fixture job: hold' });
     await b.text(row(held), '대기열 2번');
-    await hub.api('POST', '/control', { op: 'task move', params: { task: held, first: true } });
+    await b.click(`${row(held)} a`);
+    await b.button('.panel button', '대기열 이동');
+    await b.click('.panel .backlink');
     await b.text(row(held), '대기열 1번');
     await b.text(row(queued), '대기열 2번');
+    await b.button('.panel button', '전체 대기열 일시정지');
+    await b.text('.panel', '일시정지 중');
+    await b.click(`${row(queued)} a`);
+    await b.button('.panel button', '작업 보류');
+    await b.text('.panel .lead', '보류');
 
     await hub.stop();
     await b.text('.offline', '연결이 끊겼습니다');
@@ -103,20 +110,63 @@ test('기기 페어링·대화로 작업 생성·오프라인 대기열 저장�
     await b.text(row(queued), '대기열 2번');
     await device.start();
     await online(true);
+    assert.equal((await hub.api('GET', '/task-queue')).paused, true);
+    assert.equal((await detail(hub, queued)).held.reason, '수동 보류');
+    assert.ok(!existsSync(join(f.gates, 'hold.started')));
+    await b.button('.panel button', '전체 대기열 재개');
     await eventually(() => existsSync(join(f.gates, 'hold.started')), '대기열 첫 작업의 실제 CLI 시작');
     assert.equal((await detail(hub, queued)).status, 'queued');
     assert.ok(!existsSync(join(f.gates, 'queued.started')));
     await b.text(row(held), '진행 중');
     await b.text(row(held), '격리 실행 기기');
     await b.click(`${row(held)} a`);
+    const hostMessage = (text: string) => hub.api('POST', '/control', { op: 'message send', params: { to: `task ${held}`, text } });
+    await hostMessage('실행 중 참고 메시지');
     await b.button('.panel button', '작업 중단');
     await b.text('.panel .lead .task-meta', '중단');
+    await hostMessage('중단 후 참고 메시지');
     assert.equal((await detail(hub, held)).status, 'stopped');
+    assert.equal((await detail(hub, held)).next_prompt, null);
+    await hub.api('PUT', '/task-queue', { paused: true });
+    await b.fill('.panel textarea[aria-label="이 작업에 이어서 지시"]', 'Fixture job: resumed');
+    await b.button('.panel button', '명시적으로 재개');
+    await b.click('.panel .backlink');
+    await b.text(row(held), '대기열 1번');
+    await b.text(row(queued), '대기열 2번');
+    await b.button('.panel button', '전체 대기열 재개');
+    await b.text(`${row(held)} small`, '완료');
+    const resumed = JSON.parse(readFileSync(join(f.gates, 'resumed.started'), 'utf8'));
+    assert.equal(resumed.resumed, JSON.parse(readFileSync(join(f.gates, 'hold.started'), 'utf8')).session);
+    assert.match(resumed.prompt, /실행 중 참고 메시지[\s\S]*중단 후 참고 메시지/);
+    await b.click(`${row(queued)} a`);
+    await b.button('.panel button', '작업 보류 해제');
     await b.click('.panel .backlink');
     await b.text(`${row(queued)} small`, '완료');
     const done = await detail(hub, queued);
     assert.deepEqual([done.status, done.result, done.executionDevice.id, done.permissionMode], ['done', '완료 응답: queued', remote, 'auto']);
     assert.equal(JSON.parse(readFileSync(join(f.gates, 'queued.started'), 'utf8')).cwd, repo);
+
+    const start = async (job: string, dependsOn?: number[]) => (await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', title: job, instructions: `Fixture job: ${job}`, dependsOn })).id as number;
+    const release = await start('fail-release'), child = await start('after-release', [release]);
+    const failure = await waitTask(hub, release, (x) => x.goal?.outcome === 'failed', '테스트 실패 보고');
+    assert.match(failure.result, /릴리스하지 못했습니다/);
+    assert.equal(failure.lastExecution.status, 'done', '실행 종료는 목표 성공과 다르다');
+    await b.text(row(child), `#${release}`);
+    assert.equal((await detail(hub, child)).dependencies[0].ok, false);
+    assert.ok(!existsSync(join(f.gates, 'after-release.started')));
+    await b.click(`${row(child)} a`);
+    await b.click(`.panel a[href="/p/${id}/tasks/${release}"]`);
+    await b.fill('.panel textarea[aria-label="이 작업에 이어서 지시"]', 'Fixture job: release-fixed');
+    await b.button('.panel button', '명시적으로 재개');
+    await waitTask(hub, child, (x) => x.goal?.outcome === 'success', '선행 재실행 성공 후 같은 후속 작업 해제');
+
+    const cancelled = await start('worker-stop');
+    await waitTask(hub, cancelled, (x) => x.status === 'running' && existsSync(join(f.gates, 'worker-stop.started')), '작업자 중단 보고 준비');
+    await hub.api('POST', '/control', { op: 'message send', params: { to: `task ${cancelled}`, text: '종료 직전 참고 메시지' } });
+    f.release('worker-stop');
+    const stopped = await waitTask(hub, cancelled, (x) => x.goal?.outcome === 'stopped', '작업자가 중단을 보고하여 재배정 없음');
+    assert.equal(stopped.next_prompt, null);
+    assert.equal(stopped.lastExecution.status, 'done');
   });
 });
 
@@ -135,7 +185,7 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
   await hub.api('PUT', `/projects/${id}/worktree`, { enabled: true, max: jobs.length });
   const tasks = await Promise.all(jobs.map(async (job) => {
     const { id: task } = await hub.api('POST', `/projects/${id}/tasks`, {
-      folder: 'repo', title: job, instructions: `Fixture job: edit-${job}`, worktree: true, paths: [`${job}.txt`],
+      folder: 'repo', title: job, instructions: `Fixture job: edit-${job}`, worktree: true, paths: [`${job}.txt`], completion: { changedPaths: [`${job}.txt`] },
     });
     return { task: task as number, job };
   }));
@@ -215,7 +265,7 @@ test('읽기 전용 조사는 full 폴더에서도 읽기만 허용하고 쓰기
       const body = JSON.parse(input);
       calls.push(body);
       const delta = calls.length === 1 ? { tool_calls: toolCalls.map(([name, args], index) => ({ index, id: `fixture-${index}`, function: { name, arguments: JSON.stringify(args) } })) }
-        : { content: '읽기 전용 조사 완료' };
+        : { content: '읽기 전용 조사 완료\n\n```aoz\n{"do":"task.result","status":"success"}\n```' };
       res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: calls.length === 1 ? 'tool_calls' : 'stop' }] })}\n\ndata: [DONE]\n\n`);
     } catch (error) { res.writeHead(500).end(String(error)); }
   });

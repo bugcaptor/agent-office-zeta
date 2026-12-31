@@ -100,6 +100,7 @@ export class Control {
     this.p.store.update('projects', { id: p.id }, set);
     if (lead !== undefined) this.lead(p.id, lead);
     this.p.engine.tick(p.id);
+    this.p.engine.recheckQueue(p.id);
     this.changed(p.id);
   }
 
@@ -141,6 +142,7 @@ export class Control {
     const { store } = this.p, rows = this.links(pid, list);
     if (rows.length && store.project(pid)?.solo) throw new HttpError(400, '캐릭터와의 대화에는 폴더를 연결할 수 없습니다. 프로젝트를 만드세요');
     store.tx(() => { store.run('DELETE FROM project_folders WHERE project_id=?', pid); for (const r of rows) store.insert('project_folders', r); });
+    this.p.engine.recheckQueue(pid);
     this.changed(pid);
   }
 
@@ -179,7 +181,7 @@ export class Control {
     return { project: p.name, id: p.id, chat: p.solo ? true : undefined, state: s.running ? (s.running.kind === 'compact' ? 'compacting' : 'answering') : s.waitingForDevice ? 'device_offline' : this.pending(p.id) ? 'pending' : 'idle',
       runningFor: s.running ? `${Math.round((now - s.running.startedAt) / 1000)}s` : undefined,
       session: st && { backend: st.backend, model: st.model, turns: st.turns, contextTokens: st.tokens, maxContext: st.maxContext, lastUsed: new Date(st.lastUsedAt).toISOString(), cacheWarmMinutes: Math.max(0, Math.round((st.warmUntil - now) / 60_000)), summarized: st.summarized, nextTurn: st.next.reason },
-      activeTasks: this.p.store.all<Pick<Task, 'id' | 'title' | 'status'>>('SELECT id,title,status FROM tasks WHERE project_id=? AND status IN (\'queued\',\'running\') ORDER BY id', p.id).map((t) => ({ ...t, waiting: this.waiting(t)?.for })) };
+      activeTasks: this.p.store.all<Pick<Task, 'id' | 'title' | 'status' | 'project_id' | 'device_id'>>('SELECT id,title,status,project_id,device_id FROM tasks WHERE project_id=? AND status IN (\'queued\',\'running\') ORDER BY id', p.id).map((t) => ({ id: t.id, title: t.title, status: t.status, waiting: this.p.engine.taskWait(t) })) };
   }
   messageView = (m: Message): object => ({ id: m.id, role: m.role, at: new Date(m.created_at).toISOString(), body: clip(m.body, 8_000, '… [cut]'), ...(m.meta.actions?.length ? { actions: m.meta.actions } : {}), ...(m.state === 1 ? {} : { state: ['waiting', '', 'failed', 'next_turn'][m.state] }) });
   async say(p: Project, text: string, wait: boolean, timeout: unknown): Promise<unknown> {
@@ -213,16 +215,19 @@ export class Control {
   taskView(t: Task, last = lastTaskExecution(this.taskRun(t.id))): object {
     const requested = this.requested(t, this.p.engine.fallback.requested(t.id)) ?? undefined;
     const { source: executionSource, backend, model, effort, effortState } = taskDisplay(t, last);
-    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t), updated: new Date(t.updated_at).toISOString() };
+    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, queuePosition: t.status === 'queued' ? this.p.engine.taskQueue.list(t.project_id).find((q) => q.id === t.id)?.queuePosition : undefined, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t), updated: new Date(t.updated_at).toISOString() };
   }
-  taskMode(t: Pick<Task, 'id' | 'status' | 'device_id'>) {
-    const worktree = this.p.engine.worktrees.view(t.id), readOnly = this.p.store.taskReadOnly(t.id);
-    return { ...(worktree ? { worktree } : {}), ...(readOnly ? { readOnly, ...(t.status === 'queued' && !this.p.devices.online(t.device_id) ? { readOnlyWaiting: '읽기 전용 작업의 실행 기기가 오프라인입니다' } : {}) } : {}) };
+  taskMode(t: Pick<Task, 'id' | 'status' | 'device_id' | 'project_id'>) {
+    const { engine, store, devices } = this.p, worktree = engine.worktrees.view(t.id), readOnly = store.taskReadOnly(t.id);
+    const goal = engine.goals.goal(t), { held, retry } = engine.goals.state(t.id);
+    return { goal, completion: engine.goals.policy(t.id), dependencies: engine.dependencies(t), queueWait: engine.taskWait(t), held, retry,
+      ...(worktree ? { worktree: { ...worktree, canIntegrate: worktree.canIntegrate && (goal?.outcome === 'integration' || !!goal?.legacy) } } : {}),
+      ...(readOnly ? { readOnly, ...(t.status === 'queued' && !devices.online(t.device_id) ? { readOnlyWaiting: '읽기 전용 작업의 실행 기기가 오프라인입니다' } : {}) } : {}) };
   }
   queueView(pid: string) {
     return this.p.engine.taskQueue.list(pid).map(({ id, device_id, folder_id, label, title, queuePosition }) => {
-      const t = { id, device_id, status: 'queued' as const }, mode = this.taskMode(t);
-      return { id, deviceId: device_id, folderId: folder_id, folder: label, title, queuePosition, ...mode, waiting: this.waiting(t)?.for ?? mode.readOnlyWaiting ?? mode.worktree?.reason };
+      const t = { id, device_id, project_id: pid, status: 'queued' as const }, mode = this.taskMode(t);
+      return { id, deviceId: device_id, folderId: folder_id, folder: label, title, queuePosition, ...mode, waiting: mode.queueWait ?? this.waiting(t)?.for };
     });
   }
   projectTasks(pid: string) {
@@ -231,7 +236,7 @@ export class Control {
     const list = this.p.store.all<Row & RunDisplay & { run_device_id: string | null; run_device_name: string | null; startedAt: number | null; origin: string | null }>(`
       WITH shown AS (
         SELECT id FROM (SELECT id FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 50)
-        UNION SELECT id FROM tasks WHERE project_id=? AND status IN ('running','queued')
+        UNION SELECT id FROM tasks WHERE project_id=? AND status IN ('running','queued','blocked')
       )
       SELECT t.id,t.project_id,t.device_id,t.folder_id,t.label,t.title,t.backend,t.model,t.effort,t.status,t.character_id,t.created_at,t.updated_at,
         ${RUN_DISPLAY}, r.device_id AS run_device_id, json_extract(r.meta,'$.deviceName') AS run_device_name,
@@ -239,7 +244,7 @@ export class Control {
         coalesce((SELECT json_extract(body,'$.to') FROM task_log WHERE task_id=t.id AND kind='execution' ORDER BY id DESC LIMIT 1),
           (SELECT body FROM task_log WHERE task_id=t.id AND kind='origin' ORDER BY id LIMIT 1)) AS origin
       FROM shown JOIN tasks t ON t.id=shown.id
-      LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY started_at DESC, rowid DESC LIMIT 1)
+      LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id ORDER BY rowid DESC LIMIT 1)
       ORDER BY t.id DESC`, pid, pid)
       .map(({ run_device_id, run_device_name, origin, runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported, ...t }) => {
         const hold = this.hold(t), last = lastTaskExecution({ runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported });
@@ -259,7 +264,7 @@ export class Control {
     return [...running, ...waiting, ...other];
   }
   taskRun(tid: number): (Pick<RunRow, 'id' | 'device_id' | 'error' | 'meta'> & RunDisplay) | null {
-    return this.p.store.one(`SELECT r.id,r.device_id,r.error,r.meta,${RUN_DISPLAY} FROM runs r WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1`, tid);
+    return this.p.store.one(`SELECT r.id,r.device_id,r.error,r.meta,${RUN_DISPLAY} FROM runs r WHERE task_id=? ORDER BY rowid DESC LIMIT 1`, tid);
   }
   taskDevice(t: Pick<Task, 'device_id' | 'status'>, runDeviceId: string | null | undefined, runDeviceName: unknown) {
     // 대기 중에는 다음 배정, 그 밖에는 마지막 실행의 기기를 표시한다. 폴더를 다시 연결해도 이 값은 바뀌지 않는다.
@@ -274,7 +279,7 @@ export class Control {
   async taskResult(tid: number, wait: unknown, timeout: unknown): Promise<unknown> {
     const done = !wait || await this.wait(() => !['queued', 'running'].includes(this.task(tid).status), timeout), t = this.task(tid), run = this.taskRun(tid);
     const lastExecution = lastTaskExecution(run);
-    return { ...this.taskView(t, lastExecution), skillBound: this.p.store.taskSkill(tid) !== undefined || undefined, ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
+    return { ...this.taskView(t, lastExecution), skillBound: this.p.store.taskSkill(tid) !== undefined || undefined, ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: this.p.engine.goals.succeeded(t), result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
   }
 
   async integrateTask(t: Task, head: unknown, projectId?: string) {
@@ -418,11 +423,13 @@ function worktreePolicyPatch({ enabled, max }: { enabled?: unknown; max?: unknow
     ...(max === undefined ? {} : { max: max === 'inherit' ? null : typeof max === 'string' && /^\d+$/.test(max) ? Number(max) : max }),
   };
 }
-function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: unknown; read_only?: unknown }): Parameters<Engine['startTask']>[1] {
-  const { depends_on, dependsOn = depends_on, read_only, readOnly = read_only, paths, ...rest } = a;
+function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: unknown; read_only?: unknown; review?: unknown; changed_paths?: unknown }): Parameters<Engine['startTask']>[1] {
+  const { depends_on, dependsOn = depends_on, read_only, readOnly = read_only, paths, completion, review, changed_paths, ...rest } = a;
+  if (completion !== undefined && (review !== undefined || changed_paths !== undefined)) throw new HttpError(400, 'completion과 개별 완료 조건을 함께 지정할 수 없습니다');
   if (read_only !== undefined && a.readOnly !== undefined && read_only !== a.readOnly) throw new HttpError(400, 'readOnly와 read_only가 서로 다릅니다');
   return {
     ...rest, readOnly,
+    completion: completion ?? (review !== undefined || changed_paths !== undefined ? { review, changedPaths: typeof changed_paths === 'string' ? changed_paths.split(',').map((p) => p.trim()) : changed_paths } : completion),
     ...(paths === undefined ? {} : { paths: typeof paths === 'string' ? paths.split(',').map((v) => v.trim()) : paths }),
     ...(dependsOn === undefined ? {} : { dependsOn: typeof dependsOn === 'string' ? dependsOn.split(',').map((v) => {
       const id = Number(v);
@@ -432,10 +439,22 @@ function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: un
   };
 }
 
+const taskArg: Arg = { doc: '작업 번호', type: 'number', required: true };
+const actor = (by: Caller) => by.kind === 'project' ? `lead:${by.project.id}` as const : 'cli' as const;
+function queueUser(by: Caller) {
+  if (by.kind === 'project' && !by.directUser) throw new HttpError(403, '사용자가 이 턴에서 직접 요청해야 합니다');
+}
+function queueTask(c: Control, id: unknown, by: Caller): Task {
+  queueUser(by);
+  const t = c.task(id);
+  if (by.kind === 'project' && t.project_id !== by.project.id) throw new HttpError(403, '자기 프로젝트의 작업만 제어할 수 있습니다');
+  return t;
+}
+
 export const OPS: Record<string, Op> = {
   'status': { open: true, doc: '버전, 주소, 기기, 프로젝트를 한눈에', run: async (c) => ({ version: VERSION, tailnet: await c.gate.access(), lan: c.gate.lan(), urls: c.gate.urls(), hub: c.p.link.status(), devices: await c.run('device list', {}), projects: await c.run('project list', {}) }) },
 
-  'message send': { doc: '다른 세션에 말을 전한다. 연결된 다른 컴퓨터의 세션도 된다', args: { to: { doc: '프로젝트나 대화 캐릭터의 이름, 또는 "task <번호>"', required: true }, text: { doc: '전할 말. -이면 표준 입력', required: true }, from: { doc: '보내는 이의 이름 (aoz로 보낼 때만)' }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, open: true, run: (c, a, by) => c.send(a, by) },
+  'message send': { doc: '다른 세션에 말을 전한다. 작업 대상 메시지는 보관만 하며 다음 배정을 만들지 않는다', args: { to: { doc: '프로젝트나 대화 캐릭터의 이름, 또는 "task <번호>"', required: true }, text: { doc: '전할 말. -이면 표준 입력', required: true }, from: { doc: '보내는 이의 이름 (aoz로 보낼 때만)' }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, open: true, run: (c, a, by) => c.send(a, by) },
 
   'project list': { open: true, doc: '프로젝트 목록', args: { all: { doc: '보관한 것까지', type: 'boolean' } }, run: (c, a) => c.p.store.all<Project>('SELECT * FROM projects WHERE solo=0 ORDER BY created_at').filter((p) => a.all || !p.archived).map((p) => ({ id: p.id, name: p.name, archived: !!p.archived, backend: p.backend, work_backend: p.work_backend, folders: linked(c, p).map((f) => f.label) })) },
   'project show': { open: true, doc: '설정과 연결한 폴더', args: { project }, run: (c, a) => { const p = c.project(a.project); return { ...projectView(c, p), instructions: p.instructions }; } },
@@ -494,20 +513,36 @@ export const OPS: Record<string, Op> = {
     const p = by.kind === 'project' ? c.project(by.project.id) : c.project(a.project);
     return projectSkills(c.p.store, c.p.devices, p, a);
   } },
-  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, device: { doc: '스킬 지정 시 skill list의 기기 id' }, skill: { doc: 'skill list 후보의 스킬 id' }, confirmed: { doc: '스킬·읽기 전용 작업의 기본 백엔드/모델과 다른 실행 대상을 사용자가 확인함', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, read_only: { doc: '강제 읽기 전용 조사 (JSON: readOnly). 지원 기기와 OpenRouter 필요', type: 'boolean' }, paths: { doc: '작업할 저장소 상대 경로 (쉼표로 구분 또는 JSON 배열)' }, depends_on: { doc: '먼저 마칠 작업 번호 (쉼표로 구분 또는 JSON의 dependsOn 배열)' } },
+  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, device: { doc: '스킬 지정 시 skill list의 기기 id' }, skill: { doc: 'skill list 후보의 스킬 id' }, confirmed: { doc: '스킬·읽기 전용 작업의 기본 백엔드/모델과 다른 실행 대상을 사용자가 확인함', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, read_only: { doc: '강제 읽기 전용 조사 (JSON: readOnly). 지원 기기와 OpenRouter 필요', type: 'boolean' }, paths: { doc: '작업할 저장소 상대 경로 (쉼표로 구분 또는 JSON 배열)' }, depends_on: { doc: '먼저 성공해야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' }, review: { doc: '완료 확인 주체: lead 또는 user' }, changed_paths: { doc: 'Worktree 커밋에 반드시 포함할 등록 파일 경로 (쉼표 구분). JSON에서는 completion:{review?,changedPaths?}' } },
     run: (c, a, by) => {
       const p = c.project(a.project);
       if (a.skill !== undefined && by.kind === 'project' && p.id !== by.project.id) throw new HttpError(403, '스킬 작업은 자기 프로젝트에서만 시작할 수 있습니다');
-      return c.taskResult(c.p.engine.startTask(p.id, taskStartArgs(a), by.kind === 'project' ? by.chain.hops : 0, by.kind !== 'project' || by.chain.person), a.wait, a.timeout);
+      return c.taskResult(c.p.engine.startTask(p.id, taskStartArgs(a), by.kind === 'project' ? by.chain.hops : 0, by.kind !== 'project' || by.chain.person, actor(by)), a.wait, a.timeout);
     } },
   'task integrate': { person: true, doc: '검토한 Git worktree 커밋을 원래 브랜치에 통합한다', args: { task: { doc: '작업 번호', type: 'number', required: true }, head: { doc: 'task show에 나온 검토한 작업 커밋의 전체 해시', required: true } }, run: (c, a, by) => c.integrateTask(c.task(a.task), a.head, by.kind === 'project' ? by.project.id : undefined) },
-  'task send': { doc: '같은 작업 세션에 이어서 시킨다', args: { task: { doc: '작업 번호', type: 'number', required: true }, text: { doc: '할 말. -이면 표준 입력', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a, by) => {
+  'task send': { doc: '대기·실행 중 작업에 지시를 추가한다. 종료된 작업에는 task resume', args: { task: { doc: '작업 번호', type: 'number', required: true }, text: { doc: '할 말. -이면 표준 입력', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a, by) => {
     const t = c.task(a.task);
     if (by.kind === 'project' && c.p.store.taskSkill(t.id) !== undefined && t.project_id !== by.project.id) throw new HttpError(403, '스킬 작업은 자기 프로젝트에서만 이어 할 수 있습니다');
-    c.p.engine.sendTask(t, a.text, by.kind === 'project' ? by.chain.hops : 0, by.kind !== 'project' || by.chain.person);
+    c.p.engine.sendTask(t, a.text, by.kind === 'project' ? by.chain.hops : 0, by.kind !== 'project' || by.chain.person, actor(by));
     return c.taskResult(t.id, a.wait, a.timeout);
   } },
-  'task stop': { doc: '작업을 멈춘다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: (c, a) => c.p.engine.stopTask(c.task(a.task)) },
+  'task stop': { person: true, doc: '작업을 중단한다. 메시지로 다시 배정되지 않는다', args: { task: taskArg }, run: (c, a, by) => c.p.engine.stopTask(queueTask(c, a.task, by), actor(by)) },
+  'task hold': { person: true, doc: '작업의 다음 배정만 보류한다', args: { task: taskArg, reason: { doc: '보류 사유' } }, run: (c, a, by) => { const t = queueTask(c, a.task, by); c.p.engine.holdTask(t, a.reason, actor(by)); return c.taskView(c.task(t.id)); } },
+  'task resume': { person: true, doc: '보류를 풀거나 종료된 작업을 명시적으로 재개한다. 종료된 작업에는 이어 할 지시를 입력한다', args: { task: taskArg, text: { doc: '이어 할 지시. -이면 표준 입력' }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a, by) => {
+    const t = queueTask(c, a.task, by);
+    c.p.engine.resumeTask(t, a.text, actor(by), by.kind === 'project' ? by.chain.hops : 0);
+    return c.taskResult(t.id, a.wait, a.timeout);
+  } },
+  'task confirm': { person: true, doc: '최신 실행의 목표 달성을 확인한다. Worktree 통합은 별도 승인이다', args: { task: taskArg, run: { doc: '검토한 실행의 goal.runId', required: true }, confirmed: { doc: '총괄이 현재 턴에 사용자의 명시적 확인을 받음', type: 'boolean' }, pin: { doc: '사용자 확인에는 승인 암호가 필요함. -이면 표준 입력' } }, run: (c, a, by) => {
+    const t = queueTask(c, a.task, by);
+    if (by.kind === 'cli') c.p.engine.fallback.verify(a.pin);
+    else if (a.confirmed !== true) throw new HttpError(409, '검토한 결과에 대한 사용자의 명시적 확인이 필요합니다');
+    c.p.engine.confirmTask(t, a.run, actor(by));
+    return c.taskView(c.task(t.id));
+  } },
+  'task queue-status': { doc: '허브 전체의 새 작업 배정 일시정지 상태', run: (c) => c.p.engine.goals.pause() },
+  'task queue-pause': { person: true, doc: '허브 전체 새 작업 배정만 정지한다. 실행 중 작업과 대화는 계속된다', run: (c, _a, by) => { queueUser(by); return c.p.engine.setQueuePause(true, actor(by)); } },
+  'task queue-resume': { person: true, doc: '허브 전체 작업 배정 정지를 푼다. 다른 보류나 선행 조건은 유지한다', run: (c, _a, by) => { queueUser(by); return c.p.engine.setQueuePause(false, actor(by)); } },
   'task queue': { doc: '대기 작업을 실행 검토 순서로 본다. 순번은 같은 프로젝트·기기·폴더 기준이다', args: { project: { doc: 'CLI에서는 프로젝트 이름이나 id. 프로젝트 대화에서는 인자를 생략한다' } }, run: (c, a, by) => {
     if (by.kind === 'project' && a.project !== undefined) throw new HttpError(403, '프로젝트 대화에서는 자기 대기열만 볼 수 있습니다. project를 빼세요');
     if (by.kind === 'cli' && !a.project) throw new HttpError(400, '--project가 필요합니다');
@@ -518,7 +553,7 @@ export const OPS: Record<string, Op> = {
     task: { doc: '옮길 대기 작업 번호', type: 'number', required: true },
     first: { doc: '맨 앞으로', type: 'boolean' }, last: { doc: '맨 뒤로', type: 'boolean' },
     before: { doc: '이 대기 작업 번호 앞으로', type: 'number' }, after: { doc: '이 대기 작업 번호 뒤로', type: 'number' },
-  }, run: (c, a, by) => c.p.engine.moveTask(by.kind === 'project' ? by.project.id : undefined, a.task, a) },
+  }, run: (c, a, by) => c.p.engine.moveTask(by.kind === 'project' ? by.project.id : undefined, a.task, a, actor(by)) },
 
   'task run': { person: true, doc: '사용량 회복을 기다리는 작업을 예상과 관계없이 한 번 지금 시작한다. 공급자의 한도를 다 썼으면 시작하지 않는다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: async (c, a) => { await c.p.engine.runTask(c.task(a.task)); return c.taskView(c.task(a.task)); } },
 

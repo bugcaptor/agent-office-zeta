@@ -48,7 +48,7 @@ const Create = ({ state, onClose }) => html`<${Dialog} title="새 프로젝트" 
 
 function ProjectView({ pid, tab, sub, state }) {
   const history = useRef({});
-  const { data: view, error, refresh } = useData(`/projects/${pid}/chat-view`, (e) => (e.type === 'project' && e.id === pid) || (e.type === 'task' && e.projectId === pid),
+  const { data: view, error, refresh } = useData(`/projects/${pid}/chat-view`, (e) => e.type === 'task-queue' || e.type === 'devices' || (e.type === 'project' && e.id === pid) || (e.type === 'task' && e.projectId === pid),
     120, (path) => api('POST', path, history.current));
   // 좁은 화면에서는 주소에 탭이 있을 때만 옆 패널이 대화를 덮는다.
   useEffect(() => { document.title = view ? `${view.project.name} - Zeta` : 'Agent Office Zeta'; return () => { document.title = 'Agent Office Zeta'; }; }, [view?.project.name]);

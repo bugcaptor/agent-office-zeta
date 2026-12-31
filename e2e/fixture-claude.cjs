@@ -29,6 +29,7 @@ async function main() {
   const cwd = realpathSync(process.cwd());
   emit({ type: 'system', subtype: 'init', session_id: session, model: 'claude-haiku-5-5', permissionMode, cwd });
   const finish = (result) => emit({ type: 'result', subtype: 'success', session_id: session, result });
+  const report = (body, status = 'success', verify) => finish(`${body}\n\n\`\`\`aoz\n${JSON.stringify({ do: 'task.result', status })}${verify === undefined ? '' : `\n${JSON.stringify({ do: 'worktree.verify', passed: verify })}`}\n\`\`\``);
   if (!permissionMode) {
     const message = [...prompt.matchAll(/<person message="#\d+">\n([^]*?)\n<\/person>/g)].at(-1)?.[1];
     const action = /^Delegate fixture: ([a-z-]+)$/.exec(message ?? '');
@@ -51,10 +52,12 @@ async function main() {
     assert.equal(readFileSync(file, 'utf8'), `after ${isolated}\n`);
     git('add', '--', file);
     git('commit', '-qm', `Fixture: ${job}`);
-    return finish(`Verified ${file}\n\n\`\`\`aoz\n{"do":"worktree.verify","passed":true}\n\`\`\``);
+    return report(`Verified ${file}`, 'success', true);
   }
-  mark(job, { cwd, runId: process.env.AOZ_RUN });
-  if (job === 'hold') await gate(job);
-  finish(`완료 응답: ${job}`);
+  mark(job, { cwd, runId: process.env.AOZ_RUN, session, resumed, prompt });
+  if (job === 'hold' || job === 'worker-stop') await gate(job);
+  if (job === 'fail-release') return report('테스트 실패로 릴리스하지 못했습니다.', 'failed');
+  if (job === 'worker-stop') return report('작업을 안전하게 중단했습니다.', 'stopped');
+  report(`완료 응답: ${job}`);
 }
 main().catch((error) => { console.error(error); process.exitCode = 1; });

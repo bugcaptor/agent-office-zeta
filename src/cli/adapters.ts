@@ -41,7 +41,7 @@ const claude: Adapter = {
   },
   parser(spec, _newSession, access) {
     let text = '', final: string | null = null, error: string | undefined, done = false, context = 0, model: string | undefined, chatModel: string | undefined;
-    let permissionDenials: PermissionDenial[] = [];
+    let permissionDenials: PermissionDenial[] = [], quotaRejected = false;
     const denials = spec.mode === 'work' ? new ClaudeDenials(effectiveAccess(access) === 'read') : null;
     return {
       line(m) {
@@ -67,7 +67,9 @@ const claude: Adapter = {
           if (u) context = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
           for (const b of m.message?.content ?? []) if (b.type === 'tool_use') out.push({ t: 'tool', name: b.name, detail: toolDetail(b.input) });
         } else if (m.type === 'rate_limit_event') {
-          const windows: LimitWindow[] = Object.entries(m.rate_limit_info?.unifiedWindows ?? {}).map(([k, w]: [string, any]) => ({
+          const info = m.rate_limit_info;
+          quotaRejected = info?.status === 'rejected' && info?.isUsingOverage !== true;
+          const windows: LimitWindow[] = Object.entries(info?.unifiedWindows ?? {}).map(([k, w]: [string, any]) => ({
             name: WINDOW_NAMES[k] ?? k, usedPercent: Math.round((w.utilization ?? 0) * 100), resetsAt: w.resetsAt ? w.resetsAt * 1000 : null }));
           if (windows.length) out.push({ t: 'limits', windows });
         } else if (m.type === 'result') {
@@ -87,7 +89,7 @@ const claude: Adapter = {
         }
         return out;
       },
-      result: () => ({ text: final || text.trim(), error, done, ...(permissionDenials.length ? { permissionDenials } : {}) }),
+      result: () => ({ text: spec.mode === 'work' ? final ?? text.trim() : final || text.trim(), error, done, ...(quotaRejected && (error || !final?.trim()) ? { failure: 'subscription' } : {}), ...(permissionDenials.length ? { permissionDenials } : {}) }),
     };
   },
 };
@@ -119,8 +121,9 @@ const codex: Adapter = {
           if (spec.mode !== 'image' && typeof m.model === 'string' && m.model) out.push({ t: 'model', model: m.model });
         } else if (m.type === 'item.completed' && m.item?.type === 'agent_message') {
           last = m.item.text; const delta = (text ? '\n\n' : '') + last; text += delta; out.push({ t: 'text', delta });
-        } else if (m.type === 'item.started' && m.item && !['agent_message', 'reasoning', 'tool_call'].includes(m.item.type)) {
-          out.push({ t: 'tool', name: m.item.type, detail: clip(m.item.command ?? m.item.query ?? m.item.tool ?? '', 200) });
+        } else if (m.type === 'item.started' && m.item && !['agent_message', 'reasoning'].includes(m.item.type)) {
+          if (spec.mode === 'work') last = '';
+          if (m.item.type !== 'tool_call') out.push({ t: 'tool', name: m.item.type, detail: clip(m.item.command ?? m.item.query ?? m.item.tool ?? '', 200) });
         } else if (m.type === 'item.completed' && m.item?.type === 'file_change') {
           out.push({ t: 'tool', name: 'file_change', detail: clip((m.item.changes ?? []).map((c: any) => c.path).join(', '), 200) });
         } else if (m.type === 'turn.completed') {
@@ -165,8 +168,10 @@ const pi: Adapter = {
         if (spec.mode !== 'image' && reported && reported !== chatModel && (m.type === 'message_start' || m.type === 'message_end')) out.push({ t: 'model', model: chatModel = reported });
         if (m.type === 'message_update' && m.assistantMessageEvent?.type === 'text_delta') {
           text += m.assistantMessageEvent.delta; out.push({ t: 'text', delta: m.assistantMessageEvent.delta });
-        } else if (m.type === 'tool_execution_start') out.push({ t: 'tool', name: m.toolName, detail: toolDetail(m.args) });
-        else if (m.type === 'message_end' && a?.role === 'assistant') {
+        } else if (m.type === 'tool_execution_start') {
+          if (spec.mode === 'work') last = '';
+          out.push({ t: 'tool', name: m.toolName, detail: toolDetail(m.args) });
+        } else if (m.type === 'message_end' && a?.role === 'assistant') {
           const u = a.usage ?? {};
           model = reported ?? model;
           const tokens = { input: u.input ?? 0, cacheRead: u.cacheRead ?? 0, output: u.output ?? 0,
@@ -180,7 +185,8 @@ const pi: Adapter = {
           measured ||= observed || costUsd !== undefined;
           out.push({ t: 'usage-part', at: Date.now(), model, tokens: observed ? tokens : null, costUsd });
           context = u.totalTokens || context;
-          last = (a.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('') || last;
+          const answer = (a.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('');
+          last = spec.mode === 'work' ? answer : answer || last;
           error = a.stopReason === 'error' || a.stopReason === 'aborted' ? a.errorMessage ?? a.stopReason : undefined;
           if (text && !text.endsWith('\n\n')) { text += '\n\n'; out.push({ t: 'text', delta: '\n\n' }); }
         } else if (m.type === 'agent_end') {
@@ -189,7 +195,7 @@ const pi: Adapter = {
         }
         return out;
       },
-      result: () => ({ text: last || text.trim(), error, done }),
+      result: () => ({ text: spec.mode === 'work' ? last : last || text.trim(), error, done }),
     };
   },
 };
@@ -246,7 +252,7 @@ const agy: Adapter = {
         }
         return out;
       },
-      result: () => ({ text: (last || text).trim(), error, done }),
+      result: () => ({ text: (spec.mode === 'work' ? last : last || text).trim(), error, done }),
     };
   },
 };

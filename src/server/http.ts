@@ -535,7 +535,7 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id), lastExecution = lastTaskExecution(run);
-      return { task: { ...t, ...c.taskMode(t), hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only','dispatch-chain') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
+      return { task: { ...t, ...c.taskMode(t), queuePosition: t.status === 'queued' ? engine.taskQueue.list(t.project_id).find((entry) => entry.id === t.id)?.queuePosition : undefined, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only','dispatch-chain','goal','completion','queue-state','queue-inbox') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
@@ -544,6 +544,23 @@ export class HttpHub {
     on('POST', '/tasks/:id/run', async (req, [tid]) => { person(req); const { revision } = await json(req, 1024); return engine.runTask(task(tid), revision); });
     // 실행 설정, 전환 허용, worktree 정책과 통합은 사용자 제어 경로에서만 받는다.
     const person = (req: IncomingMessage): void => { if (req.headers['x-aoz-run']) throw new HttpError(403, '작업 세션은 할 수 없습니다'); };
+    on('GET', '/task-queue', () => engine.goals.pause());
+    on('PUT', '/task-queue', async (req) => {
+      person(req);
+      const b = await json(req, 1024);
+      if (typeof b?.paused !== 'boolean') throw new HttpError(400, 'paused는 true 또는 false입니다');
+      return engine.setQueuePause(b.paused, 'browser');
+    });
+    on('POST', '/tasks/:id/move', async (req, [tid]) => { person(req); return engine.moveTask(undefined, task(tid).id, await json(req, 1024)); });
+    on('POST', '/tasks/:id/hold', async (req, [tid]) => { person(req); engine.holdTask(task(tid), (await json(req, 4096))?.reason, 'browser'); });
+    on('POST', '/tasks/:id/resume', async (req, [tid]) => { person(req); engine.resumeTask(task(tid), (await json(req))?.text, 'browser'); });
+    on('POST', '/tasks/:id/confirm', async (req, [tid]) => {
+      person(req);
+      const b = await json(req, 4096), t = task(tid);
+      engine.fallback.verify(b?.pin);
+      engine.confirmTask(t, b?.run, 'browser');
+      return c.taskView(task(tid));
+    });
     on('GET', '/worktree', () => engine.worktrees.globalView());
     on('PUT', '/worktree', async (req) => { person(req); return engine.setWorktreePolicy(undefined, await json(req, 4096)); });
     on('GET', '/projects/:id/worktree', (_r, [pid]) => { this.project(pid); return engine.worktrees.projectView(pid); });
@@ -577,7 +594,7 @@ export class HttpHub {
     });
     on('GET', '/projects/:id/fallback', (_r, [pid]) => { this.project(pid); return engine.fallback.projectView(pid); });
     on('PUT', '/projects/:id/fallback', async (req, [pid]) => { person(req); this.project(pid); const v = engine.fallback.setProject(pid, await json(req, 4096)); engine.recheck(); c.changed(pid); return v; });
-    on('POST', '/tasks/:id/stop', (_r, [tid]) => engine.stopTask(task(tid)));
+    on('POST', '/tasks/:id/stop', (req, [tid]) => { person(req); return engine.stopTask(task(tid)); });
 
     // 사용량
     on('GET', '/projects/:id/today-cost', (_r, [pid], q) => {

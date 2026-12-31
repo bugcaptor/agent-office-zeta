@@ -112,11 +112,6 @@ export class Worktrees {
     const f = device?.folders.find((x) => x.id === t.folder_id), folderPath = f?.path;
     const r = this.record(t.id), mayWrite = f?.access === 'work' || f?.access === 'full';
     const base: WorktreePlan = { folderPath };
-    const pending = r?.dependsOn.filter((n) => {
-      const prior = this.store.task(n), isolation = this.record(n);
-      return prior?.project_id !== t.project_id || prior.status !== 'done' || (!!isolation?.spec && isolation.status !== 'integrated');
-    });
-    if (pending?.length) return { ...base, waiting: `선행 작업 완료·통합 대기: ${pending.join(', ')}` };
     if (readOnly) return { ...base, readOnly: true };
     if (r?.spec) {
       if (!mayWrite || device?.worktrees !== true) return { ...base, waiting: '보존된 Worktree를 실행하려면 원래 쓰기 폴더와 지원 기기가 필요합니다' };
@@ -214,7 +209,7 @@ export class Worktrees {
       this.store.update('tasks', { id: t.id }, { status: 'stopped', updated_at: Date.now() });
     }
   }
-  async integrate(t: Task, changed: () => void, expectedHead: unknown) {
+  async integrate(t: Task, changed: () => void, expectedHead: unknown, integrated: () => void) {
     const now = this.store.task(t.id), r = this.record(t.id);
     if (!now || !r?.spec || (r.status !== 'ready' && r.status !== 'integrating' && !r.retryIntegration) || now.next_prompt || ['running', 'queued'].includes(now.status) || this.merging.has(t.id)) throw new HttpError(409, '검증을 마치고 통합을 기다리는 Worktree만 통합할 수 있습니다');
     if (typeof expectedHead !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(expectedHead)) throw new HttpError(400, '검토한 작업 커밋의 전체 해시(head)를 입력하세요');
@@ -233,7 +228,7 @@ export class Worktrees {
       this.store.tx(() => {
         this.save(t.id, { ...r, result: { ...r.result, ...result, head: r.result?.head, reason: result.reason, ...(status === 'integrated' ? { path: result.path } : {}) },
           status, reason: result.reason, integratedHead: status === 'integrated' ? result.head : undefined, retryIntegration: status !== 'integrated' && status !== 'dirty' });
-        if (status === 'integrated') this.store.update('tasks', { id: t.id }, { status: 'done', updated_at: Date.now() });
+        if (status === 'integrated') integrated();
       });
     } catch (e) {
       // A device rejection before Git starts is definitive; a transport failure is not.

@@ -337,7 +337,7 @@ export class Device {
       end = { t: 'end', ok: false, text: '', error };
     } finally { release?.(); }
     if (result) this.emit(spec.runId, run, { t: 'worktree', worktree: result });
-    this.end(spec.runId, run, end);
+    this.end(spec.runId, run, run.stopped ? { ...end, ok: false, error: '중단됨', failure: 'interrupted' } : end);
   }
 
   private async executeBackend(spec: RunSpec, run: Run, folder: Folder | null): Promise<Extract<RunEvent, { t: 'end' }>> {
@@ -356,7 +356,7 @@ export class Device {
     }
     if (isApi(backendId(spec.backend))) {
       const r = await runApi(spec, current(), run.abort.signal, (e) => this.emit(spec.runId, run, e));
-      return { t: 'end', ok: !run.stopped && !r.error, text: r.text, error: run.stopped ? '중단됨' : r.error };
+      return { t: 'end', ok: !run.stopped && !r.error, text: r.text, terminalText: spec.mode === 'work' ? true : undefined, error: run.stopped ? '중단됨' : r.error, failure: r.failure };
     }
     const cli = spec.backend as Exclude<BackendId, 'openrouter'>;
     const adapter = ADAPTERS[cli];
@@ -446,14 +446,15 @@ export class Device {
       // The CLI can echo an upstream response containing credentials; never return or log raw output here.
       return { t: 'end', ok: !error, text: '', error };
     }
-    const failure = skillError ?? r.error ?? (r.done && (!skillRun || code === 0) ? undefined : clip((skillRun ? '' : stderr.trim()) || `CLI가 코드 ${code}로 끝났습니다`, 1000));
+    const failure = skillError ?? r.error ?? (r.failure === 'subscription' ? '공급자 구독 한도에 도달했습니다' : undefined) ??
+      (r.done && ((!skillRun && spec.mode !== 'work') || code === 0) ? undefined : clip((skillRun ? '' : stderr.trim()) || `CLI가 코드 ${code}로 끝났습니다`, 1000));
     const denied = r.permissionDenials ?? [];
     // 실패 결과에 거부가 같이 왔을 때도 세션 오류로 간주해 같은 지시를 자동 재실행하지 않는다.
     const blocked = !run.stopped && denied.length > 0;
     const error = run.stopped ? '중단됨' : blocked
       ? `도구 권한 거부 (복구 확인 안 됨): ${[...new Set(denied.map((d) => d.tool))].join(', ')}${failure ? ` — ${failure}` : ''}` : failure;
     if (error && !run.stopped) log(`run ${spec.runId} ${cli} 실패:`, error);
-    return { t: 'end', ok: !error, text: r.text, error, ...(blocked ? { blocked } : {}), ...(r.permissionDenials ? { permissionDenials: r.permissionDenials } : {}) };
+    return { t: 'end', ok: !error, text: r.text, terminalText: spec.mode === 'work' ? true : undefined, error, failure: blocked ? 'permission' : r.failure, ...(blocked ? { blocked } : {}), ...(r.permissionDenials ? { permissionDenials: r.permissionDenials } : {}) };
   }
 
   stop(runId: string): null {
@@ -473,7 +474,7 @@ export class Device {
   /** 다시 붙은 허브에 `seq` 다음 이벤트부터 보낸다. 모르는 실행이면 데몬이 재시작된 것이다. */
   replay(runId: string, seq: number): void {
     const run = this.runs.get(runId);
-    if (!run) { this.onEvent(runId, seq + 1, { t: 'end', ok: false, text: '', error: '기기의 데몬이 재시작되어 실행이 끊겼습니다' }); return; }
+    if (!run) { this.onEvent(runId, seq + 1, { t: 'end', ok: false, text: '', failure: 'interrupted', error: '기기의 데몬이 재시작되어 실행이 끊겼습니다' }); return; }
     run.events.slice(seq).forEach((e, i) => this.onEvent(runId, seq + i + 1, e));
   }
 
