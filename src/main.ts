@@ -16,6 +16,8 @@ import { install, keep, NAME, service, uninstall } from './server/service.ts';
 import { DaemonUpdates, gitInterval, gitMode, gitSha, MANAGED_MARKER, supervised, type UpdateView } from './update/daemon.ts';
 import { gitDaemonHandoff } from './update/git-runtime.ts';
 import { DATA_EPOCH } from './update/release.ts';
+import { markOnceDrained, ONCE_MARKER, onceBoot } from './update/once.ts';
+import { OnceDaemon } from './update/once-daemon.ts';
 import { dataDir, DEFAULT_PORT, errorText, log, VERSION, writeAtomic } from './util.ts';
 
 const HELP = `Agent Office Zeta ${VERSION}
@@ -124,6 +126,9 @@ async function serve(): Promise<void> {
   const managed = supervised();
   if (managed && !process.connected) throw new Error('업데이트 관리 프로그램과의 연결이 끊겼습니다');
   if (managedHome() !== managed) throw new Error('관리형 데이터는 등록된 업데이트 관리 프로그램으로만 열 수 있습니다');
+  const once = onceBoot();
+  if (!once && existsSync(join(dataDir(), ONCE_MARKER))) throw new Error('이 데이터는 등록된 일회성 업데이트 시작 명령(once-serve)으로 여세요');
+  if (once && (managed || once.config.data !== dataDir() || once.config.port !== port || once.release.tip.version !== VERSION)) throw new Error('일회성 데몬 시작 설정이 맞지 않습니다');
   const git = managed && gitSha(process.env.AOZ_UPDATE_GIT_SHA);
   const detachEarlyGuard = git ? gitDaemonHandoff() : undefined;
   if (process.platform === 'darwin') process.title = NAME; // 활성 상태 보기에 "node"로 나오지 않게 한다
@@ -138,19 +143,20 @@ async function serve(): Promise<void> {
   // trial may migrate only while admission is held and the supervisor owns a verified backup.
   const store = managed && !git ? (existsSync(dbFile) ? new Store(dbFile, { readOnly: true, epoch: DATA_EPOCH }) : new Store(':memory:')) : new Store();
   if (managed) store.one('SELECT 1 FROM runs LIMIT 1');
-  if (git && store.one<{ user_version: number }>('PRAGMA user_version')?.user_version !== DATA_EPOCH) throw new Error('Git 데몬과 DB 스키마가 맞지 않습니다');
+  if ((git || once) && store.one<{ user_version: number }>('PRAGMA user_version')?.user_version !== DATA_EPOCH) throw new Error('Git 데몬과 DB 스키마가 맞지 않습니다');
   const device = new Device(managed), link = new HubLink(device);
   const devices = new Devices(store, device), engine = new Engine(store, devices);
   // 이 기기가 다른 허브에도 붙어 있으면 그 허브가 시킨 실행의 이벤트는 그쪽으로 보낸다.
   const local = device.onEvent, changed = device.onChange;
   device.onEvent = (runId, seq, event) => { if (store.runRow(runId)) local(runId, seq, event); else link.event(runId, seq, event); };
   device.onChange = () => { changed(); link.info(); };
-  let closing = false;
+  let closing = false, ownsLock = false;
+  const blocker = (withQueue: boolean): string | null => closing ? '데몬이 종료 중입니다.' : link.status().url ? '다른 허브에 연결된 기기는 원격 작업을 보호하기 위해 업데이트 적용을 보류합니다.' :
+    device.busy() || store.one("SELECT 1 FROM runs WHERE status='running' LIMIT 1") || store.one("SELECT 1 FROM tasks WHERE status='running' LIMIT 1") ? '진행 중인 대화 또는 작업이 끝나기를 기다립니다.' :
+      withQueue && (store.one("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1") || store.one('SELECT 1 FROM messages WHERE state=0 LIMIT 1')) ? '대기열의 작업이나 대화가 처리되기를 기다립니다.' :
+        engine.updateInFlight() || devices.inFlight() || http.inFlight() ? '처리 중인 요청이 끝나기를 기다립니다.' : null;
   const updates = device.updates = new DaemonUpdates({
-    blocker: () => closing ? '데몬이 종료 중입니다.' : link.status().url ? '다른 허브에 연결된 기기는 원격 작업을 보호하기 위해 업데이트 적용을 보류합니다.' :
-      device.busy() || store.one("SELECT 1 FROM runs WHERE status='running' LIMIT 1") ? '진행 중인 대화 또는 작업이 끝나기를 기다립니다.' :
-        store.one("SELECT 1 FROM tasks WHERE status IN ('queued','running') LIMIT 1") || store.one('SELECT 1 FROM messages WHERE state=0 LIMIT 1') ? '대기열의 작업이나 대화가 처리되기를 기다립니다.' :
-          engine.updateInFlight() || devices.inFlight() || http.inFlight() ? '처리 중인 요청이 끝나기를 기다립니다.' : null,
+    blocker: () => blocker(true),
     pause: () => engine.pause(), close: () => close(),
     activate: async () => {
       if (closing) return;
@@ -170,25 +176,35 @@ async function serve(): Promise<void> {
   // 앞선 데몬이 남긴 실행을 멈춘 뒤에 새 일을 시작한다. 시험 중에는 기존 실행도 건드리지 않는다.
   const prepare = (): Promise<unknown> => Promise.all([device.detect(), reap()]);
   const start = (): void => {
-    if (git) { engine.admitUpdate(); link.connect(); }
+    if (git || once) { engine.admitUpdate(); link.connect(); }
     else { link.connect(); engine.start(); }
     log(`Agent Office Zeta ${VERSION} 준비됨`);
   };
-  const close = (): void => {
+  const close = (drained?: string): void => {
     if (closing) return;
     closing = true;
+    updates.once?.stop();
     device.stopAll();
     engine.stop();
     // CLI가 멈추고 끝 이벤트가 기록될 시간을 준다.
-    setTimeout(() => { http.close(); store.close(); rmSync(lock, { force: true }); process.exit(0); }, device.busy() ? 1500 : 0);
+    setTimeout(() => {
+      http.close(); store.close();
+      if (ownsLock) rmSync(lock, { force: true });
+      if (once && drained) markOnceDrained(once, drained);
+      process.exit(0);
+    }, device.busy() ? 1500 : 0);
   };
-  process.on('SIGINT', close); process.on('SIGTERM', close); process.on('SIGHUP', close);
-  if (managed) await device.detect(); else await prepare();
+  const stop = (): void => close();
+  process.on('SIGINT', stop); process.on('SIGTERM', stop); process.on('SIGHUP', stop);
+  if (once) updates.once = new OnceDaemon(once, { blocker: () => blocker(false), suspend: () => engine.suspendAssignments(),
+    resume: () => engine.resumeAssignments(), close, activate: start });
+  if (managed || once?.trial) await device.detect(); else await prepare();
   if (closing) return;
-  await http.listen(managed);
+  await http.listen(managed || !!once);
   if (closing) return;
   writeAtomic(lock, JSON.stringify({ pid: process.pid, port }));
-  if (git && !closing) {
+  ownsLock = true;
+  if ((git || once) && !closing) {
     device.ensureIdentity();
     engine.start(true);
     link.checkUpdateStartup();
@@ -196,7 +212,7 @@ async function serve(): Promise<void> {
     if (store.one<{ quick_check: string }>('PRAGMA quick_check(1)')?.quick_check !== 'ok') throw new Error('새 데몬의 SQLite 무결성을 확인하지 못했습니다');
     await http.openNetwork(); // external listeners still refuse requests until durable activation
   }
-  if (managed && !closing) updates.ready(); else if (!managed) start();
+  if (managed && !closing) updates.ready(); else if (once && !closing) updates.once!.startupReady(); else if (!managed && !closing) start();
 }
 
 const UPDATE_HELP = `AOZ 관리형 업데이트 (docs/UPDATE.md, docs/GIT-UPDATE.md)
@@ -210,7 +226,15 @@ const UPDATE_HELP = `AOZ 관리형 업데이트 (docs/UPDATE.md, docs/GIT-UPDATE
   aoz update code <경로> git-apply <전체 SHA> | git-cancel
   aoz update git-config <공급원> <브랜치 또는 -> <manual|notify|idle> <분>
   aoz update git-apply <전체 SHA> | git-cancel
-  Git 설정·예약·취소 코드는 해당 기기의 로컬 터미널에서 만들고, localhost 화면 또는 CLI 표준 입력에 넣습니다.
+
+비관리형 일회성 (docs/ONCE-UPDATE.md):
+  aoz update once-init <새 경로> <공급원> --from-home <기존 데이터> --port <n> --branch <이름> --commit <전체 SHA> [--service-file <기존 등록 파일>]
+  aoz update once-serve <경로>    기존 서비스 관리자에서 실행할 고정 시작 명령
+  aoz update once-info <경로> | once-recover <경로>
+  aoz daemon update [--sha <전체 SHA>] --confirmed    사용자가 요청한 일회성 예약
+  aoz daemon update-status       현재 SHA와 실행 결과
+
+관리형 Git 설정·예약·취소 코드는 해당 기기의 로컬 터미널에서 만들고, localhost 화면 또는 CLI 표준 입력에 넣습니다.
 
 서명된 보관함 전용:
   aoz update init <새 경로> <공개키 PEM>  (첫 supervise에는 --bootstrap만 지정)
@@ -237,6 +261,17 @@ async function runUpdate(args: string[]): Promise<void> {
   if (values.help || !action) { console.log(UPDATE_HELP); return; }
   if (process.env.AOZ_RUN && !['status', 'check'].includes(action)) throw new Error('작업 세션에서 업데이트 변경 명령을 실행할 수 없습니다');
   const print = (v: unknown): void => console.log(JSON.stringify(v, null, 2));
+  if (action === 'once-init' && rest.length === 2 && values['from-home'] && values.branch && gitSha(values.commit) && values.port) {
+    const { initOnce } = await import('./update/once.ts');
+    return print(await initOnce(rest[0], rest[1], values.branch, values.commit, values['from-home'], port, entry, values['service-file']));
+  }
+  if (action === 'once-serve' && rest.length === 1) {
+    if (process.connected) process.once('disconnect', () => process.kill(process.pid, 'SIGTERM')); // first deployment trial
+    return (await import('./update/once.ts')).onceServe(rest[0]);
+  }
+  if (action === 'once-info' && rest.length === 1) return print((await import('./update/once.ts')).onceInfo(rest[0]));
+  if (action === 'once-recover' && rest.length === 1) return print(await (await import('./update/once.ts')).recoverOnce(rest[0]));
+  if (action === 'once-worker' && rest.length >= 1 && rest.length <= 2) return (await import('./update/once.ts')).onceWorker(rest[0], rest[1]);
   if (action === 'git-init' && rest.length === 2) {
     const { provisionGit } = await import('./update/git-supervisor.ts');
     const root = await provisionGit(rest[0], rest[1], values.branch ?? null, values['from-home'], values['service-file']);
@@ -299,7 +334,8 @@ async function main(): Promise<void> {
   const [command, ...args] = positionals;
   if (command === 'update') return runUpdate(args);
   if (values.help || !command) { console.log(HELP); return; }
-  if (managedHome() && (command === 'install' || command === 'uninstall' || values.keep)) throw new Error('관리형 설치는 기존 로그인 서비스를 등록하거나 해제하지 않습니다');
+  if ((managedHome() || existsSync(join(dataDir(), ONCE_MARKER))) && (command === 'install' || command === 'uninstall' || values.keep))
+    throw new Error('업데이트용으로 등록된 설치는 기존 로그인 서비스를 등록하거나 해제하지 않습니다');
   switch (command) {
     case 'serve': return values.keep ? keep(entry, port) : serve();
     case 'guide': console.log(guide(`node ${/[^\w/.\\:-]/.test(entry) ? JSON.stringify(entry) : entry}`)); return;

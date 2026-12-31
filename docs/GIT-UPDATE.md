@@ -2,6 +2,8 @@
 
 Git 업데이트는 **기기마다 별도 설치**에 명시적으로 켜는 기능이다. 기존 `npm link`, 개발 체크아웃, `aoz serve`, login 서비스는 바뀌지 않는다. [서명된 보관함 설치](UPDATE.md)와 Git 설치는 서로 다른 형식이다. Git을 선택해도 보관함의 서명 검사가 꺼지거나 Git이 보관함의 대체 경로가 되지 않는다. macOS·Linux 일반 사용자용이며 Windows와 root에서는 관리형 설치를 거부한다.
 
+기존 비관리형 `serve`와 데이터를 그대로 유지하고 사용자가 요청할 때만 적용하려면 [일회성 업데이트](ONCE-UPDATE.md)를 사용한다.
+
 ## 새 설치 또는 기존 `serve`/LaunchAgent에서 전환
 
 Node.js 22.18 이상, 패치된 Git, npm, SSH 원격을 쓸 경우 OpenSSH가 필요하다. 감독 프로그램은 갱신 대상과 별개다. 이 기능이 들어 있는 **검토한 AOZ 사본**을 고정 경로에 준비한다. 그 사본에서 `npm ci --omit=dev --ignore-scripts --no-audit --no-fund`만 실행해 감독 명령의 의존성을 설치한다. 기존 서비스를 등록하는 `install.sh`와 `npm link`는 이 절차에 필요하지 않다. 이 사본과 그 Node/Git/npm 실행 파일이 들어 있는 `PATH`는 사용자만 제어하게 한다. 자동 교체되는 `releases/` 안의 `aoz`를 감독 프로그램의 시작 명령으로 쓰지 않는다.

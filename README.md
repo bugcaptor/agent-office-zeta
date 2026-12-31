@@ -44,6 +44,8 @@ macOS와 Windows에서 써 왔다. Linux에서는 아직 실제로 설치해 돌
 
 macOS·Linux 사용자는 별도의 관리형 설치에서 **Git 원격 URL 또는 로컬 체크아웃의 `origin`**을 추적할 수 있다. 원격 기본 브랜치 또는 지정한 브랜치를 확인하고, 버전이 같아도 새 커밋이면 표시한다. 정책은 수동(기본), 알림만, 유휴 시 자동 적용이다. 각 기기의 로컬 관리자가 신뢰를 승인하며 기존 `serve`, `npm link` 및 로그인 서비스를 자동으로 전환하지 않는다. [Git 설정·LaunchAgent 전환·장애 복구](docs/GIT-UPDATE.md)와 `aoz update --help`를 참고한다.
 
+기존 macOS `serve` 서비스에는 별도로 [사용자 요청에만 동작하는 일회성 업데이트](docs/ONCE-UPDATE.md)를 준비할 수 있다. 최초에 로컬 사용자가 신뢰한 Git 브랜치와 시작 경로를 등록한 뒤에는 총괄 요청으로 신규 배정만 잠시 멈추고, 작업·대기열을 보존하며 갱신할 수 있다. 기존 서비스나 자동 정책이 저절로 바뀌지 않는다.
+
 [서명된 안정 릴리스 보관함](docs/UPDATE.md)은 별도의 관리형 설치 방식으로 계속 지원한다. Git 설정은 보관함의 서명 검증에 영향을 주지 않는다. Windows 자체 업데이트와 연결 기기의 원격 강제 적용은 지원하지 않는다.
 
 지우려면 `aoz uninstall`과 `npm rm -g agent-office-zeta`를 실행하고 받은 폴더를 지운다. 대화와 기억은 `~/.agent-office-zeta`에 남는다. 등록하지 않고 써 보려면 폴더에서 `npm ci --omit=dev`를 실행한 뒤 `node bin/aoz.mjs serve`를 실행하고 `http://localhost:7790`을 연다.

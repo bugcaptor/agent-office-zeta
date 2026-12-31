@@ -95,7 +95,8 @@ function tree(source: string, dest?: string): Entry[] {
   return entries;
 }
 
-function checkDatabase(data: string, scratch: string, requireIdle: boolean): void {
+type Activity = boolean | 'drained';
+function checkDatabase(data: string, scratch: string, requireIdle: Activity): void {
   const db = join(data, 'aoz.db');
   if (!stat(db)) {
     if (['-wal', '-shm', '-journal'].some((suffix) => stat(db + suffix))) throw new Error('데이터베이스 본체 없이 SQLite 보조 파일만 있습니다');
@@ -114,17 +115,17 @@ function checkDatabase(data: string, scratch: string, requireIdle: boolean): voi
       if (rows.length !== 1 || rows[0].integrity_check !== 'ok') throw new Error('데이터베이스 무결성 확인에 실패했습니다');
       if (requireIdle) {
         const exists = sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
-        for (const [table, condition] of [['runs', "status='running'"], ['tasks', "status IN ('running','queued')"], ['messages', 'state=0']]) {
-          if (exists.get(table) && sql.prepare(`SELECT 1 FROM ${table} WHERE ${condition} LIMIT 1`).get())
-            throw new Error('백업할 데이터에 진행 중이거나 대기 중인 대화·작업이 있습니다');
-        }
+        const checks = [['runs', "status='running'"], ['tasks', requireIdle === 'drained' ? "status='running'" : "status IN ('running','queued')"]];
+        if (requireIdle === true) checks.push(['messages', 'state=0']);
+        for (const [table, condition] of checks) if (exists.get(table) && sql.prepare(`SELECT 1 FROM ${table} WHERE ${condition} LIMIT 1`).get())
+          throw new Error(requireIdle === 'drained' ? '백업할 데이터에 아직 진행 중인 대화·작업이 있습니다' : '백업할 데이터에 진행 중이거나 대기 중인 대화·작업이 있습니다');
       }
     } finally { sql.close(); }
   } finally { rmSync(tmp, { recursive: true, force: true }); }
 }
 
 /** Snapshot actual stopped data + optional old service definition. The backup is published only after verification and fsync. */
-export function snapshotData(snapshotPath: string, dataPath: string, serviceFile?: string, requireIdle = false): void {
+export function snapshotData(snapshotPath: string, dataPath: string, serviceFile?: string, requireIdle: Activity = false): void {
   const snapshot = canonicalLeaf(snapshotPath), data = canonicalLeaf(dataPath), parent = dirname(snapshot);
   requireDir(parent, true);
   if (contains(data, snapshot) || contains(snapshot, data) || stat(snapshot)) throw new Error('백업은 데이터와 분리된 새 경로여야 합니다');
@@ -157,9 +158,9 @@ function verified(snapshot: string): Manifest {
 
 export function verifySnapshot(snapshot: string): void { verified(canonicalLeaf(snapshot)); }
 
-function installData(snapshot: string, data: string, importMarker = false, skipLockCheck = false): void {
+function installData(snapshot: string, data: string, importMarker = false, skipLockCheck = false, allowSafeParent = false): void {
   const parent = dirname(data);
-  requireDir(parent, true);
+  requireDir(parent, !allowSafeParent);
   if (contains(data, snapshot) || contains(snapshot, data)) throw new Error('백업과 복원 대상은 분리되어야 합니다');
   const expected = verified(snapshot).entries;
   const id = createHash('sha256').update(JSON.stringify([snapshot, data])).digest('hex').slice(0, 32);
@@ -193,8 +194,8 @@ function installData(snapshot: string, data: string, importMarker = false, skipL
 }
 
 /** Restore while stopped. Keep the verified snapshot and replay after an interrupted rename. */
-export function restoreData(snapshot: string, data: string, options?: { skipLockCheck?: boolean }): void {
-  installData(canonicalLeaf(snapshot), canonicalLeaf(data), false, options?.skipLockCheck === true);
+export function restoreData(snapshot: string, data: string, options?: { skipLockCheck?: boolean; allowSafeParent?: boolean }): void {
+  installData(canonicalLeaf(snapshot), canonicalLeaf(data), false, options?.skipLockCheck === true, options?.allowSafeParent === true);
 }
 
 /** Copy a disabled, stopped, unmanaged service's data; never edit its data or service definition. */

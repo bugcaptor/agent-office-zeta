@@ -1,5 +1,7 @@
 import { HttpError, VERSION } from '../util.ts';
 import type { Release } from './release.ts';
+import type { OnceView } from './once.ts';
+import type { OnceDaemon } from './once-daemon.ts';
 
 export type Phase = 'unsupported' | 'unchecked' | 'no-release' | 'current' | 'available' | 'waiting' | 'preparing' | 'restarting' | 'updated' | 'rolled-back' | 'error';
 export type GitMode = 'manual' | 'notify' | 'idle';
@@ -15,6 +17,7 @@ export interface GitUpdateView {
 export interface UpdateView {
   managed: boolean; current: string; latest: Release | null; policy: 'manual' | 'idle'; phase: Phase; checkedAt: number | null;
   git?: GitUpdateView;
+  once?: OnceView;
   detail: string | null; scheduled: Release | null;
   lastResult?: { phase: 'updated' | 'rolled-back' | 'error'; detail: string } | null;
 }
@@ -37,6 +40,7 @@ export function isGitRequest(given: unknown): given is GitRequest {
 }
 /** Connection metadata and diagnostics stay on the administering device. */
 export function publicUpdate(view: UpdateView | null | undefined): UpdateView | null | undefined {
+  if (view?.once) return { ...view, once: { ...view.once, detail: null } };
   if (!view?.git) return view;
   return { ...view, git: { ...view.git, source: null, remote: null, branch: null, tracking: null, detail: null, lastResult: null } };
 }
@@ -48,8 +52,12 @@ const unsupported = (): UpdateView => ({ managed: false, current: VERSION, lates
 export class DaemonUpdates {
   readonly managed = supervised();
   view = unsupported();
-  // Managed children do not admit work before the supervisor has committed this version.
-  held = this.managed;
+  once?: OnceDaemon;
+  get currentView(): UpdateView { return this.once ? { ...this.view, phase: 'current', detail: null, once: this.once.view } : this.view; }
+  // Trial children do not admit work before the active version has been committed.
+  private holding = this.managed;
+  get held(): boolean { return this.once?.held ?? this.holding; }
+  set held(value: boolean) { this.holding = value; }
   healthReady = false;
   private activating = false;
   private closed = false;

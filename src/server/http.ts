@@ -85,6 +85,7 @@ export class HttpHub {
   /** LAN. 열기로 한 네트워크에 붙어 있을 때만 연다. */
   private lan: { nets: string[]; cert: LanCert | null; server: SecureServer | null; error: string | null } = { nets: readConfig().lan, cert: null, server: null, error: null };
   private lanTurn: Promise<void> = Promise.resolve();
+  private networkChecks = 0;
   private browsers: Browsers;
   private repo: string | null = null;
   private wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
@@ -93,7 +94,8 @@ export class HttpHub {
   private streams = new Map<ServerResponse, string | null>();
   private measuring = false;
   private requests = 0;
-  inFlight(): boolean { return this.requests > 0; }
+  private responses = 0;
+  inFlight(): boolean { return this.requests > 0 || this.responses > 0 || (!!this.p.device.updates?.once && (this.networkChecks > 0 || this.measuring || !!this.tls.busy)); }
   private timers: NodeJS.Timeout[] = [];
 
   constructor(parts: Parts, port: number) {
@@ -118,11 +120,16 @@ export class HttpHub {
   }
 
   async openNetwork(): Promise<void> {
-    if (!this.p.device.updates?.managed) this.repo = await cloneUrl();
+    if (!this.p.device.updates?.managed && !this.p.device.updates?.once) this.repo = await cloneUrl();
     if (this.tail.open) await this.follow();
     await this.followLan();
     // Tailscale을 나중에 켜거나 LAN 주소가 바뀌어도 따라간다.
-    this.timers.push(setInterval(() => { if (this.tail.open) void this.follow(); void this.followLan(); }, 30_000));
+    this.timers.push(setInterval(() => {
+      const once = this.p.device.updates?.once;
+      if (once?.held || once?.draining) return;
+      this.networkChecks++;
+      void Promise.allSettled([this.tail.open && this.follow(), this.followLan()]).finally(() => { this.networkChecks--; });
+    }, 30_000));
   }
 
   /** Tailscale 상태를 다시 보고, 열기로 했으면 그 주소에서 연다. */
@@ -288,10 +295,17 @@ export class HttpHub {
       const peer = req.socket.remoteAddress ?? '', lan = this.viaLan(req), page = method === 'GET' && !url.pathname.startsWith('/api/') && !extname(url.pathname);
       if (!this.access.hostAllowed(req.headers.host, peer, lan)) throw new HttpError(403, '허용되지 않은 주소입니다');
       const updates = this.p.device.updates;
-      if (updates?.managed && method === 'GET' && url.pathname === '/api/update/health' && isLoopback(peer))
-        return this.reply(res, { pid: process.pid, version: VERSION, sha: process.env.AOZ_UPDATE_GIT_SHA, ready: updates.healthReady && updates.held });
-      if (updates?.held) throw new HttpError(503, '관리형 데몬이 시작 또는 재시작 중입니다');
-      if (updates?.managed && (url.pathname.startsWith('/api/') || url.pathname === '/pair')) { this.requests++; counted = true; }
+      if ((updates?.managed || updates?.once) && method === 'GET' && url.pathname === '/api/update/health' && isLoopback(peer))
+        return this.reply(res, updates.once?.health() ?? { pid: process.pid, version: VERSION, sha: process.env.AOZ_UPDATE_GIT_SHA, ready: updates.healthReady && updates.held });
+      if (updates?.held) throw new HttpError(503, '데몬이 시작 또는 재시작 중입니다');
+      if ((updates?.managed || updates?.once) && (url.pathname.startsWith('/api/') || url.pathname === '/pair')) {
+        this.requests++; counted = true;
+        if (updates.once && url.pathname !== '/api/events') {
+          this.responses++;
+          const settled = (): void => { res.off('finish', settled); res.off('close', settled); this.responses--; };
+          res.once('finish', settled); res.once('close', settled);
+        }
+      }
       // LAN에서는 암호화하지 않은 요청을 받지 않는다. 화면 주소만 https로 옮겨 준다.
       if (lan && !('encrypted' in req.socket)) {
         if (!page) throw new HttpError(403, 'https로 접속하세요');
@@ -379,7 +393,7 @@ export class HttpHub {
 
   /** 보고 있는 화면이 있을 때만 기기들의 CPU와 메모리를 재서 알린다. */
   private async measure(): Promise<void> {
-    if (!this.streams.size || this.measuring || this.p.device.updates?.held) return;
+    if (!this.streams.size || this.measuring || this.p.device.updates?.held || this.p.device.updates?.once?.draining) return;
     this.measuring = true;
     try { this.broadcast({ type: 'load', loads: await this.p.devices.loads() }); } finally { this.measuring = false; }
   }
@@ -521,7 +535,7 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id), lastExecution = lastTaskExecution(run);
-      return { task: { ...t, ...c.taskMode(t), hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
+      return { task: { ...t, ...c.taskMode(t), hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only','dispatch-chain') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
@@ -578,10 +592,15 @@ export class HttpHub {
     on('GET', '/limits', (_r, _p, q) => c.limits(q.get('force') === '1'));
 
     // aoz 명령
-    on('POST', '/control', async (req) => { const b = await json(req); return c.run(String(b.op), b.params ?? {}, c.caller(b.run || req.headers['x-aoz-run'])); });
+    on('POST', '/control', async (req) => {
+      const b = await json(req), op = String(b.op);
+      if (/^(?:aoz\s+)?daemon\s+update(?:-status)?$/.test(op.trim()) && !isLoopback(req.socket.remoteAddress ?? ''))
+        throw new HttpError(403, '이 명령은 해당 허브 localhost 또는 사용자가 요청한 허브 대화에서만 실행할 수 있습니다');
+      return c.run(op, b.params ?? {}, c.caller(b.run || req.headers['x-aoz-run']));
+    });
 
     // Updates are not Control ops or general device RPCs. A paired worker can only be asked to check.
-    on('GET', '/update', (req) => (isLoopback(req.socket.remoteAddress ?? '') ? device.updates?.view : publicUpdate(device.updates?.view)) ?? null);
+    on('GET', '/update', (req) => (isLoopback(req.socket.remoteAddress ?? '') ? device.updates?.currentView : publicUpdate(device.updates?.currentView)) ?? null);
     on('POST', '/update', async (req) => {
       const b = await json(req, 4096);
       if (b?.action !== 'check' && (!isLoopback(req.socket.remoteAddress ?? '') || req.headers['x-aoz-run']))
@@ -627,7 +646,11 @@ export class HttpHub {
     on('POST', '/setup', async (req) => { saveConfig({ setup: (await json(req)).done === true }); this.broadcast({ type: 'devices' }); });
 
     on('POST', '/pair-code', () => ({ ...devices.newCode(), hubs: this.hubs() }));
-    on('POST', '/link', async (req) => { const b = await json(req); await link.pair(String(b.url ?? '').trim(), String(b.code ?? '')); saveConfig({ setup: true }); return link.status(); });
+    on('POST', '/link', async (req) => {
+      const b = await json(req);
+      if (device.updates?.once?.draining) throw new HttpError(409, '일회성 업데이트가 끝난 뒤 허브를 연결하세요');
+      await link.pair(String(b.url ?? '').trim(), String(b.code ?? '')); saveConfig({ setup: true }); return link.status();
+    });
     on('DELETE', '/link', () => { link.unlink(); return link.status(); });
   }
 }

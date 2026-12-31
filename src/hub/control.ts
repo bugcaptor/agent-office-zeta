@@ -462,6 +462,19 @@ export const OPS: Record<string, Op> = {
   'session compact': { doc: '지금 요약한다', args: { project }, run: (c, a) => c.p.engine.compact(c.project(a.project).id) },
   'session fresh': { doc: '다음 말부터 요약과 최근 대화만 들고 새 세션으로 연다', args: { project }, run: (c, a) => c.freshSession(c.project(a.project).id) },
 
+  'daemon update': { person: true, confirm: () => '이 허브 데몬의 일회성 업데이트를 예약합니다.',
+    doc: '사용자가 직접 요청했을 때만 이 허브의 고정 Git 브랜치로 일회성 업데이트를 예약한다 (초기 설치 필요)',
+    args: { sha: { doc: '지정하면 일치해야 하는 Git 전체 SHA. 생략하면 확인한 브랜치 끝을 고정' } },
+    run: (c, a, by) => {
+      if (by.kind === 'project' && !by.directUser) throw new HttpError(403, '자동 후속 턴에서는 업데이트를 예약할 수 없습니다. 사용자가 이 턴에서 직접 요청해야 합니다');
+      const once = c.p.device.updates?.once;
+      if (!once) throw new HttpError(409, '이 허브에 비관리형 일회성 업데이트 시작 경로가 설정되지 않았습니다');
+      if (c.p.link.status().url) throw new HttpError(409, '다른 허브에 연결된 기기는 업데이트를 예약할 수 없습니다');
+      return once.schedule(a.sha);
+    } },
+  'daemon update-status': { doc: '이 허브의 일회성 업데이트 대상 SHA, 진행 상태와 마지막 결과',
+    run: (c) => c.p.device.updates?.once?.view ?? { supported: false } },
+
   'task list': { open: true, doc: '작업 목록 (최근 30개)', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.store.all<Task>('SELECT * FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 30', c.project(a.project).id) : c.p.store.all<Task>('SELECT * FROM tasks ORDER BY id DESC LIMIT 30')).map((t) => c.taskView(t)) },
   'task show': { open: true, doc: '작업 상태와 결과', args: { task: { doc: '작업 번호', type: 'number', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.taskResult(c.task(a.task).id, a.wait, a.timeout) },
   'skill list': { doc: '프로젝트에 연결된 폴더에서 기기 로컬 스킬 후보를 조회한다. 본문은 읽어 오지 않는다', args: {

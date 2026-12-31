@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { errorText, HttpError } from '../util.ts';
@@ -7,10 +7,11 @@ import { importStoppedData, restoreData, snapshotData } from './backup.ts';
 import { gitInterval, gitMode, gitSha, isGitRequest, MANAGED_MARKER, type GitMode, type GitRequest, type GitSettings, type GitUpdateView, type UpdateView } from './daemon.ts';
 import { GitDaemonProcess, gitSupported, lockPort, portOK, privateDir, unlockPort, wait } from './git-runtime.ts';
 import { GitRepository, resolveGitSource, type GitCandidate, type GitSource } from './git.ts';
-import { bounded, compare, durable, sha, stable, syncDirectory, verifyTree, type Release } from './release.ts';
+import { stageGitRelease, verifiedGitRelease, type GitRelease } from './git-release.ts';
+import { bounded, compare, durable, sha, stable, syncDirectory } from './release.ts';
 
 interface Config { format: 2; guard: number; lease: number }
-interface Installed { tip: GitCandidate; artifact: Release; trust: string }
+interface Installed extends GitRelease { trust: string }
 interface Check { at: number; latest: GitCandidate | null; approval: string | null; error: string | null }
 interface Attempt { backup: string; sha: string }
 interface State {
@@ -273,31 +274,10 @@ class GitSupervisor {
       else this.show();
     } finally { this.busy = false; }
   }
-  private releaseDir(v: Installed): string { return join(this.root, 'releases', `${v.tip.sha}-${v.artifact.sha256}`); }
-  private verify(v: Installed): void {
-    const dir = this.releaseDir(v);
-    privateDir(dir);
-    const m = JSON.parse(bounded(join(dir, '.verified.json'), 3 * 1024 * 1024).toString('utf8'));
-    if (m.version !== v.tip.version || m.sha256 !== v.artifact.sha256) throw new Error('준비한 Git 릴리스의 무결성 표시가 맞지 않습니다');
-    verifyTree(dir, m.paths, v.artifact);
-  }
-  private async stage(tip: GitCandidate): Promise<Installed> {
-    const releases = join(this.root, 'releases'), temp = join(releases, `.git-stage-${nonce()}`);
-    try {
-      const artifact = await this.git.stage(temp, tip), v = { tip, artifact, trust: this.state.trust };
-      if (!existsSync(this.releaseDir(v))) {
-        const flush = (dir: string): void => { for (const ent of readdirSync(dir, { withFileTypes: true })) if (ent.isDirectory()) flush(join(dir, ent.name)); syncDirectory(dir); };
-        flush(temp);
-        renameSync(temp, this.releaseDir(v));
-        syncDirectory(releases);
-      }
-      this.verify(v);
-      return v;
-    } finally { rmSync(temp, { recursive: true, force: true }); }
-  }
+  private verify(v: Installed): string { return verifiedGitRelease(this.root, v); }
+  private async stage(tip: GitCandidate): Promise<Installed> { return { ...await stageGitRelease(this.root, this.git, tip), trust: this.state.trust }; }
   private start(v: Installed): GitDaemonProcess {
-    this.verify(v);
-    const child = this.child = new GitDaemonProcess(this.releaseDir(v), join(this.root, 'data'), this.port, this.lease, v.tip);
+    const child = this.child = new GitDaemonProcess(this.verify(v), join(this.root, 'data'), this.port, this.lease, v.tip);
     child.onRequest = (n, body) => {
       if (this.child !== child || !this.state.active || this.state.attempt) return;
       void this.request(body).then(() => child.send({ t: 'response', n }), (e) =>
