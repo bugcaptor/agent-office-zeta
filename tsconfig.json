@@ -4,5 +4,5 @@
     "types": ["node"], "strict": true, "noEmit": true, "erasableSyntaxOnly": true, "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true, "skipLibCheck": true, "noUnusedLocals": true
   },
-  "include": ["src", "test", "scripts"]
+  "include": ["src", "e2e", "scripts"]
 }

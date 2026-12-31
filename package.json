@@ -13,7 +13,7 @@
   },
   "scripts": {
     "start": "node bin/aoz.mjs serve",
-    "test": "node --test \"test/*.test.ts\"",
+    "test": "node --test \"e2e/*.test.ts\"",
     "typecheck": "tsc"
   },
   "dependencies": {

@@ -105,7 +105,7 @@ CLI가 데몬과 함께 죽어도 CLI가 띄운 셸 명령은 남고, 그때는 
 - Claude의 `result.permission_denials`는 성공 결과에도 붙을 수 있다. 명시적인 도구 거부는 `tool_result_meta`에서도 확인한다. 예를 들어 전체 도구 거부는 `target_unavailable`과 비활성화 오류를 보내지만 `permission_denials`는 비어 있을 수 있다. 같은 도구와 같은 입력이 이후 성공한 경우만 복구로 본다. 사람이 중단하지 않은 실행에서 해결되지 않은 권한 거부나 `read`에서 목록 밖 도구 호출이 있으면 작업은 `blocked`다. CLI가 실패 결과도 함께 보냈다면 오류를 남기되 세션 오류로 재분류하여 같은 지시를 자동 재실행하지 않는다.
 - 현재 기기는 프롬프트를 stdin에 한 번 쓰고 닫으며 Claude에는 `--permission-prompts none`을 준다. 웹 승인 채널은 아직 구현하지 않았다.
 
-**Windows 검증:** 패치가 있는 체크아웃에서 `node --test test/claude-permissions.test.ts`를 실행하면 실제 데몬/사용자 설정 없이 `.cmd` 경로를 검증한다. 실기기에서 재현할 때는 Windows 실행 기기의 `where.exe claude`, `where.exe node`, `claude --version`과 허브의 `aoz device list`를 대조한다. Windows 데몬이 읽는 `device.json`은 `%USERPROFILE%\.agent-office-zeta` 아래(또는 `AOZ_HOME`)에 있다. 허브가 아니라 해당 기기의 폴더 ID·경로·`access`·`claudePermissionMode`를 확인한다.
+**Windows 진단:** 실기기에서 재현할 때는 Windows 실행 기기의 `where.exe claude`, `where.exe node`, `claude --version`과 허브의 `aoz device list`를 대조한다. Windows 데몬이 읽는 `device.json`은 `%USERPROFILE%\.agent-office-zeta` 아래(또는 `AOZ_HOME`)에 있다. 허브가 아니라 해당 기기의 폴더 ID·경로·`access`·`claudePermissionMode`를 확인한다.
 
 실제 CLI 검증은 운영 서비스 대신 임시 작업 폴더, 별도 `AOZ_HOME`/Claude 프로필, 미사용 포트에서 `node bin/aoz.mjs serve --port <포트>`로 시작한다. `aoz task start`와 `aoz task send`에서 각각 임시 파일 쓰기와 `node` 실행을 시켜, `full`의 기본 `auto`와 명시한 `bypassPermissions` 각각에서 파일과 실행 결과가 있는지, `read`는 읽기만 가능하고 파일이 생기지 않는지 확인한다. `aoz task show`에서 요청 모드와 `system/init`의 보고 모드를 비교하고, `claudeLaunch`에서 실제 선택된 실행 파일과 `cmd`/직접 실행, 시작 경로와 보고 경로·버전을 확인한다. 비대화형 `claude -p --permission-mode bypassPermissions`에서도 재현된다면 인터랙티브 성공만으로 AOZ의 인자 문제라고 볼 수 없다. `permissionDenialDetails`를 함께 보고, 폴더의 `.claude/settings.json`, `.claude/settings.local.json`, 실행 계정의 Claude 설정과 Windows 관리 정책(예: `C:\Program Files\ClaudeCode\managed-settings.json`)을 확인하되 임의로 수정하지 않는다.
 
@@ -225,8 +225,6 @@ codex의 누적 토큰과 claude의 누적 비용은 허브가 직전 값과의 
 
 **지금 실행.** 부족 예상만 그 실행 한 번 무시한다. 먼저 한도를 새로 읽고, 다 썼으면 거절한다. 사람이 하는 일이라 작업 세션은 쓸 수 없고 대화 세션은 사람의 말에 바로 이어진 턴에서만 쓴다. `limits set`도 같다.
 
-시험은 `node --test test/quota.test.ts`. 합성 한도, 가상 시계, 가짜 기기만 쓴다. `AOZ_TEST_CHROME`을 주면 화면도 본다.
-
 ### 다른 서비스로 옮기기
 
 `src/hub/fallback.ts`. 사용량 회복 대기에 걸린 작업만, 시작하기 직전에 옮긴다. `pump`가 `quota.check`에서 기다리라는 답을 받으면 `consider`에 묻고, 미리 허락한 곳이 있으면 `move`로 작업의 백엔드를 바꾼 뒤 바로 `running`으로 만든다. 시작하는 곳이 하나라 두 번 시작하지 않는다. 도는 작업과 끝난 작업은 건드리지 않는다.
@@ -246,8 +244,6 @@ codex의 누적 토큰과 claude의 누적 비용은 허브가 직전 값과의 
 **기록.** 옮길 때마다 `task_log`에 `switch` 행을 남긴다. 앞뒤 서비스와 모델, 누구의 허락인지, 그때의 두 서비스 한도가 들어 있다. 화면, `task show`, 총괄에게 가는 결과가 이것을 쓴다. 사용량은 실행마다 실제 백엔드로 남는다.
 
 **저장.** 정책, 허락, 기본 모델, 회복을 기다리기로 한 작업, 암호의 해시는 `<데이터>/fallback.json`에 둔다. 데이터 구조는 바꾸지 않았다. 손상된 파일은 아무것도 허락하지 않은 것으로 읽는다.
-
-시험은 `node --test test/fallback.test.ts`. 합성 한도와 가짜 기기만 쓰고 모델을 부르지 않는다. `AOZ_TEST_CHROME`을 주면 화면도 본다.
 
 ## CPU와 메모리
 

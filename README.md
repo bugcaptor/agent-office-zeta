@@ -315,9 +315,13 @@ aoz folder update game --claude-permission-mode auto
 
 ```sh
 npm ci
-npm test
 npm run typecheck
+npm test
 ```
+
+`npm test`는 Git과 실제 Chrome 또는 Chromium이 필요한 필수 브라우저 E2E만 실행한다. 브라우저를 자동으로 찾지 못하면 `AOZ_TEST_CHROME`에 실행 파일의 전체 경로를 지정한다. 브라우저가 없거나 시작되지 않으면 테스트는 실패한다.
+
+테스트는 임시 사용자 홈·데이터·브라우저 프로필과 루프백 데몬에서 첫 접속, 프로젝트 대화와 재접속, 기기 페어링과 작업 대기열, 병렬 Worktree와 승인 통합, 읽기 전용 경계를 확인한다. 모델은 로컬 테스트 대역으로 대신하며 운영 데이터, 실제 모델 호출, 배포 및 업데이트는 사용하지 않는다.
 
 빌드 단계가 없다. 서버는 Node.js가 TypeScript를 바로 실행하고, 웹은 브라우저가 모듈을 바로 읽는다.
 
