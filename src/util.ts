@@ -3,7 +3,7 @@ import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.5.1';
 export const DEFAULT_PORT = 7790;
 
 export const dataDir = (): string => process.env.AOZ_HOME || join(homedir(), '.agent-office-zeta');
