@@ -23,6 +23,7 @@ async function gate(name) {
 
 async function main() {
   if (args.includes('--version')) { console.log('9.9.9'); return; }
+  if (args[0] === 'auth') { const out = existsSync(join(gates, 'signed-out')); console.log(JSON.stringify({ loggedIn: !out })); process.exitCode = out ? 1 : 0; return; }
   let prompt = '';
   for await (const chunk of process.stdin.setEncoding('utf8')) prompt += chunk;
   const resumed = flag('--resume'), session = resumed ?? flag('--session-id'), permissionMode = flag('--permission-mode');

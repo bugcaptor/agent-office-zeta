@@ -1,5 +1,6 @@
 import { ACCESS, api, attempt, Confirm, copy, device, Dialog, duration, Field, go, html, Icon, Limits, toast, useBusy, useData, useEffect, useNow, useState, when } from '/lib.js';
 import { CLAUDE_UPDATE, ClaudePermissionSelect, FolderDialog } from '/folders.js';
+import { HealthRow, Trouble } from '/health.js';
 import { Lan } from '/lan.js';
 import { Tailnet } from '/settings.js';
 import { Update } from '/update.js';
@@ -28,8 +29,10 @@ function DeviceCard({ d, here, linked, limits }) {
     <${Update} d=${d} here=${here} linked=${linked} />
     <div class="backends">${d.backends.map((b) => { const l = limits?.find((x) => x.backend === b.id); return html`<div key=${b.id} class=${b.ready ? '' : 'off'}><div class="row"><b>${b.label}</b><small>${b.ready ? b.detail : b.kind === 'api' ? '키 없음' : '설치 안 됨'}</small></div>
         ${l && html`${l.windows.length > 0 && html`<${Limits} list=${l.windows} />`}${l.note && html`<small>${l.note}</small>`}${l.error && html`<small class="bad-text">${l.error}</small>`}`}
+        <${Trouble} d=${d} id=${b.id} />
         ${b.ready && d.online && !l && html`<small class="dim">사용량을 읽는 중</small>`}
         ${b.kind === 'api' && d.online && html`<button class="quiet small" onClick=${() => setKeyFor(b)}>${b.ready ? '키 바꾸기' : '키 넣기'}</button>`}</div>`; })}</div>
+    <${HealthRow} d=${d} />
     <h3>접근할 수 있는 폴더</h3>
     ${d.folders.length === 0 && html`<p class="dim">등록한 폴더가 없습니다. 등록한 폴더에서만 작업을 실행합니다.</p>`}
     <${FolderList} d=${d} />

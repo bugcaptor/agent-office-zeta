@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { READ_ONLY_BACKEND, READ_ONLY_PROTOCOL, READ_ONLY_UNSUPPORTED, READ_ONLY_UPGRADE } from '../cli/read-only.ts';
 import { noTokens, type BackendId, type RunEvent, type RunSpec, type Tokens } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
+import { unwell } from '../device/health.ts';
 import type { Load } from '../device/load.ts';
 import { usageCost } from '../usage/daily.ts';
 import { cacheProfile } from '../usage/pricing.ts';
@@ -81,6 +82,8 @@ export class Engine {
   private timer: NodeJS.Timeout | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
   private waitReasons = new Map<number, string>();
+  /** CLI를 쓸 수 없어 기다리는 작업이 있는 프로젝트. 고쳐졌는지 주기적으로 다시 본다. */
+  private ill = new Set<string>();
   private paused = false;
   private finishing = 0;
   updateInFlight(): boolean { return this.finishing > 0; }
@@ -141,6 +144,7 @@ export class Engine {
     this.timer = setInterval(() => {
       if (this.paused) return;
       this.compactIdle(); this.wake(); this.cleanPreviews();
+      this.retryIll();
       // Retry lost/timed-out Git probes without requiring a new chat turn.
       for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT t.project_id FROM tasks t JOIN task_log l ON l.task_id=t.id AND l.kind='worktree' WHERE t.status='queued'`)) this.pump(p.project_id);
     }, 20_000);
@@ -903,6 +907,13 @@ export class Engine {
       return { id, ok, status: prior ? goal?.outcome ?? prior.status : 'missing' };
     });
   }
+  /** CLI 문제로 세워 둔 작업을 다시 본다. 점검 결과가 바뀔 때와 주기적으로 부른다. */
+  retryIll(): void {
+    if (this.paused) return;
+    const ill = [...this.ill];
+    this.ill.clear();
+    for (const pid of ill) this.pump(pid);
+  }
   private taskGate(t: Pick<Task, 'id' | 'project_id'>): string | undefined {
     const state = this.goals.state(t.id);
     if (state.held) return state.held.reason;
@@ -986,6 +997,15 @@ export class Engine {
         if (reason) { this.blockDispatch(queued, reason); continue; }
       }
       if (!this.linkedTask(queued, false) || !access) { stuck.set(tid, 'its folder is not registered or not linked to this project'); this.noteWait(queued, '등록 폴더·권한 또는 프로젝트 연결 확인 대기'); continue; }
+      const ill = unwell(device, queued.backend);
+      if (ill) {
+        this.ill.add(pid);
+        const label = device!.backends.find((b) => b.id === queued.backend)?.label ?? queued.backend;
+        stuck.set(tid, `${label} on ${device!.name} cannot run: ${ill}. It starts by itself once that is fixed; tell the person what to do, or give the work to another backend if they prefer`);
+        this.quota.lapse(tid);
+        this.noteWait(queued, `${label} 사용 불가: ${ill}`);
+        continue;
+      }
       const lane = JSON.stringify([queued.device_id, queued.folder_id]), request = this.worktrees.record(tid);
       const isolation = request?.requested || request?.spec ? this.worktrees.plan(queued, device, readOnly) : undefined;
       // Keep explicit isolation policy/probe gates ahead of quota and transfer decisions.

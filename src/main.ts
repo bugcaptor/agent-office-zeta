@@ -173,13 +173,14 @@ async function serve(): Promise<void> {
   });
   detachEarlyGuard?.();
   const http = new HttpHub({ store, device, devices, engine, link }, port);
-  devices.onChange = link.onChange = () => http.broadcast({ type: 'devices' });
+  devices.onChange = link.onChange = () => { http.broadcast({ type: 'devices' }); engine.retryIll(); };
   updates.onChange = () => device.onChange();
   // 앞선 데몬이 남긴 실행을 멈춘 뒤에 새 일을 시작한다. 시험 중에는 기존 실행도 건드리지 않는다.
   const prepare = (): Promise<unknown> => Promise.all([device.detect(), reap()]);
   const start = (): void => {
     if (git || once) { engine.admitUpdate(); link.connect(); }
     else { link.connect(); engine.start(); }
+    device.health.start();
     log(`Agent Office Zeta ${VERSION} 준비됨`);
   };
   const close = (drained?: string): void => {

@@ -2,7 +2,7 @@ import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { composePortraitPrompt } from '../../web/prompt.js';
 import { READ_ONLY_SWITCH_DENIED } from '../cli/read-only.ts';
-import { isAccess, type PermissionDenial } from '../cli/types.ts';
+import { isAccess, type CliId, type PermissionDenial } from '../cli/types.ts';
 import { backendId, type Device, type Folder } from '../device/device.ts';
 import type { HubLink } from '../device/link.ts';
 import { clip, dataDir, errorText, HttpError, id, VERSION } from '../util.ts';
@@ -565,9 +565,14 @@ export const OPS: Record<string, Op> = {
   'folder remove': { person: true, doc: '등록을 푼다. 폴더 자체는 그대로 둔다', args: { folder: { doc: '폴더 이름, id 또는 경로', required: true }, device: { doc: '이름이 겹칠 때 고를 기기' } }, run: (c, a) => callFolder(c, a, 'folders.remove').then(() => null) },
   'folder browse': { doc: '기기의 하위 폴더를 본다', args: { path: { doc: '경로. 없으면 홈' }, device }, run: (c, a) => c.p.devices.call(c.device(a.device).id, 'dirs.list', { path: a.path }) },
 
-  'device list': { open: true, doc: '기기, 쓸 수 있는 AI, 등록한 폴더', run: (c) => c.p.devices.list().map((d) => ({ id: d.id, name: d.name, platform: d.platform, online: d.online, thisComputer: d.self, backends: d.backends.map((b) => ({ id: b.id, ready: b.ready, detail: b.detail })), folders: d.folders })) },
+  'device list': { open: true, doc: '기기, 쓸 수 있는 AI, 등록한 폴더', run: (c) => c.p.devices.list().map((d) => ({ id: d.id, name: d.name, platform: d.platform, online: d.online, thisComputer: d.self, backends: d.backends.map((b) => ({ id: b.id, ready: b.ready, detail: b.detail, problem: d.health?.on ? d.health.clis[b.id as CliId]?.problem : undefined })), health: d.health && { on: d.health.on, hours: d.health.hours, autoUpdate: d.health.autoUpdate, at: d.health.at, next: d.health.next }, folders: d.folders })) },
   'device load': { open: true, doc: '켜져 있는 기기들의 CPU(%)와 메모리(바이트)', run: async (c) => { const loads = await c.p.devices.loads(); return c.p.devices.list().filter((d) => d.online).map((d) => ({ name: d.name, ...(loads[d.id] ?? { cpu: null }) })); } },
   'device refresh': { doc: '설치된 AI 도구를 다시 찾는다', args: { device }, run: async (c, a) => ((await c.p.devices.call(c.device(a.device).id, 'device.refresh', {})) as any).backends },
+  'device check': { doc: 'AI CLI의 설치와 로그인을 지금 점검한다. 결과는 device list의 problem에 나온다. 준 설정만 바꾼다', args: { device, on: { doc: 'on 또는 off: 정기 점검' }, hours: { doc: '점검 간격 (1~168시간, 기본 24)', type: 'number' } },
+    run: (c, a) => {
+      const did = c.device(a.device).id, flag = (v: unknown) => (v === 'on' ? true : v === 'off' ? false : v), set = { on: flag(a.on), hours: a.hours };
+      return c.p.devices.call(did, Object.values(set).some((v) => v !== undefined) ? 'health.set' : 'health.check', set);
+    } },
   'device rename': { doc: '기기 이름을 바꾼다', args: { name: { doc: '새 이름', required: true }, device }, run: (c, a) => c.p.devices.call(c.device(a.device).id, 'device.rename', { name: a.name }).then(() => null) },
   'device remove': { person: true, doc: '연결한 기기를 뺀다', args: { device: { ...device, doc: '기기 이름이나 id', required: true } }, confirm: () => '이 기기를 빼면 다시 페어링해야 합니다.', run: (c, a) => { const d = c.device(a.device); if (d.self) throw new HttpError(400, '이 컴퓨터는 뺄 수 없습니다'); c.p.devices.remove(d.id); } },
   'models': { open: true, doc: '고를 수 있는 모델', args: { backend: { doc: BACKENDS, required: true }, device }, run: (c, a) => c.p.devices.call(c.device(a.device).id, 'models.list', { backend: backendId(a.backend) }) },

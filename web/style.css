@@ -241,3 +241,5 @@ dialog { border: 0; padding: 0; background: none; color: inherit; width: min(34r
   }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+.health-notice { position: fixed; top: .6rem; left: 50%; translate: -50%; z-index: 19; display: flex; align-items: center; gap: .7rem; width: max-content; max-width: calc(100vw - 1.5rem); padding: .5rem .6rem .5rem .9rem; border-radius: 10px; background: var(--paper); border: 1px solid var(--bad); box-shadow: 0 6px 20px rgb(0 0 0 / .18); font-size: .92rem; } .health-notice > div { flex: 1; min-width: 0; } .health-notice p { margin: 0; } .health-notice a { white-space: nowrap; }
+.row.health { align-items: center; } .row.health small { flex: 1; min-width: 8rem; } .row.health .buttons { flex-wrap: nowrap; margin: 0; }

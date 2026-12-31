@@ -8,9 +8,10 @@ import { ADAPTERS } from '../cli/adapters.ts';
 import { track } from '../cli/orphans.ts';
 import { READ_ONLY_PROTOCOL, validateReadOnlyRun } from '../cli/read-only.ts';
 import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
-import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type RunEvent, type RunSpec, type WorkModel, type WorktreeResult, type WorktreeSpec } from '../cli/types.ts';
+import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type CliId, type RunEvent, type RunSpec, type WorkModel, type WorktreeResult, type WorktreeSpec } from '../cli/types.ts';
 import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
+import { HealthMonitor, type HealthView } from './health.ts';
 import { LoadMeter } from './load.ts';
 import { checkScopedEdit, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { sameWorkspace } from '../cli/workspace.ts';
@@ -23,17 +24,18 @@ export interface Folder extends FolderPermissions { id: string; name: string; pa
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null; image?: true }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
-export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1; readOnlyTasks?: typeof READ_ONLY_PROTOCOL; update?: UpdateView;
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1; readOnlyTasks?: typeof READ_ONLY_PROTOCOL; update?: UpdateView; health?: HealthView;
   /** 업데이트하려고 새 일을 받지 않는 중. 허브는 알아들었다고 같은 값으로 답한다 */
   holding?: number }
 
 const ROOT = resolve(import.meta.dirname, '../..');
 type Sink = (runId: string, seq: number, event: RunEvent) => void;
-interface Run { abort: AbortController; events: RunEvent[]; stopped: boolean; ended: boolean; endedAt?: number }
+interface Run { backend: BackendId; abort: AbortController; events: RunEvent[]; stopped: boolean; ended: boolean; endedAt?: number }
 
 /** 이 컴퓨터에서 CLI를 실행하고 폴더 목록을 관리한다. 허브가 이 컴퓨터든 다른 컴퓨터든 같다. */
 export class Device {
   readonly limits = new LimitsCache();
+  readonly health = new HealthMonitor({ detect: () => this.detect(), using: (cli) => !!this.updates?.refusing || [...this.runs.values()].some((r) => !r.ended && r.backend === cli), changed: () => this.onChange() });
   updates?: DaemonUpdates;
   private meter = new LoadMeter();
   private identity: { id: string; name: string };
@@ -74,7 +76,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, readOnlyTasks: READ_ONLY_PROTOCOL, update: publicUpdate(this.updates?.currentView) ?? undefined, holding: this.updates?.refusing };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, readOnlyTasks: READ_ONLY_PROTOCOL, update: publicUpdate(this.updates?.currentView) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
   }
 
   async detect(): Promise<void> {
@@ -141,6 +143,15 @@ export class Device {
       case 'secrets.set': setSecret(backendId(p.backend), String(p.key ?? '').trim()); await this.detect(); return this.info();
       case 'device.rename': this.identity.name = clip(String(p.name).trim(), 60, '') || machineName(); this.save(); this.onChange(); return this.info();
       case 'device.refresh': await this.detect(); return this.info();
+      // 점검과 업데이트는 호출 제한 시간보다 오래 걸릴 수 있다. 결과는 기기 정보로 알린다.
+      case 'health.check': void this.health.check(); return this.health.view();
+      case 'health.set': return this.health.set({ on: p?.on, hours: p?.hours, autoUpdate: p?.autoUpdate });
+      case 'health.update': {
+        const job = this.health.update(backendId(p?.backend) as CliId);
+        await Promise.race([job, new Promise((r) => setTimeout(r, 50))]); // 시작하지 못한 까닭은 바로 알린다
+        job.catch(() => {});
+        return this.health.view();
+      }
       default: throw new HttpError(400, `모르는 요청: ${method}`);
     }
   }
@@ -264,7 +275,7 @@ export class Device {
     validateReadOnlyRun(spec);
     if (this.runs.has(spec.runId)) return null; // 재접속으로 두 번 온 요청
     if (spec.mode === 'image' && !this.backends.some((b) => b.id === spec.backend && b.image)) throw new HttpError(409, '이 기기에 선택한 이미지 생성 기능이 없습니다');
-    const run: Run = { abort: new AbortController(), events: [], stopped: false, ended: false };
+    const run: Run = { backend: spec.backend, abort: new AbortController(), events: [], stopped: false, ended: false };
     const folder = spec.mode === 'work' || (spec.mode === 'chat' && spec.folderId) ? this.folder(spec.folderId) : null;
     if (spec.scopedEdit && folder?.access !== 'work') throw new HttpError(403, '범위 제한 실행에는 원래 work 폴더가 필요합니다');
     if (spec.worktree !== undefined) {
@@ -377,6 +388,7 @@ export class Device {
     }
     const cli = spec.backend as Exclude<BackendId, 'openrouter'>;
     const adapter = ADAPTERS[cli];
+    await this.health.settled(cli);
     const file = which(cli);
     if (!file) throw new Error(`이 기기에 ${adapter.label}(${cli})가 설치되어 있지 않습니다`);
     const drawing = spec.mode === 'image';

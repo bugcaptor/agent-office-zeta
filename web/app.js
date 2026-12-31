@@ -4,6 +4,7 @@ import { Panel } from '/panel.js';
 import { Machines, Quota } from '/bars.js';
 import { Characters, ChatStart } from '/character.js';
 import { Devices } from '/devices.js';
+import { HealthNotice, troubles } from '/health.js';
 import { Login } from '/lan.js';
 import { Usage } from '/usage.js';
 import { Settings } from '/settings.js';
@@ -23,14 +24,14 @@ function App() {
       : section === 'characters' ? html`<${Characters} state=${state} id=${id} />`
       : section === 'p' && id ? html`<${ProjectView} key=${id} pid=${id} tab=${tab} sub=${sub} state=${state} />`
       : html`<main class="page welcome"><div class="empty"><${Portrait} size="large" /><h1>${state.projects.length ? '프로젝트나 대화를 고르세요' : '첫 프로젝트를 만들어 보세요'}</h1><p class="dim">프로젝트마다 하나의 긴 대화가 이어집니다. 연결한 기기의 폴더에서 할 일을 맡길 수 있습니다. 프로젝트 없이 캐릭터와 이야기만 할 수도 있습니다.</p></div></main>`}
-    <${Quota} state=${state} />${!online && html`<div class="offline" role="status">데몬과 연결이 끊겼습니다. 다시 연결하는 중입니다.</div>`}<${Toasts} /></div>`;
+    <${HealthNotice} state=${state} /><${Quota} state=${state} />${!online && html`<div class="offline" role="status">데몬과 연결이 끊겼습니다. 다시 연결하는 중입니다.</div>`}<${Toasts} /></div>`;
 }
 
 const plain = (t) => t.replace(/[*_`#>|]+|:?-{3,}:?/g, '').replace(/\s+/g, ' ').trim();
 function Sidebar({ state, section, current }) {
   const [creating, create] = useState(false), [starting, start] = useState(false), open = state.projects.filter((p) => !p.archived), stored = state.projects.filter((p) => p.archived);
   const shown = open.filter((p) => !p.solo), chats = open.filter((p) => p.solo).sort((a, b) => (b.last?.at ?? 0) - (a.last?.at ?? 0));
-  const down = state.devices.filter((d) => !d.online).length;
+  const down = state.devices.filter((d) => !d.online).length, ill = new Set(troubles(state).map((x) => x.device)).size;
   const card = (p) => {
     const counts = [p.runningTasks && `진행 중 ${p.runningTasks}`, p.queuedTasks && `대기 ${p.queuedTasks}`].filter(Boolean).join(' · ');
     const dot = p.busy || p.runningTasks ? 'running' : p.queuedTasks ? 'queued' : '';
@@ -41,7 +42,7 @@ function Sidebar({ state, section, current }) {
       ${chats.length ? html`<ul class="projects">${chats.map(card)}</ul>` : html`<p class="hint">캐릭터를 골라 프로젝트 없이 이야기합니다.</p>`}
       ${stored.length > 0 && html`<details class="stored"><summary>보관함 ${stored.length}</summary><ul class="projects">${stored.map(card)}</ul></details>`}</div>
     <footer><${Link} to="/characters" aria-current=${section === 'characters' ? 'page' : undefined}><${Icon} name="person" />캐릭터<small>${state.characters.length || ''}</small><//>
-      <${Link} to="/devices" aria-current=${section === 'devices' ? 'page' : undefined}><${Icon} name="device" />기기<small>${down ? `${down}대 꺼짐` : `${state.devices.length}대`}</small><//>
+      <${Link} to="/devices" aria-current=${section === 'devices' ? 'page' : undefined}><${Icon} name="device" />기기<small>${ill ? `${ill}대 확인 필요` : down ? `${down}대 꺼짐` : `${state.devices.length}대`}</small><//>
       <${Link} to="/usage" aria-current=${section === 'usage' ? 'page' : undefined}><${Icon} name="chart" />사용량<//>
       <${Link} to="/settings" aria-current=${section === 'settings' ? 'page' : undefined}><${Icon} name="settings" />설정<//></footer>
     ${starting && html`<${Dialog} title="누구와 이야기할까요?" onClose=${() => start(false)}><${ChatStart} state=${state} onDone=${() => start(false)} /><//>`}

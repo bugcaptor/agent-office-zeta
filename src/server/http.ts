@@ -38,7 +38,7 @@ const HEADERS = {
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cross-origin-resource-policy': 'same-origin',
 };
 /** 화면에서 기기에 바로 부를 수 있는 요청. 실행은 프로젝트를 거쳐서만 한다. */
-const DEVICE_CALLS = new Set(['folders.add', 'folders.update', 'folders.remove', 'dirs.list', 'models.list', 'secrets.set', 'device.rename', 'device.refresh']);
+const DEVICE_CALLS = new Set(['folders.add', 'folders.update', 'folders.remove', 'dirs.list', 'models.list', 'secrets.set', 'device.rename', 'device.refresh', 'health.check', 'health.set', 'health.update']);
 
 type Handler = (req: IncomingMessage, params: string[], query: URLSearchParams) => unknown;
 
@@ -427,7 +427,7 @@ export class HttpHub {
     const counts = s.one<{ runningTasks: number; queuedTasks: number }>(`SELECT
       count(*) FILTER (WHERE status='running') AS runningTasks, count(*) FILTER (WHERE status='queued') AS queuedTasks
       FROM tasks WHERE project_id=? AND status IN ('running','queued')`, p.id)!;
-    return { id: p.id, name: p.name, character_id: p.character_id, solo: !!p.solo, archived: !!p.archived, last: last ? { role: last.role, body: clip(last.body, 100), at: last.created_at } : null,
+    return { id: p.id, name: p.name, character_id: p.character_id, backend: p.backend, work_backend: p.work_backend, solo: !!p.solo, archived: !!p.archived, last: last ? { role: last.role, body: clip(last.body, 100), at: last.created_at } : null,
       busy: !!this.p.engine.conversationRun(p.id), ...counts };
   }
 

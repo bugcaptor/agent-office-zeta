@@ -3,12 +3,13 @@ import type { WebSocket } from 'ws';
 import { READ_ONLY_PROTOCOL, READ_ONLY_UPGRADE, validateReadOnlyRun } from '../cli/read-only.ts';
 import type { RunEvent, RunSpec } from '../cli/types.ts';
 import type { Device, DeviceInfo } from '../device/device.ts';
+import { publicHealth } from '../device/health.ts';
 import type { Load } from '../device/load.ts';
 import { publicUpdate } from '../update/daemon.ts';
 import { HttpError, log, sha256 } from '../util.ts';
 import type { Store } from './store.ts';
 
-const sanitizeInfo = (info: DeviceInfo): DeviceInfo => info.update ? { ...info, update: publicUpdate(info.update) ?? undefined } : info;
+const sanitizeInfo = (info: DeviceInfo): DeviceInfo => ({ ...info, update: publicUpdate(info.update) ?? undefined, health: publicHealth(info.health) });
 
 /** 허브와 기기가 서로 다른 버전일 때 알아볼 수 있게 한다. */
 export const PROTOCOL = 1;

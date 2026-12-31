@@ -2,6 +2,7 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { EFFORTS } from '../../web/backends.js';
+import { unwell } from '../device/health.ts';
 import { READ_ONLY_SWITCH_DENIED } from '../cli/read-only.ts';
 import { API_IDS, CLI_IDS, type BackendId } from '../cli/types.ts';
 import { bytes, dataDir, digest, errorText, HttpError, log, writeAtomic } from '../util.ts';
@@ -246,6 +247,8 @@ export class Fallback {
     const to = this.brain(this.store.project(t.project_id)!, backend, d), device = this.devices.get(t.device_id), names = this.lists.get(`${t.device_id} ${backend}`)?.names ?? [];
     const { preset: _, ...brain } = to, no = (why: string): Option => ({ ...brain, ok: false, why, windows: [], read: null });
     if (!device?.online || !device.backends.find((b) => b.id === backend)?.ready) return no(backend === 'openrouter' ? '이 기기에 API 키가 없습니다' : '이 기기에 설치되어 있지 않습니다');
+    const ill = unwell(device, backend);
+    if (ill) return no(ill);
     if (backend === 'claude' && device.claudeFolderPermissions !== true && device.folders.find((f) => f.id === t.folder_id)?.access === 'full' && !device.self) return no('이 기기의 AOZ를 업데이트해야 합니다');
     if (!to.model && (backend === 'agy' || backend === 'openrouter')) return no('설정에서 기본 모델을 정해야 합니다');
     if (!names.length) return no('이 기기의 모델 목록을 확인하지 못했습니다');

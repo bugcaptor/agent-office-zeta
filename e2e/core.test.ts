@@ -577,3 +577,34 @@ test('읽기 전용 조사는 full 폴더에서도 읽기만 허용하고 쓰기
     assert.ok(!existsSync(join(repo, 'unwanted.txt')));
   });
 });
+
+test('로그인이 풀린 AI CLI를 알리고, 새 작업을 세웠다가 고치면 잇는다', { timeout }, async (t) => {
+  const f = fixture(t), hub = await f.daemon('hub'), mark = join(f.gates, 'signed-out');
+  await hub.api('POST', '/setup', { done: true });
+  const device = (await hub.api('GET', '/state')).devices[0].id, repo = join(f.home, 'health repo');
+  mkdirSync(repo);
+  const { id } = await project(hub, device, repo, '점검');
+  writeFileSync(mark, '');
+  await browser(f.home, hub.origin, async (b) => {
+    const problem = '로그인되어 있지 않습니다';
+    await b.open('/devices');
+    await b.button('.row.health button', '지금 점검');
+    await b.text('.backends', problem);
+    await b.text('.health-notice', problem);
+    await b.text('.side footer', '1대 확인 필요');
+    const { id: task } = await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', title: '로그인 대기', instructions: 'Fixture job: hold' });
+    const waiting = await waitTask(hub, task, (x) => x.queueWait?.includes(problem), 'CLI 문제로 대기');
+    assert.equal(waiting.status, 'queued');
+    await b.click('.health-notice button[aria-label="알림 닫기"]');
+    await b.wait(`!${el('.health-notice')}`, '닫은 알림');
+    await b.button('.row.health button', '점검 설정');
+    await b.fill('dialog select', '6', 'change');
+    await b.button('dialog button', '저장');
+    await eventually(async () => (await hub.api('GET', '/state')).devices[0].health.hours === 6, '점검 간격 저장');
+    unlinkSync(mark);
+    await b.button('.row.health button', '지금 점검');
+    await b.wait(`!${el('.backends')}.textContent.includes(${JSON.stringify(problem)})`, '회복 표시');
+    await waitTask(hub, task, (x) => x.status === 'running', '고친 뒤 시작');
+    await hub.api('POST', `/tasks/${task}/stop`);
+  });
+});
