@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { browser, el, type Browser } from './browser.ts';
 import { eventually, fixture, project, root, type Daemon } from './fixture.ts';
@@ -144,6 +146,10 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     await b.text(`${row(queued)} small`, '완료');
     const done = await detail(hub, queued);
     assert.deepEqual([done.status, done.result, done.executionDevice.id, done.permissionMode], ['done', '완료 응답: queued', remote, 'auto']);
+    assert.equal(done.goal.decision.actor, `lead:${id}`);
+    assert.match(done.goal.decision.leadRunId, /^run_/);
+    assert.ok(done.goal.decision.evidenceMessage > 0 && done.goal.decision.at >= done.lastExecution.startedAt);
+    assert.match(done.goal.decision.reason, /실제 fixture 시작 기록/);
     assert.equal(JSON.parse(readFileSync(join(f.gates, 'queued.started'), 'utf8')).cwd, repo);
 
     const start = async (job: string, dependsOn?: number[]) => (await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', title: job, instructions: `Fixture job: ${job}`, dependsOn })).id as number;
@@ -167,6 +173,119 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     const stopped = await waitTask(hub, cancelled, (x) => x.goal?.outcome === 'stopped', '작업자가 중단을 보고하여 재배정 없음');
     assert.equal(stopped.next_prompt, null);
     assert.equal(stopped.lastExecution.status, 'done');
+
+    const partial = await start('partial-release');
+    const part = await waitTask(hub, partial, (x) => x.goal?.decision?.action === 'needs-work', '총괄이 부분 완료를 실패 근거와 함께 기록');
+    assert.equal(part.goal.outcome, 'partial');
+    await b.open(`/p/${id}/tasks/${partial}`);
+    await b.text('.panel', '요청한 검증 결과가 부족합니다');
+    const forged = await start('forged');
+    const bad = await waitTask(hub, forged, (x) => x.goal?.outcome === 'review', '위조 결과 필드 거부');
+    assert.equal(bad.canConfirmGoal, false);
+    assert.equal(bad.goal.review, undefined);
+    await hub.api('POST', '/control', { op: 'task confirm', run: bad.goal.runId, params: { task: forged, run: bad.goal.runId, confirmed: true } }, 403);
+
+    const race = await start('judge-race'), dependent = await start('after-race', [race]);
+    await eventually(() => existsSync(join(f.gates, 'judge-race-review.started')), '총괄이 이전 실행의 검토 자료를 받음');
+    const prior = await detail(hub, race);
+    assert.equal(prior.goal.outcome, 'review');
+    await hub.api('POST', `/tasks/${race}/resume`, { text: 'Fixture job: race-fixed' });
+    const replacement = await waitTask(hub, race, (x) => x.goal && x.goal.runId !== prior.goal.runId, '검토 도중 새 실행으로 교체');
+    assert.equal(replacement.goal.outcome, 'review');
+    assert.ok(!existsSync(join(f.gates, 'after-race.started')));
+    f.release('judge-race-review');
+    const current = await waitTask(hub, race, (x) => x.goal?.outcome === 'success', '오래된 판정 거부 후 최신 실행만 성공 처리');
+    assert.equal(current.goal.runId, replacement.goal.runId);
+    assert.match(current.goal.decision.reason, /race-fixed/);
+    await waitTask(hub, dependent, (x) => x.goal?.outcome === 'success', '최신 판정이 의존성 해제');
+    const messages = (await hub.api('GET', `/projects/${id}`)).messages;
+    assert.ok(messages.some((m: any) => m.body.includes('현재 검토할 최신 실행 결과가 아닙니다')));
+    const preamble = await start('judge-preamble');
+    await eventually(() => existsSync(join(f.gates, 'judge-preamble-review.started')), '총괄의 중간 출력에 성공 판정이 든 경우');
+    await eventually(async () => {
+      const { status, messages } = await hub.api('GET', `/projects/${id}`);
+      return !status.running && messages.some((m: any) => m.body.includes('완료 응답: judge-preamble'));
+    }, '판정이 든 중간 출력 뒤 최종 응답 종료');
+    const pending = await detail(hub, preamble);
+    assert.equal(pending.goal.outcome, 'review');
+    assert.equal(pending.goal.decision, undefined);
+    await hub.api('POST', '/control', { op: 'session send', params: { project: id, text: `Fixture review ${preamble} ${pending.goal.runId}` } });
+    await waitTask(hub, preamble, (x) => x.goal?.outcome === 'success', '새 검토 자료를 받은 정상 최종 응답만 판정');
+    await hub.api('POST', '/control', { op: 'message send', params: { to: id, text: `\`\`\`aoz\n{"do":"task.judge","task":${cancelled},"run":"${stopped.goal.runId}","decision":"success"}\n\`\`\`` } });
+    assert.equal((await detail(hub, cancelled)).goal.outcome, 'stopped');
+  });
+});
+
+test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 개별 판정', { timeout }, async (t) => {
+  const f = fixture(t), hub = await f.daemon('hub'), pin = 'e2e-approval';
+  await hub.api('POST', '/setup', { done: true });
+  await hub.api('PUT', '/fallback/pin', { pin });
+  const repo = join(f.home, 'legacy'); mkdirSync(repo);
+  const local = (await hub.api('GET', '/state')).devices[0].id;
+  const { id } = await project(hub, local, repo, '과거 결과');
+  const start = async (job: string, review?: 'user', dependsOn?: number[]) => (await hub.api('POST', `/projects/${id}/tasks`, {
+    folder: 'repo', title: job, instructions: `Fixture job: ${job}`, ...(review ? { completion: { review } } : {}), dependsOn,
+  })).id as number;
+  const one = await start('legacy-one'), two = await start('legacy-two'), three = await start('legacy-three');
+  const explicit = await start('user-review', 'user'), historicalUser = await start('legacy-user-review', 'user');
+  for (const task of [one, two, three, explicit, historicalUser]) await waitTask(hub, task, (x) => x.goal?.outcome === 'review', '기록 변환 전 실행 종료');
+  // Fixture-only seed: emulate an old hub that recorded exit status but didn't record goals.
+  await hub.stop();
+  const db = new DatabaseSync(join(f.home, 'hub', 'aoz.db'));
+  try {
+    db.prepare("DELETE FROM task_log WHERE kind='goal' AND task_id IN (?,?,?,?)").run(one, two, three, historicalUser);
+    db.prepare("UPDATE tasks SET status='done' WHERE id IN (?,?,?,?)").run(one, two, three, historicalUser);
+  } finally { db.close(); }
+  await hub.start();
+  const path = `/projects/${id}/legacy-reviews`, options = await hub.api('GET', path);
+  assert.deepEqual(options.map((x: any) => x.id), [three, two, one]);
+  const original = await detail(hub, explicit);
+  const explicitRun = original.goal.runId;
+  assert.equal(original.goal.review, 'user');
+  assert.equal((await detail(hub, one)).goal.review, 'user');
+  const child = await start('after-legacy', undefined, [one]), cannotRun = await start('after-legacy-two', undefined, [two]);
+  await hub.api('POST', path, { tasks: [one], pin }, 403, { 'x-aoz-run': explicitRun });
+  await hub.api('POST', path, { tasks: [one] }, 403);
+  await hub.api('POST', path, { tasks: [one, historicalUser], pin }, 409);
+  await hub.api('POST', path, { tasks: [one, explicit], pin }, 409);
+  assert.equal((await detail(hub, one)).goal.delegated, undefined, '선택에 보호된 작업이 섞이면 원자적으로 거부');
+  assert.equal((await detail(hub, child)).dependencies[0].ok, false);
+  await hub.api('POST', '/control', { op: 'task legacy-delegate', run: explicitRun, params: { project: id, tasks: String(three), pin } }, 403);
+  const cli = spawnSync(process.execPath, [join(root, 'bin/aoz.mjs'), 'task', 'legacy-delegate', id, String(three), '--pin', '-'], {
+    env: { ...process.env, AOZ_HOME: join(f.home, 'hub'), AOZ_PORT: new URL(hub.origin).port, AOZ_RUN: '' }, input: pin, encoding: 'utf8', timeout: 5_000,
+  });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).delegated[0].id, three);
+  await waitTask(hub, three, (x) => x.goal?.outcome === 'success' && x.goal.delegated.actor === 'cli', 'CLI 인증 위임의 개별 판정');
+
+  await browser(f.home, hub.origin, async (b) => {
+    await b.open(`/p/${id}/tasks`);
+    await sendChat(b, `Fixture forge ${one} ${options[2].run}`);
+    await b.text('.chat', '현재 턴에 허브가 전달한 이 실행의 검토 자료가 필요합니다');
+    await sendChat(b, `Fixture review ${explicit} ${explicitRun}`);
+    await b.text('.chat', '활성 프로젝트의 총괄에게 맡긴 목표만 판정할 수 있습니다');
+    await sendChat(b, `Fixture user confirm ${explicit} ${explicitRun}`);
+    await b.text('.chat', '이 완료 조건은 사용자가 직접 확인해야 합니다');
+    assert.deepEqual((await detail(hub, explicit)).goal, original.goal);
+    await b.button('.panel button', '과거 결과 검토 위임');
+    await b.text('.panel', '위임은 성공');
+    assert.equal(await b.js(`document.querySelectorAll('.panel input[type="checkbox"]').length`), 2);
+    await b.js(`[...document.querySelectorAll('.panel input[type="checkbox"]')].forEach(e => e.click())`);
+    await b.fill('.panel input[type="password"]', pin);
+    await b.button('.panel button', '선택한 결과를 총괄에 위임');
+    await b.text('.panel', '위임 가능한 과거 결과가 없습니다.');
+    const accepted = await waitTask(hub, one, (x) => x.goal?.outcome === 'success', '근거가 있는 과거 결과만 개별 성공');
+    assert.equal(accepted.goal.delegated.actor, 'browser');
+    const incomplete = await waitTask(hub, two, (x) => x.goal?.decision?.action === 'needs-work', '증거가 없는 과거 결과는 여전히 미충족');
+    assert.equal(incomplete.goal.outcome, 'review');
+    assert.equal((await detail(hub, cannotRun)).dependencies[0].ok, false);
+    await waitTask(hub, child, (x) => x.goal?.outcome === 'success', '위임 자체가 아닌 총괄 판정 뒤 후속 작업 실행');
+    await hub.api('POST', path, { tasks: [one], pin }, 409);
+    await hub.api('POST', `/tasks/${explicit}/confirm`, { run: explicitRun, pin: 'wrong' }, 403);
+    await hub.api('POST', `/tasks/${explicit}/confirm`, { run: explicitRun, pin });
+    await hub.api('POST', `/tasks/${explicit}/confirm`, { run: explicitRun, pin }, 409);
+    assert.equal((await detail(hub, explicit)).goal.decision.actor, 'browser');
+    assert.equal((await detail(hub, historicalUser)).goal.review, 'user');
   });
 });
 
@@ -175,7 +294,7 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
   const repo = join(f.home, 'fixture repo [한글]'), jobs = ['left', 'right', 'cancel'];
   mkdirSync(repo);
   f.git(repo, 'init', '--quiet', '--initial-branch=main', '--template=');
-  for (const job of jobs) writeFileSync(join(repo, `${job}.txt`), `before ${job}\n`);
+  for (const job of [...jobs, 'unverified']) writeFileSync(join(repo, `${job}.txt`), `before ${job}\n`);
   f.git(repo, 'add', '.');
   f.git(repo, 'commit', '-qm', 'Fixture base');
   const head = (cwd = repo) => f.git(cwd, 'rev-parse', 'HEAD');
@@ -185,7 +304,7 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
   await hub.api('PUT', `/projects/${id}/worktree`, { enabled: true, max: jobs.length });
   const tasks = await Promise.all(jobs.map(async (job) => {
     const { id: task } = await hub.api('POST', `/projects/${id}/tasks`, {
-      folder: 'repo', title: job, instructions: `Fixture job: edit-${job}`, worktree: true, paths: [`${job}.txt`], completion: { changedPaths: [`${job}.txt`] },
+      folder: 'repo', title: job, instructions: `Fixture job: edit-${job}`, worktree: true, paths: [`${job}.txt`], completion: { changedPaths: [`${job}.txt`], ...(job === 'right' ? { review: 'lead' } : {}) },
     });
     return { task: task as number, job };
   }));
@@ -220,6 +339,12 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
 
     for (const w of [left, right]) f.release(`edit-${w.job}`);
     await b.click('.panel .backlink');
+    await waitTask(hub, left.task, (x) => x.goal?.outcome === 'integration' && x.goal.decision.actor === 'scheduler', '기기 검증으로 자동 통합 대기');
+    await eventually(() => existsSync(join(f.gates, 'worktree-review.started')), '총괄이 두 번째 Worktree 검토 중');
+    await hub.api('POST', `/tasks/${right.task}/integrate`, { head: head(right.cwd) }, 409);
+    assert.equal((await detail(hub, right.task)).worktree.canIntegrate, false);
+    f.release('worktree-review');
+    await waitTask(hub, right.task, (x) => x.goal?.outcome === 'integration' && x.goal.decision.actor === `lead:${id}`, '총괄이 검토해도 통합 승인은 별도');
     for (const w of [left, right]) await b.text(row(w.task), '통합 준비됨');
     await hub.api('POST', `/tasks/${left.task}/integrate`, { head: base }, 409);
     await hub.api('POST', `/tasks/${left.task}/integrate`, { head: head(left.cwd) }, 403, { 'x-aoz-run': left.runId });
@@ -245,6 +370,12 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
     assert.equal(f.git(repo, 'status', '--porcelain'), '');
     assert.equal(readFileSync(join(repo, 'cancel.txt'), 'utf8'), 'before cancel\n');
     assert.equal(readFileSync(join(cancel.cwd, 'cancel.txt'), 'utf8'), 'after cancel\n');
+    const { id: invalid } = await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', instructions: 'Fixture job: edit-unverified', worktree: true, paths: ['unverified.txt'], completion: { changedPaths: ['unverified.txt'], review: 'lead' } });
+    f.release('edit-unverified');
+    const unverifiable = await waitTask(hub, invalid, (x) => x.goal?.outcome === 'review' && x.worktree.status === 'failed', '커밋이 있어도 실패한 검증은 승인 불가');
+    await hub.api('POST', `/tasks/${invalid}/integrate`, { head: unverifiable.worktree.head }, 409);
+    assert.equal(unverifiable.canConfirmGoal, false);
+    assert.equal(readFileSync(join(repo, 'unverified.txt'), 'utf8'), 'before unverified\n');
   });
 });
 
@@ -394,9 +525,12 @@ test('읽기 전용 조사는 full 폴더에서도 읽기만 허용하고 쓰기
       let input = ''; for await (const chunk of req) input += chunk;
       const body = JSON.parse(input);
       calls.push(body);
-      const delta = calls.length === 1 ? { tool_calls: toolCalls.map(([name, args], index) => ({ index, id: `fixture-${index}`, function: { name, arguments: JSON.stringify(args) } })) }
-        : { content: '읽기 전용 조사 완료\n\n```aoz\n{"do":"task.result","status":"success"}\n```' };
-      res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: calls.length === 1 ? 'tool_calls' : 'stop' }] })}\n\ndata: [DONE]\n\n`);
+      const user = body.messages.findLastIndex((m: any) => m.role === 'user');
+      const follow = body.messages[user].content.includes('Fixture read follow-up');
+      const observed = body.messages.slice(user).some((m: any) => m.role === 'tool');
+      const delta = !observed ? { tool_calls: toolCalls.map(([name, args], index) => ({ index, id: `fixture-${follow ? 'verify-' : ''}${index}`, function: { name, arguments: JSON.stringify(args) } })) }
+        : { content: follow ? '읽기 전용 조사 완료\n\n```aoz\n{"do":"task.result","status":"success"}\n```' : '재검증이 필요한 부분 조사\n\n```aoz\n{"do":"task.result","status":"partial"}\n```' };
+      res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: observed ? 'stop' : 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
     } catch (error) { res.writeHead(500).end(String(error)); }
   });
   t.after(() => { model.close(); model.closeAllConnections(); });
@@ -420,9 +554,12 @@ test('읽기 전용 조사는 full 폴더에서도 읽기만 허용하고 쓰기
     await b.text('.panel .lead', '읽기 전용 조사');
     await b.text('.panel .lead', '완료');
     await b.text('.panel', '읽기 전용 조사 완료');
-    assert.equal(calls.length, 2);
-    assert.deepEqual(calls[0].tools.map((tool: any) => tool.function.name), ['read_file', 'list_dir', 'search']);
-    assert.equal(calls[0].provider.allow_fallbacks, false);
+    assert.equal(calls.length, 4, '부분 결과 뒤에 한 번만 범위를 제한해 재검증');
+    for (const call of calls) {
+      assert.deepEqual(call.tools.map((tool: any) => tool.function.name), ['read_file', 'list_dir', 'search']);
+      assert.equal(call.provider.allow_fallbacks, false);
+    }
+    await b.text('.panel', '제한된 보완 배정');
     const results = calls[1].messages.filter((message: any) => message.role === 'tool').map((message: any) => message.content);
     assert.equal(results.length, toolCalls.length);
     assert.match(results[0], /보존할 내용/);

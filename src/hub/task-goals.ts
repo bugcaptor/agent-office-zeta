@@ -9,29 +9,43 @@ export interface Completion {
   changedPaths?: string[];
   review?: 'lead' | 'user';
 }
+export interface GoalDecision {
+  action: 'success' | 'needs-work' | 'follow-up';
+  actor: Actor;
+  at: number;
+  reason: string;
+  leadRunId?: string;
+  evidenceMessage?: number;
+}
 export interface Goal {
   outcome: Outcome;
   runId?: string;
   reason?: string;
   review?: 'lead' | 'user';
   legacy?: true;
+  delegated?: { actor: 'browser' | 'cli'; at: number };
+  report?: 'structured' | 'plain';
+  claim?: Exclude<Outcome, 'integration'>;
+  decision?: GoalDecision;
 }
+export const LEGACY_BATCH_LIMIT = 40;
 export interface Retry { count: number; nextAt?: number; reason: string; exhausted?: true }
 interface QueueState {
   held?: { actor: Actor; reason: string; at: number };
   retry?: Retry;
   followup?: Actor;
   hostRun?: string;
+  leadFollowup?: 'read-only' | 'scoped';
 }
 export const RETRY_DELAYS = [2_000, 8_000];
 
 export function completion(input: unknown, paths: string[] | undefined): Completion {
-  if (input === undefined) return {};
+  if (input === undefined) return { review: 'lead' };
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some((k) => k !== 'review' && k !== 'changedPaths')) throw new HttpError(400, 'completion에는 review 또는 changedPaths를 지정하세요');
   const { review, changedPaths } = input as Completion;
   if (review !== undefined && review !== 'lead' && review !== 'user') throw new HttpError(400, 'completion.review는 lead 또는 user입니다');
   if (changedPaths !== undefined && (!Array.isArray(changedPaths) || !changedPaths.length || changedPaths.length > 40 || changedPaths.some((p) => typeof p !== 'string' || !paths?.includes(p)))) throw new HttpError(400, 'completion.changedPaths에는 Worktree 수정 범위에 등록한 정확한 파일 경로를 지정하세요');
-  return { review, ...(changedPaths ? { changedPaths: [...new Set(changedPaths)] } : {}) };
+  return { review: review ?? (changedPaths ? undefined : 'lead'), ...(changedPaths ? { changedPaths: [...new Set(changedPaths)] } : {}) };
 }
 
 /** A claim, never an authorization. Other keys (including approvals/evidence) are rejected. */
@@ -58,7 +72,14 @@ export class TaskGoals {
     const row = this.row(id, kind);
     if (row) this.store.update('task_log', { id: row.id }, { body: JSON.stringify(value) }); else this.add(id, kind, value);
   }
-  policy(id: number): Completion { return this.read(id, 'completion') ?? {}; }
+  policy(id: number): Completion {
+    const saved = this.read<Completion>(id, 'completion');
+    return saved?.review || saved?.changedPaths?.length ? saved : { review: 'lead' };
+  }
+  revision(id: number): number { return this.row(id, 'goal')?.id ?? 0; }
+  leadFollowedUp(id: number): boolean {
+    return !!this.store.one(`SELECT 1 FROM task_log WHERE task_id=? AND kind='goal' AND json_extract(body,'$.decision.action')='follow-up' LIMIT 1`, id);
+  }
   setPolicy(id: number, value: Completion) { this.add(id, 'completion', value); }
   state(id: number): QueueState { return this.read(id, 'queue-state') ?? {}; }
   save(id: number, value: QueueState) { this.replace(id, 'queue-state', value); }

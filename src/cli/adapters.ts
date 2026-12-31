@@ -89,7 +89,7 @@ const claude: Adapter = {
         }
         return out;
       },
-      result: () => ({ text: spec.mode === 'work' ? final ?? text.trim() : final || text.trim(), error, done, ...(quotaRejected && (error || !final?.trim()) ? { failure: 'subscription' } : {}), ...(permissionDenials.length ? { permissionDenials } : {}) }),
+      result: () => ({ text: spec.mode !== 'image' ? final ?? '' : final || text.trim(), error, done, ...(quotaRejected && (error || !final?.trim()) ? { failure: 'subscription' } : {}), ...(permissionDenials.length ? { permissionDenials } : {}) }),
     };
   },
 };
@@ -122,7 +122,7 @@ const codex: Adapter = {
         } else if (m.type === 'item.completed' && m.item?.type === 'agent_message') {
           last = m.item.text; const delta = (text ? '\n\n' : '') + last; text += delta; out.push({ t: 'text', delta });
         } else if (m.type === 'item.started' && m.item && !['agent_message', 'reasoning'].includes(m.item.type)) {
-          if (spec.mode === 'work') last = '';
+          if (spec.mode !== 'image') last = '';
           if (m.item.type !== 'tool_call') out.push({ t: 'tool', name: m.item.type, detail: clip(m.item.command ?? m.item.query ?? m.item.tool ?? '', 200) });
         } else if (m.type === 'item.completed' && m.item?.type === 'file_change') {
           out.push({ t: 'tool', name: 'file_change', detail: clip((m.item.changes ?? []).map((c: any) => c.path).join(', '), 200) });
@@ -169,7 +169,7 @@ const pi: Adapter = {
         if (m.type === 'message_update' && m.assistantMessageEvent?.type === 'text_delta') {
           text += m.assistantMessageEvent.delta; out.push({ t: 'text', delta: m.assistantMessageEvent.delta });
         } else if (m.type === 'tool_execution_start') {
-          if (spec.mode === 'work') last = '';
+          if (spec.mode !== 'image') last = '';
           out.push({ t: 'tool', name: m.toolName, detail: toolDetail(m.args) });
         } else if (m.type === 'message_end' && a?.role === 'assistant') {
           const u = a.usage ?? {};
@@ -186,7 +186,7 @@ const pi: Adapter = {
           out.push({ t: 'usage-part', at: Date.now(), model, tokens: observed ? tokens : null, costUsd });
           context = u.totalTokens || context;
           const answer = (a.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('');
-          last = spec.mode === 'work' ? answer : answer || last;
+          last = spec.mode !== 'image' ? answer : answer || last;
           error = a.stopReason === 'error' || a.stopReason === 'aborted' ? a.errorMessage ?? a.stopReason : undefined;
           if (text && !text.endsWith('\n\n')) { text += '\n\n'; out.push({ t: 'text', delta: '\n\n' }); }
         } else if (m.type === 'agent_end') {
@@ -195,7 +195,7 @@ const pi: Adapter = {
         }
         return out;
       },
-      result: () => ({ text: spec.mode === 'work' ? last : last || text.trim(), error, done }),
+      result: () => ({ text: spec.mode !== 'image' ? last : last || text.trim(), error, done }),
     };
   },
 };
@@ -252,7 +252,7 @@ const agy: Adapter = {
         }
         return out;
       },
-      result: () => ({ text: (spec.mode === 'work' ? last : last || text).trim(), error, done }),
+      result: () => ({ text: (spec.mode !== 'image' ? last : last || text).trim(), error, done }),
     };
   },
 };

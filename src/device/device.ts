@@ -384,7 +384,7 @@ export class Device {
     }
     if (isApi(backendId(spec.backend))) {
       const r = await runApi(spec, current(), run.abort.signal, (e) => this.emit(spec.runId, run, e), spec.scopedEdit ? current : undefined);
-      return { t: 'end', ok: !run.stopped && !r.error, text: r.text, terminalText: spec.mode === 'work' ? true : undefined, error: run.stopped ? '중단됨' : r.error, failure: r.failure };
+      return { t: 'end', ok: !run.stopped && !r.error, text: r.text, terminalText: true, error: run.stopped ? '중단됨' : r.error, failure: r.failure };
     }
     const cli = spec.backend as Exclude<BackendId, 'openrouter'>;
     const adapter = ADAPTERS[cli];
@@ -475,14 +475,14 @@ export class Device {
       return { t: 'end', ok: !error, text: '', error };
     }
     const failure = skillError ?? r.error ?? (r.failure === 'subscription' ? '공급자 구독 한도에 도달했습니다' : undefined) ??
-      (r.done && ((!skillRun && spec.mode !== 'work') || code === 0) ? undefined : clip((skillRun ? '' : stderr.trim()) || `CLI가 코드 ${code}로 끝났습니다`, 1000));
+      (r.done && code === 0 ? undefined : clip((skillRun ? '' : stderr.trim()) || `CLI가 코드 ${code}로 끝났습니다`, 1000));
     const denied = r.permissionDenials ?? [];
     // 실패 결과에 거부가 같이 왔을 때도 세션 오류로 간주해 같은 지시를 자동 재실행하지 않는다.
     const blocked = !run.stopped && denied.length > 0;
     const error = run.stopped ? '중단됨' : blocked
       ? `도구 권한 거부 (복구 확인 안 됨): ${[...new Set(denied.map((d) => d.tool))].join(', ')}${failure ? ` — ${failure}` : ''}` : failure;
     if (error && !run.stopped) log(`run ${spec.runId} ${cli} 실패:`, error);
-    return { t: 'end', ok: !error, text: r.text, terminalText: spec.mode === 'work' ? true : undefined, error, failure: blocked ? 'permission' : r.failure, ...(blocked ? { blocked } : {}), ...(r.permissionDenials ? { permissionDenials: r.permissionDenials } : {}) };
+    return { t: 'end', ok: !error, text: r.text, terminalText: true, error, failure: blocked ? 'permission' : r.failure, ...(blocked ? { blocked } : {}), ...(r.permissionDenials ? { permissionDenials: r.permissionDenials } : {}) };
   }
 
   stop(runId: string): null {

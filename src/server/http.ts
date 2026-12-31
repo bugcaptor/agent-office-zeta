@@ -535,7 +535,7 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id), lastExecution = lastTaskExecution(run);
-      return { task: { ...t, ...c.taskMode(t), queuePosition: t.status === 'queued' ? engine.taskQueue.list(t.project_id).find((entry) => entry.id === t.id)?.queuePosition : undefined, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only','dispatch-chain','goal','completion','queue-state','queue-inbox') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
+      return { task: { ...t, ...c.taskMode(t), canConfirmGoal: engine.canConfirmGoal(t), queuePosition: t.status === 'queued' ? engine.taskQueue.list(t.project_id).find((entry) => entry.id === t.id)?.queuePosition : undefined, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only','dispatch-chain','goal','completion','queue-state','queue-inbox') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
@@ -544,6 +544,13 @@ export class HttpHub {
     on('POST', '/tasks/:id/run', async (req, [tid]) => { person(req); const { revision } = await json(req, 1024); return engine.runTask(task(tid), revision); });
     // 실행 설정, 전환 허용, worktree 정책과 통합은 사용자 제어 경로에서만 받는다.
     const person = (req: IncomingMessage): void => { if (req.headers['x-aoz-run']) throw new HttpError(403, '작업 세션은 할 수 없습니다'); };
+    on('GET', '/projects/:id/legacy-reviews', (_req, [pid]) => engine.legacyReviews(this.project(pid).id));
+    on('POST', '/projects/:id/legacy-reviews', async (req, [pid]) => {
+      person(req);
+      const b = await json(req, 4096);
+      engine.fallback.verify(b?.pin);
+      return engine.delegateLegacyReviews(this.project(pid).id, b?.tasks, 'browser');
+    });
     on('GET', '/task-queue', () => engine.goals.pause());
     on('PUT', '/task-queue', async (req) => {
       person(req);

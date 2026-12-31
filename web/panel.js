@@ -24,6 +24,7 @@ function TaskMachine({ task, devices }) {
 const dot = (t) => `dot ${t.held || t.hold ? 'held' : t.goal?.outcome === 'review' || t.goal?.outcome === 'partial' ? 'blocked' : t.status}`;
 const outcome = { success: '완료', review: '확인 필요', partial: '부분 완료', failed: '실패', stopped: '중단', integration: 'Worktree 통합 대기', running: '진행 중', queued: '대기', missing: '없음' };
 const worktreeBlocking = (t) => t.status === 'blocked' && t.worktree && (t.goal?.outcome === 'integration' || (t.goal?.legacy && t.worktree.canIntegrate));
+const reviewer = { lead: '총괄', user: '사용자' };
 const taskPhase = (t) => worktreeBlocking(t) ? `${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}` :
   t.status === 'queued' && t.held ? '보류' : t.status === 'queued' && t.retry?.nextAt > Date.now() ? '재시도 대기' : outcome[t.goal?.outcome] ?? taskStatus(t);
 const retryNote = (r) => r && `자동 재시도 ${r.count}회${r.exhausted ? ' · 한도 초과' : r.nextAt ? ` · 다음 ${new Date(r.nextAt).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit', second: '2-digit' })}` : ''}`;
@@ -46,12 +47,28 @@ function HoldNote({ task: t }) {
     ${t.choices && html`<${SwitchCard} task=${t} />`}</section>`;
 }
 
+function LegacyReviews({ pid }) {
+  const [open, toggle] = useState(false), [ids, select] = useState([]), [pin, setPin] = useState(''), [busy, run] = useBusy();
+  const path = `/projects/${pid}/legacy-reviews`;
+  const { data, error, reload } = useData(open ? path : null, (e) => e.type === 'task' && e.projectId === pid);
+  const chosen = (data ?? []).filter((x) => ids.includes(x.id)).map((x) => x.id);
+  return html`<section class="pad stack"><button type="button" aria-expanded=${open} onClick=${() => { toggle(!open); select([]); setPin(''); }}>과거 결과 검토 위임</button>
+    ${open && (error ? html`<p class="bad-text">${error}</p>` : !data ? html`<p class="dim">불러오는 중</p>` : !data.length ? html`<p class="dim">위임 가능한 과거 결과가 없습니다.</p>` : html`<form class="stack" onSubmit=${async (e) => {
+      e.preventDefault();
+      if (await run(() => api('POST', path, { tasks: chosen, pin }), '검토만 위임했습니다. 총괄이 결과마다 판단합니다.')) { select([]); setPin(''); reload(); }
+    }}><p class="dim">목표 기록이 없던 과거 작업만 선택할 수 있습니다. 위임은 성공, 권한 변경 또는 통합 승인이 아닙니다.</p>
+      ${data.map((x) => html`<label key=${x.id}><input type="checkbox" checked=${chosen.includes(x.id)} disabled=${busy} onChange=${(e) => select((all) => e.target.checked ? [...all, x.id] : all.filter((id) => id !== x.id))} /> #${x.id} ${x.title}</label>`)}
+      <${Field} label="검토 위임 승인 암호"><input type="password" autocomplete="off" required value=${pin} onInput=${(e) => setPin(e.target.value)} /><//>
+      <button disabled=${busy || !chosen.length || !pin}>선택한 결과를 총괄에 위임</button></form>`)}
+  </section>`;
+}
+
 function TaskList({ pid, view, state }) {
   const now = useNow(60_000), pending = [], ended = [];
   // 서버가 정한 실행·대기 순서를 유지하고, 종료 이력 앞에만 구분선을 둔다. blocked는 대기열도 종료 이력도 아니다.
   for (const t of view.tasks) (['done', 'failed', 'expired', 'stopped'].includes(t.status) && t.goal?.outcome !== 'review' ? ended : pending).push(t);
   const divider = pending.length ? ended[0]?.id : undefined;
-  return html`<${Pane} id=${`${pid}/tasks`}><${QueuePause} />${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${[...pending, ...ended].map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id} class=${t.id === divider ? 'task-divider' : undefined}><${Link} to=${`/p/${pid}/tasks/${t.id}`} class=${t.status === 'done' || t.status === 'stopped' ? 'task-muted' : undefined}><${Portrait} who=${who} /><div><b>${t.title}</b>
+  return html`<${Pane} id=${`${pid}/tasks`}><${QueuePause} /><${LegacyReviews} pid=${pid} />${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${[...pending, ...ended].map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id} class=${t.id === divider ? 'task-divider' : undefined}><${Link} to=${`/p/${pid}/tasks/${t.id}`} class=${t.status === 'done' || t.status === 'stopped' ? 'task-muted' : undefined}><${Portrait} who=${who} /><div><b>${t.title}</b>
     <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${t.status === 'expired' ? '만료' : taskPhase(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 (실행 검토) · 작업 #${t.id}</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small>
     ${(t.queueWait || t.goal?.reason) && html`<small>${t.queueWait ?? t.goal.reason}</small>`}${t.retry && html`<small>${retryNote(t.retry)}</small>`}
     ${t.readOnly && html`<small>읽기 전용 조사${t.readOnlyWaiting ? ` · ${t.readOnlyWaiting}` : ''}</small>`}
@@ -63,19 +80,21 @@ function QueueDetails({ task: t, pid, tasks, reload }) {
   const post = async (op, body) => { if (await run(() => api('POST', `/tasks/${t.id}/${op}`, body))) { reload(); return true; } };
   const anchors = tasks.filter((q) => q.status === 'queued' && q.id !== t.id && q.device_id === t.device_id && q.folder_id === t.folder_id);
   const relative = move === 'before' || move === 'after', anchorId = Number(anchor);
-  const canConfirm = t.goal?.review && t.goal.runId && !t.next_prompt && (!t.goal.legacy || !t.worktree?.requested || t.worktree.status === 'integrated');
+  const canConfirm = t.canConfirmGoal;
   return html`<section class="stack" aria-label="작업 대기열 정보">
     ${t.queueWait && html`<p><b>대기 사유:</b> ${t.queueWait}</p>`}${t.held && t.status !== 'queued' && html`<p>다음 배정 보류: ${t.held.reason}</p>`}
     ${t.goal?.reason && html`<p><b>목표 결과:</b> ${t.goal.reason}</p>`}${t.retry && html`<p>${retryNote(t.retry)} · ${t.retry.reason}</p>`}
     ${t.dependencies?.length > 0 && html`<div><b>선행 작업</b><ul>${t.dependencies.map((d) => html`<li key=${d.id}><${Link} to=${`/p/${pid}/tasks/${d.id}`}>#${d.id}<//> · ${outcome[d.status] ?? d.status}${d.ok ? '' : ' (아직 충족하지 않음)'}</li>`)}</ul></div>`}
-    ${t.completion?.review && html`<p>완료 조건: ${t.completion.review === 'user' ? '사용자' : '총괄 또는 사용자'} 확인</p>`}
+    ${t.goal?.review && html`<p>검토 담당: ${reviewer[t.goal.review]}${t.goal.delegated ? ' (사용자가 위임한 과거 결과)' : ''}</p>`}
+    ${t.completion?.review && !t.goal?.legacy && html`<p>완료 조건: ${reviewer[t.completion.review]} 검토</p>`}
+    ${t.goal?.decision && html`<p><b>판정 근거:</b> ${t.goal.decision.reason} <small>(${when(t.goal.decision.at)})</small></p>`}
     ${t.completion?.changedPaths && html`<p>커밋 필수 변경: ${t.completion.changedPaths.join(', ')}</p>`}
     ${t.status === 'queued' && html`<form class="buttons" onSubmit=${(e) => { e.preventDefault(); post('move', { [move]: relative ? anchorId : true }); }}>
       <small>기기·폴더 대기열 ${t.queuePosition}번</small><select aria-label="대기열 이동 위치" value=${move} onChange=${(e) => setMove(e.target.value)}><option value="first">맨 앞으로</option><option value="last">맨 뒤로</option><option value="before">작업 앞으로</option><option value="after">작업 뒤로</option></select>
       ${relative && html`<select aria-label="대기열 이동 기준 작업" value=${anchor} onChange=${(e) => setAnchor(e.target.value)}><option value="">기준 작업 선택</option>${anchors.map((a) => html`<option key=${a.id} value=${a.id}>#${a.id} ${a.title}</option>`)}</select>`}<button disabled=${busy || (relative ? !anchors.some((q) => q.id === anchorId) : !anchors.length)}>대기열 이동</button></form>`}
     ${(t.held || ['queued', 'running'].includes(t.status)) && html`<div class="buttons"><button type="button" disabled=${busy} onClick=${() => post(t.held ? 'resume' : 'hold', {})}>${t.held ? '작업 보류 해제' : '작업 보류'}</button></div>`}
     ${canConfirm && html`<form class="stack" onSubmit=${async (e) => { e.preventDefault(); if (await post('confirm', { run: t.goal.runId, pin })) setPin(''); }}>
-      <${Field} label="완료 확인 승인 암호" hint="이 실행의 실제 목표 달성을 확인한 경우에만 승인하세요. Worktree 통합은 별도입니다."><input type="password" required autocomplete="off" value=${pin} onInput=${(e) => setPin(e.target.value)} /><//><div class="buttons"><button disabled=${busy || !pin}>목표 달성 확인</button></div></form>`}
+      <${Field} label="완료 확인 승인 암호" hint=${t.goal.review === 'lead' ? '일반 결과는 총괄이 확인합니다. 직접 검토하여 대신 확인할 때만 입력하세요.' : '이 실행의 실제 목표 달성을 확인한 경우에만 입력하세요. Worktree 통합은 별도입니다.'}><input type="password" required autocomplete="off" value=${pin} onInput=${(e) => setPin(e.target.value)} /><//><div class="buttons"><button disabled=${busy || !pin}>목표 달성 확인</button></div></form>`}
   </section>`;
 }
 
