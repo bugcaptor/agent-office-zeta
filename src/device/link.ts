@@ -120,7 +120,7 @@ export class HubLink {
     const online = this.ws?.readyState === WebSocket.OPEN;
     if (this.calls) return '허브가 보낸 요청이 끝나기를 기다립니다.';
     if (this.device.undelivered(online)) return '끝난 작업의 결과를 허브가 받기를 기다립니다.';
-    if (online && this.held !== this.device.updates?.once?.holding) return '허브가 새 일을 보내지 않겠다고 답하기를 기다립니다. 오래 걸리면 허브의 AOZ를 먼저 업데이트하세요.';
+    if (online && this.held !== this.device.updates?.refusing) return '허브가 새 일을 보내지 않겠다고 답하기를 기다립니다. 오래 걸리면 허브의 AOZ를 먼저 업데이트하세요.';
     return null;
   }
 
@@ -169,7 +169,7 @@ export class HubLink {
       try { m = JSON.parse(String(data)); } catch { return; }
       if (m.t === 'replay') this.device.replay(m.runId, m.seq);
       if (m.t === 'held' && this.ws === ws) this.held = m.holding;
-      if (m.t !== 'call' || this.device.updates?.once?.held) return;
+      if (m.t !== 'call' || this.device.updates?.held) return;
       this.calls++;
       try { send({ t: 'result', n: m.n, value: (await this.device.call(m.method, m.params)) ?? null }); }
       catch (e) { send({ t: 'result', n: m.n, error: errorText(e), status: e instanceof HttpError ? e.status : 500 }); }

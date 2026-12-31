@@ -10,8 +10,8 @@ const changing = (p) => ['checking', 'preparing', 'restarting'].includes(p);
 export function Update({ d, here, linked }) {
   const u = d.update, git = u?.git, local = d.self && here;
   const signed = u?.managed && !git;
-  return html`<details class="update"><summary>현재 ${d.version ?? '알 수 없음'}${u?.latest && signed ? ` · 확인된 안정 ${u.latest.version}` : ''}${signed ? ` · ${u.phase === 'current' ? '새 안정 버전 없음' : describe(u.phase)}` : ''}${git?.latest ? ` · Git ${git.latest.version} (${git.latest.sha.slice(0, 12)})` : ''}${git ? ` · ${describe(git.phase)}` : ''}${u?.managed ? '' : ' · 관리형 업데이트 미지원'}</summary>
-    ${!u?.managed ? html`<div class="stack"><p class="dim">기존 체크아웃이나 로그인 서비스는 자동으로 변경하지 않습니다. 허브와 버전이 다르다고 새 공식 릴리스가 있는 것은 아닙니다. Git 자동 업데이트를 쓰려면 기기 소유자가 <code>aoz update --help</code>의 관리형 설치 전환 절차를 직접 따라야 합니다.</p></div>` : git ? html`<${GitUpdate} d=${d} local=${local} linked=${linked} />` : html`<${SignedUpdate} d=${d} local=${local} linked=${linked} />`}</details>`;
+  return html`<details class="update"><summary>현재 ${d.version ?? '알 수 없음'}${u?.latest && signed ? ` · 확인된 안정 ${u.latest.version}` : ''}${signed ? ` · ${u.phase === 'current' ? '새 안정 버전 없음' : describe(u.phase)}` : ''}${git?.latest ? ` · Git ${git.latest.version} (${git.latest.sha.slice(0, 12)})` : ''}${git ? ` · ${describe(git.phase)}` : ''}${u?.managed ? '' : u?.once ? ' · 대화로 업데이트' : ' · 자동 업데이트 없음'}</summary>
+    ${!u?.managed ? html`<div class="stack"><p class="dim">허브와 버전이 다르다고 새 공식 릴리스가 있는 것은 아닙니다. ${d.self ? '대화로 요청하는 업데이트의 기준 저장소는 설정의 데몬 업데이트에서 정합니다. ' : ''}주기적으로 확인하는 자동 업데이트를 쓰려면 기기 소유자가 <code>aoz update --help</code>의 관리형 설치 전환 절차를 직접 따라야 합니다.</p></div>` : git ? html`<${GitUpdate} d=${d} local=${local} linked=${linked} />` : html`<${SignedUpdate} d=${d} local=${local} linked=${linked} />`}</details>`;
 }
 
 function Status({ update: u }) {

@@ -18,6 +18,7 @@ import { gitDaemonHandoff } from './update/git-runtime.ts';
 import { DATA_EPOCH } from './update/release.ts';
 import { markOnceDrained, ONCE_MARKER, onceBoot } from './update/once.ts';
 import { OnceDaemon } from './update/once-daemon.ts';
+import { settleEnroll, UpdateSource } from './update/enroll.ts';
 import { dataDir, DEFAULT_PORT, errorText, log, VERSION, writeAtomic } from './util.ts';
 
 const HELP = `Agent Office Zeta ${VERSION}
@@ -127,6 +128,7 @@ async function serve(): Promise<void> {
   if (managed && !process.connected) throw new Error('업데이트 관리 프로그램과의 연결이 끊겼습니다');
   if (managedHome() !== managed) throw new Error('관리형 데이터는 등록된 업데이트 관리 프로그램으로만 열 수 있습니다');
   const once = onceBoot();
+  if (!once && !managed) await settleEnroll();
   if (!once && existsSync(join(dataDir(), ONCE_MARKER))) throw new Error('이 데이터는 등록된 일회성 업데이트 시작 명령(once-serve)으로 여세요');
   if (once && (managed || once.config.data !== dataDir() || once.config.port !== port || once.release.tip.version !== VERSION)) throw new Error('일회성 데몬 시작 설정이 맞지 않습니다');
   const git = managed && gitSha(process.env.AOZ_UPDATE_GIT_SHA);
@@ -194,6 +196,8 @@ async function serve(): Promise<void> {
       process.exit(0);
     }, device.busy() ? 1500 : 0);
   };
+  updates.source = new UpdateSource({ entry, port, boot: once, managed }, { blocker: () => blocker(false),
+    suspend: () => engine.suspendAssignments(), resume: () => engine.resumeAssignments(), hold: (on) => { updates.held = on; }, close, changed: () => device.onChange() });
   const stop = (): void => close();
   process.on('SIGINT', stop); process.on('SIGTERM', stop); process.on('SIGHUP', stop);
   if (once) updates.once = new OnceDaemon(once, { blocker: () => blocker(false), suspend: () => engine.suspendAssignments(),
@@ -283,6 +287,7 @@ async function runUpdate(args: string[]): Promise<void> {
   }
   if (action === 'once-info' && rest.length === 1) return print((await import('./update/once.ts')).onceInfo(rest[0]));
   if (action === 'once-recover' && rest.length === 1) return print(await (await import('./update/once.ts')).recoverOnce(rest[0]));
+  if (action === 'once-enroll' && rest.length === 1) return (await import('./update/enroll.ts')).enrollWorker(rest[0]);
   if (action === 'once-worker' && rest.length >= 1 && rest.length <= 2) return (await import('./update/once.ts')).onceWorker(rest[0], rest[1]);
   if (action === 'git-init' && rest.length === 2) {
     const { provisionGit } = await import('./update/git-supervisor.ts');

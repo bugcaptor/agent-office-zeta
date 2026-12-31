@@ -95,7 +95,7 @@ export class HttpHub {
   private measuring = false;
   private requests = 0;
   private responses = 0;
-  inFlight(): boolean { return this.requests > 0 || this.responses > 0 || (!!this.p.device.updates?.once && (this.networkChecks > 0 || this.measuring || !!this.tls.busy)); }
+  inFlight(): boolean { return this.requests > 0 || this.responses > 0 || (!!this.p.device.updates && !this.p.device.updates.managed && (this.networkChecks > 0 || this.measuring || !!this.tls.busy)); }
   private timers: NodeJS.Timeout[] = [];
 
   constructor(parts: Parts, port: number) {
@@ -126,7 +126,7 @@ export class HttpHub {
     // Tailscale을 나중에 켜거나 LAN 주소가 바뀌어도 따라간다.
     this.timers.push(setInterval(() => {
       const once = this.p.device.updates?.once;
-      if (once?.held || once?.draining) return;
+      if (this.p.device.updates?.held || once?.draining) return;
       this.networkChecks++;
       void Promise.allSettled([this.tail.open && this.follow(), this.followLan()]).finally(() => { this.networkChecks--; });
     }, 30_000));
@@ -298,9 +298,9 @@ export class HttpHub {
       if ((updates?.managed || updates?.once) && method === 'GET' && url.pathname === '/api/update/health' && isLoopback(peer))
         return this.reply(res, updates.once?.health() ?? { pid: process.pid, version: VERSION, sha: process.env.AOZ_UPDATE_GIT_SHA, ready: updates.healthReady && updates.held });
       if (updates?.held) throw new HttpError(503, '데몬이 시작 또는 재시작 중입니다');
-      if ((updates?.managed || updates?.once) && (url.pathname.startsWith('/api/') || url.pathname === '/pair')) {
+      if (updates && (url.pathname.startsWith('/api/') || url.pathname === '/pair')) {
         this.requests++; counted = true;
-        if (updates.once && url.pathname !== '/api/events') {
+        if (!updates.managed && url.pathname !== '/api/events') {
           this.responses++;
           const settled = (): void => { res.off('finish', settled); res.off('close', settled); this.responses--; };
           res.once('finish', settled); res.once('close', settled);
@@ -607,6 +607,17 @@ export class HttpHub {
         throw new HttpError(403, '업데이트는 기기의 localhost에서 관리자가 승인해야 합니다');
       return device.updates?.request(b);
     });
+    // 업데이트의 기준 저장소. 여기서 정한 저장소의 코드가 이 컴퓨터에서 돌므로 바꾸는 일은 이 컴퓨터의 화면에서만 한다.
+    const source = () => { const s = device.updates?.source; if (!s) throw new HttpError(409, '이 데몬에서는 쓸 수 없습니다'); return s; };
+    const owner = (req: IncomingMessage): void => { person(req); if (!isLoopback(req.socket.remoteAddress ?? '')) throw new HttpError(403, '이 컴퓨터의 localhost 화면에서만 바꿀 수 있습니다'); };
+    on('GET', '/daemon-update', () => source().read());
+    on('POST', '/daemon-update/check', async (req) => {
+      const b = await json(req, 8192);
+      if (b.source !== undefined || b.branch !== undefined) owner(req); else person(req);
+      return source().check(b.source, b.branch);
+    });
+    on('PUT', '/daemon-update', async (req) => { owner(req); const b = await json(req, 8192); return source().set(b.source, b.branch, b.sha); });
+    on('POST', '/daemon-update/cancel', (req) => { owner(req); return source().cancel(); });
     on('POST', '/devices/:id/update-check', async (req, [did]) => {
       const b = await json(req, 256);
       if (Array.isArray(b) || Object.keys(b).length) throw new HttpError(400, '기기 업데이트 확인은 인자를 받지 않습니다');
@@ -648,7 +659,7 @@ export class HttpHub {
     on('POST', '/pair-code', () => ({ ...devices.newCode(), hubs: this.hubs() }));
     on('POST', '/link', async (req) => {
       const b = await json(req);
-      if (device.updates?.once?.draining) throw new HttpError(409, '일회성 업데이트가 끝난 뒤 허브를 연결하세요');
+      if (device.updates?.once?.draining || device.updates?.source?.busy) throw new HttpError(409, '일회성 업데이트가 끝난 뒤 허브를 연결하세요');
       await link.pair(String(b.url ?? '').trim(), String(b.code ?? '')); saveConfig({ setup: true }); return link.status();
     });
     on('DELETE', '/link', () => { link.unlink(); return link.status(); });

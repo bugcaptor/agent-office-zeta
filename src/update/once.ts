@@ -375,3 +375,23 @@ export async function initOnce(path: string, source: string, branch: string, sha
     if (guardLock) await unlockPort(guardLock);
   }
 }
+
+export function onceDataOK(data: string): void { supported(); dataOK({ data } as Config); }
+export function onceSource(root: string): { source: string; remote: string; branch: string } {
+  const { source, remote, branch } = installation(root).config.source;
+  return { source, remote, branch: branch! };
+}
+/** 로컬 관리자가 새 기준을 승인했다. 지금 실행 중인 커밋을 담고 있는 브랜치로만 바꾼다. */
+export async function changeOnceSource(path: string, source: string, branch: string, sha: string): Promise<void> {
+  const { root, config } = installation(path), lock = await guard(config), dir = work(root, nonce());
+  try {
+    const s = onceState(root), pin = await resolveGitSource(source, branch);
+    if (!s.active || s.attempt) throw new HttpError(409, '업데이트가 끝난 뒤에 바꾸세요');
+    const git = new GitRepository(dir), tip = await git.check(pin), old = s.active.tip;
+    if (tip.sha !== sha) throw new HttpError(409, '확인한 뒤에 브랜치가 바뀌었습니다. 다시 확인하세요');
+    if (compare(tip.version, old.version) < 0 || (tip.sha !== old.sha && !await git.isAncestor(old.sha, tip.sha)))
+      throw new HttpError(409, '이 브랜치에는 지금 실행 중인 커밋이 들어 있지 않습니다');
+    durable(join(root, 'install.json'), { ...config, source: pin });
+    save(root, { ...s, active: { ...s.active, tip: { ...old, branch: tip.branch } }, anchor: tip });
+  } finally { removeTree(dir); await unlockPort(lock); }
+}

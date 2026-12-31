@@ -2,6 +2,7 @@ import { HttpError, VERSION } from '../util.ts';
 import type { Release } from './release.ts';
 import type { OnceView } from './once.ts';
 import type { OnceDaemon } from './once-daemon.ts';
+import type { UpdateSource } from './enroll.ts';
 
 export type Phase = 'unsupported' | 'unchecked' | 'no-release' | 'current' | 'available' | 'waiting' | 'preparing' | 'restarting' | 'updated' | 'rolled-back' | 'error';
 export type GitMode = 'manual' | 'notify' | 'idle';
@@ -53,7 +54,10 @@ export class DaemonUpdates {
   readonly managed = supervised();
   view = unsupported();
   once?: OnceDaemon;
+  source?: UpdateSource;
   get currentView(): UpdateView { return this.once ? { ...this.view, phase: 'current', detail: null, once: this.once.view } : this.view; }
+  /** Set while this device refuses new work for a one-shot update or its registration. */
+  get refusing(): number | undefined { return this.once?.holding ?? this.source?.holding; }
   // Trial children do not admit work before the active version has been committed.
   private holding = this.managed;
   get held(): boolean { return this.once?.held ?? this.holding; }
