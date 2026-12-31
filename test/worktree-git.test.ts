@@ -106,6 +106,26 @@ test('worktree.integrate lands independent same-base changes sequentially, remov
   await assert.rejects(worktrees.open('f', repo, b), /already finished/);
 });
 
+test('one repository can open eight independent worktrees requested concurrently', async (t) => {
+  const { repo, base, common, worktrees, spec } = fixture(t);
+  const jobs = Array.from({ length: 8 }, (_, i) => spec(`file-${i}.txt`));
+  const releases = jobs.map(({ key }) => worktrees.claim({ kind: 'worktree', path: repo, repo: common, key }));
+  try {
+    // Let every request settle before the temporary repository is removed, even on failure.
+    const results = await Promise.allSettled(jobs.map((job) => worktrees.open('f', repo, job)));
+    for (const [i, result] of results.entries()) {
+      if (result.status === 'rejected') throw result.reason;
+      const { key } = jobs[i], { running, path } = result.value;
+      assert.equal(running.status, 'running');
+      assert.equal(running.base, base);
+      assert.equal(path, join(repo, '.worktrees', key));
+      assert.equal(git(path, 'branch', '--show-current'), `aoz/${key}`);
+    }
+    assert.equal(git(repo, 'rev-parse', 'HEAD'), base);
+    assert.equal(git(repo, 'status', '--porcelain'), '');
+  } finally { for (const release of releases) release(); }
+});
+
 test('worktree.integrate preserves conflicting and changed-after-approval worker checkouts', async (t) => {
   const { repo, worktrees, spec } = fixture(t);
   const a = spec('a.txt'), z = spec('a.txt');

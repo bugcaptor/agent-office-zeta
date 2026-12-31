@@ -295,6 +295,7 @@ async function taskChanges(repo: Repo, journal: Journal, head: string): Promise<
 /** One process owns the device. These leases cover managed runs, not shell users or worker subprocesses. */
 export class DeviceWorktrees {
   private leases = new Set<Lease>();
+  private creations = new Map<string, Promise<void>>();
   readonly home: () => string;
   constructor(home: () => string) { this.home = home; }
 
@@ -309,6 +310,19 @@ export class DeviceWorktrees {
     const entry = { ...lease, path };
     this.leases.add(entry);
     return () => { this.leases.delete(entry); };
+  }
+
+  private async claimCreation(repo: Repo): Promise<() => void> {
+    // Git can enumerate another add's .git/worktrees entry before its commondir exists.
+    // Queue only new checkout creation in this repository, not worker execution.
+    const previous = this.creations.get(repo.common);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.creations.set(repo.common, promise);
+    await previous;
+    return () => {
+      resolve();
+      if (this.creations.get(repo.common) === promise) this.creations.delete(repo.common);
+    };
   }
 
   private storageHome(repo: Repo): string {
@@ -400,19 +414,22 @@ export class DeviceWorktrees {
       if (line(await git(existing.root, 'symbolic-ref', '--quiet', 'HEAD')) !== taskRef(spec.key)) throw new Error('The task worktree is no longer on its dedicated branch');
       await tree(existing, oid(line(await git(existing.root, 'rev-parse', '--verify', 'HEAD^{commit}'))));
     } else {
-      if (stat(path)) throw new Error('A checkout already occupies the worktree path; inspect it without removing it');
-      const { branch, head: base } = await snapshot(repo);
-      if (j && (j.phase !== 'creating' || j.branch !== branch || j.base !== base || stat(join(repo.common, 'worktrees', spec.key))))
-        throw new Error('An interrupted worktree operation requires manual recovery');
-      authorize?.();
-      await excludeWorktrees(repo);
-      authorize?.();
-      privateDir(worktreeRoot(repo));
-      if (!j) {
-        j = { ...spec, folderId, root: repo.root, branch, base, phase: 'creating' };
-        writeFileSync(file, JSON.stringify(j), { flag: 'wx', mode: 0o600 });
-      }
-      await git(repo.root, '-c', 'branch.autoSetupMerge=false', 'worktree', 'add', '-b', taskBranch(spec.key), '--', path, base);
+      const releaseCreation = await this.claimCreation(repo);
+      try {
+        if (stat(path)) throw new Error('A checkout already occupies the worktree path; inspect it without removing it');
+        const { branch, head: base } = await snapshot(repo);
+        if (j && (j.phase !== 'creating' || j.branch !== branch || j.base !== base || stat(join(repo.common, 'worktrees', spec.key))))
+          throw new Error('An interrupted worktree operation requires manual recovery');
+        authorize?.();
+        await excludeWorktrees(repo);
+        authorize?.();
+        privateDir(worktreeRoot(repo));
+        if (!j) {
+          j = { ...spec, folderId, root: repo.root, branch, base, phase: 'creating' };
+          writeFileSync(file, JSON.stringify(j), { flag: 'wx', mode: 0o600 });
+        }
+        await git(repo.root, '-c', 'branch.autoSetupMerge=false', 'worktree', 'add', '-b', taskBranch(spec.key), '--', path, base);
+      } finally { releaseCreation(); }
       j.gitDir = (await this.owned(repo, path)).gitDir;
       j.phase = 'owned';
     }
