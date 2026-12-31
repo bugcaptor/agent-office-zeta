@@ -25,11 +25,13 @@ export interface Folder extends FolderPermissions { id: string; name: string; pa
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null; image?: true }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
-export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; readOnlyTasks?: typeof READ_ONLY_PROTOCOL; skillCatalog?: 1; update?: UpdateView }
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; readOnlyTasks?: typeof READ_ONLY_PROTOCOL; skillCatalog?: 1; update?: UpdateView;
+  /** 업데이트하려고 새 일을 받지 않는 중. 허브는 알아들었다고 같은 값으로 답한다 */
+  holding?: number }
 
 const ROOT = resolve(import.meta.dirname, '../..');
 type Sink = (runId: string, seq: number, event: RunEvent) => void;
-interface Run { abort: AbortController; events: RunEvent[]; stopped: boolean; ended: boolean }
+interface Run { abort: AbortController; events: RunEvent[]; stopped: boolean; ended: boolean; endedAt?: number }
 
 /** 이 컴퓨터에서 CLI를 실행하고 폴더 목록을 관리한다. 허브가 이 컴퓨터든 다른 컴퓨터든 같다. */
 export class Device {
@@ -74,7 +76,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, readOnlyTasks: READ_ONLY_PROTOCOL, skillCatalog: 1, update: publicUpdate(this.updates?.currentView) ?? undefined };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, readOnlyTasks: READ_ONLY_PROTOCOL, skillCatalog: 1, update: publicUpdate(this.updates?.currentView) ?? undefined, holding: this.updates?.once?.holding };
   }
 
   async detect(): Promise<void> {
@@ -101,6 +103,10 @@ export class Device {
   async call(method: string, p: any): Promise<unknown> {
     switch (method) {
       case 'update.check': return this.updates?.request({ action: 'check' }); // fixed, read-only remote capability; never forwards inputs
+      // The hub vouches that its person asked. The source and branch were fixed on this device; the hub can only name the commit it expects.
+      case 'update.once':
+        if (!this.updates?.once) throw new HttpError(409, '이 기기에 일회성 업데이트 시작 경로가 설정되지 않았습니다');
+        return { ...await this.updates.once.schedule(p?.sha), detail: null };
       case 'run.start':
         if (p?.readOnly !== undefined && p.readOnly !== false) throw new HttpError(400, '읽기 전용 실행에는 run.startReadOnly가 필요합니다');
         return this.start(p);
@@ -281,7 +287,7 @@ export class Device {
     if (run.ended) return;
     if (event.t === 'usage' && event.at === undefined) event = { ...event, at: Date.now() };
     run.events.push(event);
-    if (event.t === 'end') run.ended = true;
+    if (event.t === 'end') { run.ended = true; run.endedAt = Date.now(); }
     this.onEvent(runId, run.events.length, event);
   }
 
@@ -474,6 +480,8 @@ export class Device {
   /** 돌고 있는 실행의 번호 */
   active(): string[] { return [...this.runs].filter(([, r]) => !r.ended).map(([k]) => k); }
   busy(): boolean { return this.integrations.size > 0 || [...this.runs.values()].some((r) => !r.ended); }
+  /** 허브가 아직 받았다고 하지 않은 결과가 있는지. 붙어 있는 허브가 1분 넘게 답하지 않으면 그 허브가 지운 실행이다. */
+  undelivered(online: boolean): boolean { return [...this.runs.values()].some((r) => r.ended && (!online || Date.now() - r.endedAt! < 60_000)); }
   stopAll(): void { for (const r of this.runs.values()) if (!r.ended) { r.stopped = true; r.abort.abort(); } }
 }
 

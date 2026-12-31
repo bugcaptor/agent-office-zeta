@@ -1,8 +1,8 @@
-import { fork, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomInt, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import type { Server } from 'node:net';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { errorText, HttpError } from '../util.ts';
 import { assertStoppedData, restoreData, snapshotData } from './backup.ts';
@@ -10,6 +10,7 @@ import { gitSha, MANAGED_MARKER } from './daemon.ts';
 import { stageGitRelease, verifiedGitRelease, type GitRelease } from './git-release.ts';
 import { gitSupported, lockPort, portOK, privateDir, unlockPort, wait } from './git-runtime.ts';
 import { GitRepository, resolveGitSource, type GitCandidate, type GitSource } from './git.ts';
+import { owned, patient, removeTree, WINDOWS, windowsPrivate } from './platform.ts';
 import { bounded, compare, durable, stable } from './release.ts';
 
 export const ONCE_MARKER = '.aoz-once-v1';
@@ -25,17 +26,19 @@ export const onceBoot = (): OnceBoot | undefined => (globalThis as Record<symbol
 const nonce = (): string => randomUUID().replaceAll('-', '');
 const idOK = (v: unknown): boolean => typeof v === 'string' && /^[a-f0-9]{32}$/.test(v);
 const pidOK = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 1 && v < 0x8000_0000;
-const read = <T>(file: string): T => JSON.parse(bounded(file, 32 * 1024).toString('utf8'));
+const read = <T>(file: string): T => JSON.parse(patient(() => bounded(file, 32 * 1024)).toString('utf8'));
 const journal = (root: string): string => join(root, 'state.json');
 const work = (root: string, id: string): string => join(root, 'work', id);
 const backup = (root: string, id: string): string => join(root, 'backups', id);
 const sameTip = (a: GitCandidate, b: GitCandidate): boolean => a.sha === b.sha && a.branch === b.branch && a.version === b.version;
 const tipOK = (tip: GitCandidate | null): boolean => tip === null || (gitSha(tip?.sha) && stable(tip.version) && typeof tip.branch === 'string');
 const releaseOK = (v: GitRelease | null): boolean => v === null || (!!v?.tip && tipOK(v.tip) && v.artifact?.version === v.tip.version && /^[a-f0-9]{64}$/.test(v.artifact.sha256));
-const within = (a: string, b: string): boolean => { const r = relative(a, b); return r === '' || (!r.startsWith(`..${sep}`) && r !== '..' && resolve(a, r) === b && !r.startsWith(sep)); };
+const within = (a: string, b: string): boolean => { const r = relative(a, b); return r === '' || (!r.startsWith(`..${sep}`) && r !== '..' && !isAbsolute(r)); };
+/** Unlike the managed Git supervisor, this path also runs on Windows, where a new process replaces the exited one. */
+const supported = (): void => { if (!WINDOWS) gitSupported(); };
 
-function installation(path: string): { root: string; config: Config } {
-  gitSupported();
+export function installation(path: string): { root: string; config: Config } {
+  supported();
   const root = realpathSync(resolve(path));
   privateDir(root);
   for (const name of ['backups', 'releases', 'work']) privateDir(join(root, name));
@@ -60,15 +63,21 @@ export function onceView(s: State): OnceView {
 }
 export function onceInfo(path: string): OnceView { return onceView(onceState(installation(path).root)); }
 const save = (root: string, state: State): void => durable(journal(root), state);
-const unlinked = (config: Config): void => {
-  if (existsSync(join(config.data, 'hub.json'))) throw new Error('다른 허브에 링크된 기기는 적용할 수 없습니다');
-};
-function dataOK(config: Config): void {
+function dataOK(config: Config, root?: string): void {
   const parent = lstatSync(dirname(config.data)), data = lstatSync(config.data);
-  if (realpathSync(config.data) !== config.data || !parent.isDirectory() || !data.isDirectory() || [parent, data].some((s) => s.uid !== process.getuid?.() || (s.mode & 0o022)) ||
+  if (realpathSync(config.data) !== config.data || !parent.isDirectory() || !data.isDirectory() || [parent, data].some((s) => !owned(s, 0o022)) ||
     existsSync(join(config.data, MANAGED_MARKER))) throw new Error('사용자 소유의 안전한 기존 비관리형 데이터와 부모 경로가 필요합니다');
+  windowsPrivate([dirname(config.data), config.data, ...(root ? [root] : [])]);
 }
 const guard = (c: Config): Promise<Server> => lockPort(c.guard).catch(() => { throw new HttpError(409, '이미 일회성 업데이트가 실행 중이거나 잠금 포트가 사용 중입니다'); });
+/** A port kept for years. Windows reserves changing blocks of its dynamic range (49152+), so stay below it there. */
+async function claimPort(): Promise<Server> {
+  for (let n = 0; WINDOWS && n < 50; n++) {
+    const lock = await lockPort(randomInt(20_000, 45_000)).catch(() => null);
+    if (lock) return lock;
+  }
+  return lockPort(0);
+}
 async function lease(c: Config): Promise<Server> {
   for (let n = 0; n < 100; n++) {
     const lock = await lockPort(c.lease).catch(() => null);
@@ -100,7 +109,7 @@ export async function onceServe(path: string): Promise<void> {
       const trial = attempt?.phase === 'trial' && !era(root, attempt, 'started') ? attempt : null;
       const release = attempt ? trial?.target : active;
       if (release) {
-        dataOK(config);
+        dataOK(config, root);
         if (active && read<string>(join(config.data, ONCE_MARKER)) !== root) throw new Error('이 시작 경로와 데이터의 일회성 업데이트 등록이 일치하지 않습니다');
         const entry = join(verifiedGitRelease(root, release), 'bin', 'aoz.mjs');
         if (trial) durable(join(work(root, trial.id), 'started.json'), process.pid);
@@ -126,7 +135,8 @@ function spawnEntry(config: Config, action: string, root: string, args: string[]
   const env: NodeJS.ProcessEnv = { ...process.env, AOZ_HOME: config.data };
   delete env.NODE_OPTIONS;
   delete env.AOZ_RUN;
-  return fork(config.entry, ['update', action, root, ...args], { env, execArgv: [], detached, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+  // From `root`: a working directory inside the data would keep Windows from replacing it.
+  return spawn(process.execPath, [config.entry, 'update', action, root, ...args], { cwd: root, env, detached, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
 }
 
 /** Only the authorized local daemon starts this process. It has its own process group
@@ -173,13 +183,24 @@ export async function recoverOnce(path: string): Promise<OnceView> {
   try {
     const id = onceState(root).attempt?.id;
     await undo(root, config, '중단된 일회성 업데이트를 정리했습니다.');
-    if (id) rmSync(work(root, id), { recursive: true, force: true });
+    if (id) removeTree(work(root, id));
     return onceInfo(root);
   } finally { await unlockPort(lock); }
 }
 
+const START_MS = WINDOWS ? 60_000 : 25_000; // looking for the installed CLIs takes longer there
+/** Take the registered service down, but never under a running update. */
+export async function stopOnce(root: string, config: Config, unregister: () => void): Promise<void> {
+  const lock = await guard(config);
+  try {
+    unregister();
+    const h = await health(config);
+    if (h && pidOK(h.pid) && h.pid === read<{ pid: number }>(join(config.data, 'daemon.json')).pid) process.kill(h.pid);
+  } finally { await unlockPort(lock); }
+}
+
 async function trialHealth(root: string, config: Config, a: Attempt, signal?: AbortSignal): Promise<void> {
-  const end = Date.now() + 25_000;
+  const end = Date.now() + START_MS;
   const target = a.target!.tip;
   do {
     cancelled(signal);
@@ -225,7 +246,6 @@ async function replace(root: string, config: Config, s: State, a: Attempt, signa
     while (era(root, a, 'drained') !== a.oldPid) {
       cancelled(signal);
       if (Date.now() >= end) throw new Error('진행 중인 작업 또는 요청이 30분 안에 정상 종료하지 않았습니다');
-      unlinked(config);
       try { process.kill(a.oldPid!, 0); }
       catch { if (era(root, a, 'drained') !== a.oldPid) throw new Error('기존 데몬의 정상 종료를 확인하지 못했습니다'); }
       await wait(150);
@@ -233,7 +253,7 @@ async function replace(root: string, config: Config, s: State, a: Attempt, signa
   }
   const lock = await lease(config), trial: Attempt = { ...a, phase: 'trial', target };
   try {
-    dataOK(config); unlinked(config);
+    dataOK(config);
     snapshotData(backup(root, a.id), config.data, config.serviceFile, 'drained');
     await recheck();
     save(root, { ...s, attempt: trial }); // before any candidate can open SQLite for writing
@@ -244,7 +264,8 @@ async function replace(root: string, config: Config, s: State, a: Attempt, signa
   try { await trialHealth(root, config, trial, signal); healthy = true; }
   finally {
     if (child) {
-      child.kill('SIGTERM');
+      // Windows has no signal to ask with. The trial also closes when its channel does (main.ts).
+      if (!WINDOWS) child.kill('SIGTERM'); else if (child.connected) child.disconnect();
       if (!await Promise.race([childExit!, wait(5000).then(() => false)])) {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         await childExit;
@@ -270,7 +291,7 @@ function signals(): { signal: AbortSignal; done: () => void } {
 async function checkAdmitted(root: string, config: Config, signal: AbortSignal): Promise<void> {
   const s = onceState(root), result = s.result, active = s.active;
   if (!result || !active || result.phase === 'error') return;
-  const end = Date.now() + 25_000;
+  const end = Date.now() + START_MS;
   while (!signal.aborted && Date.now() < end) {
     const h = await health(config);
     if (h?.ready && !h.held && h.sha === active.tip.sha && h.version === active.tip.version) {
@@ -292,7 +313,7 @@ async function perform(root: string, config: Config, s: State, a: Attempt, boots
       throw e;
     }
     if (!bootstrap) await checkAdmitted(root, config, stopping.signal);
-  } finally { stopping.done(); if (!onceState(root).attempt) rmSync(work(root, a.id), { recursive: true, force: true }); }
+  } finally { stopping.done(); if (!onceState(root).attempt) removeTree(work(root, a.id)); }
 }
 
 export async function onceWorker(path: string, sha?: string): Promise<void> {
@@ -305,7 +326,7 @@ export async function onceWorker(path: string, sha?: string): Promise<void> {
     const s = onceState(root);
     if (!s.active || s.attempt) throw new Error('먼저 설치 상태를 확인하고 필요한 경우 once-recover를 실행하세요');
     if (sha === s.active.tip.sha) throw new Error('이미 이 커밋을 실행 중입니다');
-    dataOK(config); unlinked(config);
+    dataOK(config, root);
     const running = await health(config);
     if (!running?.ready || running.held || running.sha !== s.active.tip.sha || !pidOK(running.pid) || read<{ pid: number }>(join(config.data, 'daemon.json')).pid !== running.pid)
       throw new Error('가동 중인 일회성 업데이트 지원 데몬을 확인하지 못했습니다');
@@ -322,7 +343,7 @@ export async function onceWorker(path: string, sha?: string): Promise<void> {
 
 /** First deployment only: administrator has stopped and disabled automatic restarts of legacy serve. */
 export async function initOnce(path: string, source: string, branch: string, sha: string, dataPath: string, port: number, entry: string, serviceFile?: string): Promise<OnceView> {
-  gitSupported();
+  supported();
   if (!gitSha(sha) || !branch || !portOK(port)) throw new Error('고정 브랜치, 확인한 Git 전체 SHA와 서비스 포트가 필요합니다');
   const pin = await resolveGitSource(source, branch), data = realpathSync(dataPath), abs = resolve(path), fixedEntry = realpathSync(entry);
   const root = join(realpathSync(dirname(abs)), basename(abs));
@@ -331,12 +352,13 @@ export async function initOnce(path: string, source: string, branch: string, sha
   const livePort = await lockPort(port).catch(() => { throw new Error('먼저 기존 서비스를 완전히 종료하세요'); });
   let guardLock: Server | undefined, leaseLock: Server | undefined;
   try {
-    guardLock = await lockPort(0); leaseLock = await lockPort(0);
+    guardLock = await claimPort(); leaseLock = await claimPort();
     const config: Config = { format: 1, data, entry: fixedEntry, port, guard: Number((guardLock.address() as { port: number }).port), lease: Number((leaseLock.address() as { port: number }).port), source: pin,
       ...(serviceFile ? { serviceFile: realpathSync(serviceFile) } : {}) };
-    dataOK(config); unlinked(config); assertStoppedData(config.data);
+    dataOK(config); assertStoppedData(config.data);
     if (existsSync(join(config.data, ONCE_MARKER))) throw new Error('이 데이터는 이미 일회성 업데이트 시작 경로에 등록되어 있습니다');
     mkdirSync(root, { mode: 0o700 });
+    windowsPrivate([], [root]);
     for (const part of ['backups', 'releases', 'work']) mkdirSync(join(root, part), { mode: 0o700 });
     const s: State = { active: null, anchor: null, attempt: null, result: null };
     const a: Attempt = { id: nonce(), phase: 'preparing', target: null, sha, oldPid: null };

@@ -4,30 +4,46 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { devNull, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifySnapshot } from '../src/update/backup.ts';
+import { removeTree, WINDOWS, windowsPrivate } from '../src/update/platform.ts';
 
 const REPO = fileURLToPath(new URL('../', import.meta.url));
 const delay = (ms: number): Promise<void> => new Promise((ok) => setTimeout(ok, ms));
 const quote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 const waitExit = (p: ChildProcess): Promise<number | null> => p.exitCode !== null || p.signalCode !== null ? Promise.resolve(p.exitCode) : new Promise((ok) => p.once('exit', ok));
 
+const options = { skip: !WINDOWS && (!process.getuid?.() || !['darwin', 'linux'].includes(process.platform)), timeout: WINDOWS ? 240_000 : 100_000 };
+
 // The actual daemon + detached updater run against a local bare Git repo and a local
-// mock of the launch service's keepalive. No service manager, npm network or AI is used.
-test('비관리형 일회성 업데이트: 최초 적용, 사용자 요청, 안전한 인계, 대기열 재개, 실패 복원', { skip: !process.getuid?.() || !['darwin', 'linux'].includes(process.platform), timeout: 100_000 }, async (t) => {
+// mock of the launch service's keepalive (on Windows the real keeper, but no login entry).
+// No service manager, npm network or AI is used.
+async function fixture(t: TestContext) {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'aoz-once-')));
   const author = join(tmp, 'repo'), remote = join(tmp, 'remote.git'), root = join(tmp, 'once'), home = join(tmp, 'data'), bin = join(tmp, 'bin');
   const definition = join(tmp, 'fixture.plist'), entry = join(REPO, 'bin/aoz.mjs'), released = join(tmp, 'release-live'), tx = join(tmp, 'trial-migrated');
-  const trigger = join(tmp, 'asked'), env: NodeJS.ProcessEnv = { HOME: tmp, AOZ_HOME: home, PATH: `${bin}:/usr/bin:/bin`, TMPDIR: tmp,
-    GIT_CONFIG_SYSTEM: devNull, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' };
+  // Other accounts may write to the Windows temporary directory; the updater refuses such parents.
+  windowsPrivate([], [tmp]);
+  const which = (name: string): string => execFileSync(WINDOWS ? 'where.exe' : 'which', [name], { encoding: 'utf8' }).split(/\r?\n/)[0].trim();
+  const system = process.env.SystemRoot ?? 'C:\\Windows', none = WINDOWS ? '/dev/null' : devNull;
+  const trigger = join(tmp, 'asked'), env: NodeJS.ProcessEnv = { HOME: tmp, AOZ_HOME: home, TMPDIR: tmp,
+    PATH: WINDOWS ? [bin, dirname(which('git')), join(system, 'System32')].join(delimiter) : `${bin}:/usr/bin:/bin`,
+    ...(WINDOWS ? { SystemRoot: system, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT, USERPROFILE: tmp, APPDATA: join(tmp, 'roaming'), LOCALAPPDATA: join(tmp, 'local'), TEMP: tmp, TMP: tmp } : {}),
+    GIT_CONFIG_SYSTEM: none, GIT_CONFIG_GLOBAL: none, GIT_CONFIG_NOSYSTEM: '1' };
   for (const d of [home, bin]) mkdirSync(d, { mode: 0o700 });
   writeFileSync(definition, 'fixture launch definition');
   function git(cwd: string, ...args: string[]): string { return execFileSync('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' }).trim(); }
-  symlinkSync(execFileSync('which', ['git'], { encoding: 'utf8' }).trim(), join(bin, 'git'));
+  if (!WINDOWS) symlinkSync(which('git'), join(bin, 'git'));
   function shim(name: string, code: string): void {
+    if (WINDOWS) {
+      const file = join(bin, 'node_modules', name, 'bin', `${name}-cli.js`); // where npm keeps its own
+      mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, code);
+      writeFileSync(join(bin, `${name}.cmd`), `@"${process.execPath}" "${file}" %*\r\n`);
+      return;
+    }
     const file = join(bin, `${name}.cjs`);
     writeFileSync(file, code);
     writeFileSync(join(bin, name), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(file)} "$@"\n`, { mode: 0o700 });
@@ -59,7 +75,7 @@ test('비관리형 일회성 업데이트: 최초 적용, 사용자 요청, 안�
         clearInterval(i); emit({type:'result',subtype:'success',result:answer,usage:{input_tokens:2,output_tokens:2}});
       } }, 30);
     });`);
-  for (const name of ['tailscale', 'codex', 'pi', 'agy', 'gh']) writeFileSync(join(bin, name), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  for (const name of ['tailscale', 'codex', 'pi', 'agy', 'gh']) writeFileSync(join(bin, WINDOWS ? `${name}.cmd` : name), WINDOWS ? '@exit /b 1\r\n' : '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   git(tmp, 'init', '--bare', '-b', 'stable', remote); git(tmp, 'init', '-b', 'stable', author);
   git(author, 'config', 'user.name', 'AOZ Test'); git(author, 'config', 'user.email', 'aoz@example.invalid');
   git(author, 'remote', 'add', 'origin', pathToFileURL(remote).href);
@@ -69,22 +85,32 @@ test('비관리형 일회성 업데이트: 최초 적용, 사용자 요청, 안�
     return git(author, 'rev-parse', 'HEAD');
   }
   const first = publish('baseline');
-  const sock = createServer();
-  await new Promise<void>((ok, no) => sock.once('error', no).listen(0, '127.0.0.1', ok));
-  const port = Number((sock.address() as { port: number }).port), portArgs = ['--port', String(port)];
-  await new Promise<void>((ok) => sock.close(() => ok()));
+  async function freePort(): Promise<number> {
+    const sock = createServer();
+    await new Promise<void>((ok, no) => sock.once('error', no).listen(0, '127.0.0.1', ok));
+    const free = Number((sock.address() as { port: number }).port);
+    await new Promise<void>((ok) => sock.close(() => ok()));
+    return free;
+  }
+  const port = await freePort(), portArgs = ['--port', String(port)];
   const url = `http://127.0.0.1:${port}`, logs: string[] = [], children = new Set<ChildProcess>();
-  function launch(...args: string[]): ChildProcess {
-    const p = spawn(process.execPath, [entry, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const launch = (...args: string[]): ChildProcess => launchWith({}, ...args);
+  function launchWith(extra: NodeJS.ProcessEnv, ...args: string[]): ChildProcess {
+    const p = spawn(process.execPath, [entry, ...args], { env: { ...env, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
     children.add(p); p.once('exit', () => children.delete(p));
     p.stdout!.on('data', (b) => logs.push(String(b))); p.stderr!.on('data', (b) => logs.push(String(b)));
     return p;
   }
   let keep = false;
+  const launchService = (): void => {
+    // The keeper restarts the daemon by itself; launchd is imitated here.
+    if (keep) launch('update', 'once-serve', root, ...(WINDOWS ? ['--keep'] : [])).once('exit', () => { setTimeout(launchService, 200); });
+  };
+  const startService = (): void => { keep = true; launchService(); };
   t.after(async () => {
     keep = false;
     await Promise.all([...children].map((p) => { p.kill('SIGTERM'); return waitExit(p); }));
-    rmSync(tmp, { recursive: true, force: true });
+    removeTree(tmp); // a CLI that outlived its daemon may still be closing
   });
   const cli = (...args: string[]) => {
     const p = spawnSync(process.execPath, [entry, 'update', ...args], { env, encoding: 'utf8', timeout: 35_000 });
@@ -98,8 +124,8 @@ test('비관리형 일회성 업데이트: 최초 적용, 사용자 요청, 안�
     const state = existsSync(join(root, 'state.json')) ? readFileSync(join(root, 'state.json'), 'utf8') : '';
     throw new Error(`${what}: ${error ?? '시간 초과'}\n${logs.join('').slice(-4000)}\n${state}`);
   }
-  async function api(path: string, body?: object, expected = 200): Promise<any> {
-    const r = await fetch(`${url}/api${path}`, { ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}), headers: { 'content-type': 'application/json', 'x-aoz': '1' }, signal: AbortSignal.timeout(3000) });
+  async function api(path: string, body?: object, expected = 200, base = url): Promise<any> {
+    const r = await fetch(`${base}/api${path}`, { ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}), headers: { 'content-type': 'application/json', 'x-aoz': '1' }, signal: AbortSignal.timeout(10_000) });
     const v = await r.json(); assert.equal(r.status, expected, JSON.stringify(v)); return v;
   }
   const control = (op: string, params: object = {}, code = 200, run?: string) => api('/control', { op, params, run }, code);
@@ -110,16 +136,20 @@ test('비관리형 일회성 업데이트: 최초 적용, 사용자 요청, 안�
   }
   const task = (id: number) => db(liveDB, (s) => s.prepare('SELECT status FROM tasks WHERE id=?').get(id)?.status);
   const health = () => api('/update/health');
+  return { tmp, author, remote, root, home, definition, entry, released, tx, trigger, first, port, portArgs, url, logs, git, publish, freePort, launch, launchWith, startService, cli, get, api, control, view, liveDB, db, task, health };
+}
+
+test('비관리형 일회성 업데이트: 최초 적용, 사용자 요청, 안전한 인계, 대기열 재개, 실패 복원', options, async (t) => {
+  const { author, remote, root, home, definition, released, tx, first, portArgs, url, git, publish, launch, startService, cli, get, api, control, view, liveDB, db, task, health } = await fixture(t);
   const legacy = launch('serve', ...portArgs), before = await get('legacy', () => api('/state'));
   const saved = await api('/projects', { name: 'work', backend: 'claude', device_id: before.devices[0].id });
-  legacy.kill('SIGTERM'); assert.equal(await waitExit(legacy), 0);
+  legacy.kill('SIGTERM'); assert.equal(await waitExit(legacy), WINDOWS ? null : 0); // Windows ends it at once
   const installed = cli('once-init', root, pathToFileURL(remote).href, '--branch', 'stable', '--commit', first, '--from-home', home, '--service-file', definition, ...portArgs);
   assert.equal(installed.currentSha, first); assert.equal(installed.phase, 'updated');
   assert.equal(readFileSync(join(root, 'backups', installed.id, 'service-config'), 'utf8'), 'fixture launch definition');
   assert(!existsSync(join(home, '.aoz-managed-v1')));
   assert.equal(await waitExit(launch('serve', ...portArgs)), 1);
-  const launchService = (): void => { if (keep) launch('update', 'once-serve', root).once('exit', () => { setTimeout(launchService, 200); }); };
-  keep = true; launchService();
+  startService();
   const initial = await get('stable launcher', () => api('/state'));
   assert.equal(initial.devices[0].id, before.devices[0].id);
   assert.equal((await api('/update')).once.currentSha, first);
@@ -229,7 +259,8 @@ test('비관리형 일회성 업데이트: 최초 적용, 사용자 요청, 안�
   await api('/state', undefined, 503).catch((e) => { // the trial may not have bound HTTP yet
     if (!(e instanceof TypeError)) throw e;
   });
-  const list = execFileSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' });
+  const list = WINDOWS ? execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process|ForEach-Object{"$($_.ProcessId) $($_.CommandLine)"}'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }) :
+    execFileSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' });
   const workers = list.trim().split('\n').filter((line) => line.trimEnd().endsWith(` update once-worker ${root} ${stalled}`));
   assert.equal(workers.length, 1);
   process.kill(Number(workers[0].trim().split(/\s+/)[0]), 'SIGKILL');
@@ -240,4 +271,56 @@ test('비관리형 일회성 업데이트: 최초 적용, 사용자 요청, 안�
   assert.equal((await view()).id, interrupted.id);
   assert(!existsSync(join(home, 'restore-me')));
   assert.deepEqual(runOrder(), [running, b, a, c, during, rollbackGate, backlog]);
+});
+
+test('연결된 기기의 일회성 업데이트: 허브가 새 일을 미루고, 하던 일의 결과를 받은 뒤 이어 간다', options, async (t) => {
+  const { tmp, author, remote, root, home, released, first, portArgs, publish, freePort, launch, launchWith, startService, cli, get, api, view } = await fixture(t);
+  const hubPort = await freePort(), hubURL = `http://127.0.0.1:${hubPort}`, hubHome = join(tmp, 'hub');
+  mkdirSync(hubHome, { mode: 0o700 });
+  launchWith({ AOZ_HOME: hubHome }, 'serve', '--port', String(hubPort));
+  const hub = (op: string, params: object = {}, code = 200) => api('/control', { op, params }, code, hubURL);
+  await get('hub', () => api('/state', undefined, 200, hubURL));
+  const legacy = launch('serve', ...portArgs);
+  await get('device', () => api('/state'));
+  const { code } = await api('/pair-code', {}, 200, hubURL);
+  await api('/link', { url: hubURL, code });
+  const remoteDevice = async () => (await api('/state', undefined, 200, hubURL)).devices.find((d: any) => !d.self);
+  const { id: device } = await get('linked', async () => { const d = await remoteDevice(); return d?.online && d; });
+  await hub('daemon update', { device, confirmed: true }, 409); // not registered on that device
+  legacy.kill('SIGTERM'); await waitExit(legacy);
+  cli('once-init', root, pathToFileURL(remote).href, '--branch', 'stable', '--commit', first, '--from-home', home, ...portArgs);
+  startService();
+  await get('relinked', async () => (await hub('daemon update-status', { device })).currentSha === first && (await remoteDevice()).online);
+
+  const folder = await hub('folder add', { path: author, name: 'fixture', access: 'full', device, confirmed: true });
+  const project = await hub('project create', { name: 'remote', backend: 'claude' });
+  await hub('project link', { project: project.id, folder: folder.id, label: 'fixture' });
+  const start = async (instructions: string) => (await hub('task start', { project: project.id, folder: 'fixture', title: 'fixture', instructions })).id as number;
+  const status = async (task: number) => (await hub('task show', { task })).status;
+  const running = await start('protect-live-run');
+  await get('remote task running', async () => await status(running) === 'running');
+  const second = (writeFileSync(join(author, 'web/once.txt'), 'next'), publish('fast forward'));
+  await hub('daemon update', { device }, 409); // unconfirmed
+  const asked = await hub('daemon update', { device, confirmed: true });
+  assert.match(asked.id, /^[a-f0-9]{32}$/);
+  const queued = await start('queued during the update');
+  await get('drain seen by the hub', async () => (await hub('daemon update-status', { device })).phase === 'draining');
+  assert.equal(await status(running), 'running'); assert.equal(await status(queued), 'queued');
+  writeFileSync(released, 'go');
+  await get('remote device promoted', async () => { const v = await hub('daemon update-status', { device }); return v.online && v.phase === 'updated' && v.currentSha === second && v.id === asked.id; }, 90_000);
+  // The result of the work that was running reached the hub before the device restarted.
+  assert.equal(await status(running), 'done');
+  await get('held work resumed', async () => await status(queued) === 'done');
+  assert.equal((await api('/state')).link.state, 'online');
+
+  // A refused update lets the hub assign work again without a reconnection.
+  const chat = await hub('project create', { name: 'chat there', backend: 'claude', device });
+  await hub('daemon update', { device, sha: first, confirmed: true });
+  const after = await start('asked during a refused update');
+  await api(`/projects/${chat.id}/messages`, { text: 'said during a refused update' }, 200, hubURL);
+  assert.equal(await status(after), 'queued');
+  assert.equal((await hub('session messages', { project: chat.id })).length, 1);
+  await get('refused', async () => (await view()).phase === 'error');
+  await get('work after a refused update', async () => await status(after) === 'done');
+  await get('chat after a refused update', async () => (await hub('session messages', { project: chat.id })).length > 1);
 });

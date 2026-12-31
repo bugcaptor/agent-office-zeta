@@ -114,6 +114,7 @@ export class Engine {
       if (r && (!(r.meta.worktree || r.meta.skillBound || r.meta.readOnlyEnforced || r.kind === 'image') || r.device_id === device)) this.onEvent(runId, seq, event);
     };
     devices.onOnline = (deviceId) => this.resume(deviceId);
+    devices.onAccept = () => { if (!this.paused) this.resumeAssignments(); };
   }
 
   private admitLocal: (() => void) | null = null;
@@ -254,7 +255,7 @@ export class Engine {
     const project = this.store.project(projectId);
     if (!project || project.archived || this.conversationRun(projectId)) return;
     const inputs = this.store.all<Message>('SELECT * FROM messages WHERE project_id=? AND state=0 ORDER BY id', projectId);
-    if (!inputs.length || !this.devices.online(project.device_id)) return;
+    if (!inputs.length || !this.devices.accepts(project.device_id)) return;
     // 답을 받지 못한 입력과 재촉하지 않는 소식은 다음 턴에 함께 싣는다. 0.4.0까지 실패한 말은 멈춘 것인지 알 수 없고 이미 지난 일이라 싣지 않는다.
     const late = this.store.all<Message>('SELECT * FROM messages WHERE project_id=? AND (state=3 OR (state=2 AND json_extract(meta,\'$.unanswered\') IS NOT NULL)) ORDER BY id', projectId), ids = [...late, ...inputs].map((m) => m.id);
 
@@ -494,7 +495,7 @@ export class Engine {
     if (this.paused) return;
     for (const p of this.store.all<Project>('SELECT * FROM projects WHERE archived=0')) {
       const s = this.store.session(p.id);
-      if (this.usable(p, s) && this.devices.online(p.device_id) && !this.conversationRun(p.id) && compactDue(this.state(p, s))) this.compact(p.id);
+      if (this.usable(p, s) && this.devices.accepts(p.device_id) && !this.conversationRun(p.id) && compactDue(this.state(p, s))) this.compact(p.id);
     }
   }
 
@@ -502,6 +503,7 @@ export class Engine {
     if (this.paused) throw new HttpError(409, '신규 실행 배정이 일시 중지되어 있습니다');
     const p = this.store.project(projectId), s = this.store.session(projectId);
     if (!p || !this.usable(p, s)) throw new HttpError(409, '정리할 대화가 없습니다');
+    if (this.devices.holding(p.device_id)) throw new HttpError(409, '대화 기기가 데몬을 업데이트하고 있습니다. 잠시 뒤 다시 시도하세요');
     if (this.conversationRun(projectId)) throw new HttpError(409, '답변 중에는 정리할 수 없습니다');
     this.launch(p, s, 'compact', COMPACT_REQUEST, p.backend === 'pi' ? s.seen.system : undefined, { through: s.last_message_id });
   }
@@ -802,7 +804,7 @@ export class Engine {
     const checking = new Set<string>();
     for (const { id: tid } of this.taskQueue.list(pid)) {
       const queued = this.store.task(tid);
-      if (queued?.status !== 'queued' || !queued.next_prompt || !this.devices.online(queued.device_id)) continue;
+      if (queued?.status !== 'queued' || !queued.next_prompt || !this.devices.accepts(queued.device_id)) continue;
       const device = this.devices.get(queued.device_id), access = device?.folders.find((f) => f.id === queued.folder_id)?.access;
       const skill = this.store.taskSkill(tid), readOnly = this.store.taskReadOnly(tid);
       if (readOnly) {

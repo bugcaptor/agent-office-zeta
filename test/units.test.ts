@@ -213,6 +213,9 @@ test('서비스 파일: 세 운영체제', () => {
   assert.match(once.text, /<array><string>[^<]*once[\\/]Agent Office Zeta<\/string><string>\/x\/aoz\.mjs<\/string><string>update<\/string><string>once-serve<\/string><string>\/srv\/once<\/string><\/array>/);
   assert.match(once.text, /<string>[^<]*once[\\/]daemon\.log<\/string>/, '복원하면서 바뀌는 데이터 폴더에 로그를 두지 않는다');
   assert.equal(once.file, mac.file);
+  const win = service('C:\\a b\\aoz.mjs', 7790, 'win32', 'C:\\once');
+  assert.match(win.text, /""C:\\a b\\aoz\.mjs"" ""update"" ""once-serve"" ""C:\\once"" ""--keep"" >> ""C:\\once[\\/]daemon\.log""/);
+  assert.match(win.blocked()!, /aoz install/);
 });
 
 const openssl = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', '-', '-out', '-', '-days', '2', '-subj', '/CN=localhost'], { encoding: 'utf8' });

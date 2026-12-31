@@ -77,6 +77,9 @@ export class HubLink {
   private timer: NodeJS.Timeout | null = null;
   private error: string | null = null;
   private other = false;
+  private calls = 0;
+  /** 허브가 새 일을 보내지 않겠다고 답한 보류. 연결이 바뀌면 다시 묻는다. */
+  private held: number | undefined;
   onChange: () => void = () => {};
 
   constructor(device: Device) {
@@ -111,6 +114,16 @@ export class HubLink {
     this.onChange();
   }
 
+  /** 이 기기의 데몬을 바꾸기 전에 허브 쪽에서 기다릴 일 */
+  blocker(): string | null {
+    if (!this.saved) return null;
+    const online = this.ws?.readyState === WebSocket.OPEN;
+    if (this.calls) return '허브가 보낸 요청이 끝나기를 기다립니다.';
+    if (this.device.undelivered(online)) return '끝난 작업의 결과를 허브가 받기를 기다립니다.';
+    if (online && this.held !== this.device.updates?.once?.holding) return '허브가 새 일을 보내지 않겠다고 답하기를 기다립니다. 오래 걸리면 허브의 AOZ를 먼저 업데이트하세요.';
+    return null;
+  }
+
   /** Validate saved startup inputs without connecting a trial to its upstream hub. */
   checkUpdateStartup(): void {
     if (!this.saved) return;
@@ -129,6 +142,7 @@ export class HubLink {
       ...(this.saved.ca ? { ca: this.saved.ca } : {}),
       headers: { authorization: `Bearer ${this.saved.token}`, 'x-aoz-device': this.device.id, 'x-aoz-protocol': String(PROTOCOL) }, handshakeTimeout: 10_000 });
     this.ws = ws;
+    this.held = undefined;
     let quiet: NodeJS.Timeout;
     const heard = (): void => { clearTimeout(quiet); quiet = setTimeout(() => ws.terminate(), 70_000); };
     const send = (m: unknown): void => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m)); };
@@ -154,9 +168,12 @@ export class HubLink {
       let m: any;
       try { m = JSON.parse(String(data)); } catch { return; }
       if (m.t === 'replay') this.device.replay(m.runId, m.seq);
-      if (m.t !== 'call') return;
+      if (m.t === 'held' && this.ws === ws) this.held = m.holding;
+      if (m.t !== 'call' || this.device.updates?.once?.held) return;
+      this.calls++;
       try { send({ t: 'result', n: m.n, value: (await this.device.call(m.method, m.params)) ?? null }); }
       catch (e) { send({ t: 'result', n: m.n, error: errorText(e), status: e instanceof HttpError ? e.status : 500 }); }
+      finally { this.calls--; }
     });
   }
 

@@ -7,6 +7,7 @@ interface Hooks {
   resume(): void;
   close(id?: string): void;
   activate(): void;
+  changed(): void;
 }
 
 /** Daemon side of the one-shot journal. Only assignment is suspended during the
@@ -15,6 +16,8 @@ export class OnceDaemon {
   held = true;
   ready = false;
   draining = false;
+  /** Set while new work is refused, and different each time, so a hub's answer to an earlier hold does not count. */
+  holding: number | undefined;
   private trial: string | null;
   private timer: NodeJS.Timeout | undefined;
   private scheduling = false;
@@ -53,12 +56,13 @@ export class OnceDaemon {
   }
 
   private suspend(): void {
-    if (!this.draining) { this.draining = true; this.hooks.suspend(); }
+    if (!this.draining) { this.draining = true; this.holding = Date.now(); this.hooks.suspend(); this.hooks.changed(); }
   }
   private observe(): void {
     try {
-      const s = onceState(this.boot.root), a = s.attempt;
+      const s = onceState(this.boot.root), a = s.attempt, phase = this.current.phase;
       this.current = onceView(s);
+      if (this.current.phase !== phase && !this.held) this.hooks.changed();
       if (this.trial && a?.id === this.trial && a.phase === 'trial') return;
       if (this.trial ? a || s.active?.tip.sha !== this.boot.release.tip.sha : s.active?.tip.sha !== this.boot.release.tip.sha) {
         this.stop(); this.hooks.close(); return;
@@ -78,7 +82,7 @@ export class OnceDaemon {
         }
       } else if (!this.scheduling) {
         this.unwatch();
-        if (this.draining) { this.draining = false; this.hooks.resume(); }
+        if (this.draining) { this.draining = false; this.holding = undefined; this.hooks.resume(); this.hooks.changed(); }
       }
     } catch (e) {
       log('일회성 업데이트 상태 확인 실패:', e);

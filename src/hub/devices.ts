@@ -13,6 +13,8 @@ const sanitizeInfo = (info: DeviceInfo): DeviceInfo => info.update ? { ...info, 
 /** 허브와 기기가 서로 다른 버전일 때 알아볼 수 있게 한다. */
 export const PROTOCOL = 1;
 const CALL_TIMEOUT = 30_000;
+const HOLDING = '이 기기는 데몬을 업데이트하려고 새 일을 받지 않습니다. 잠시 뒤 다시 시도하세요';
+const STARTS = new Set(['run.start', 'run.startReadOnly', 'worktree.integrate']);
 const PAIR_MS = 10 * 60_000;
 
 /** 화면에서 읽어 다른 기기에 넣는 여덟 자리. 한 번만, 10분 동안, 다섯 번 틀릴 때까지 쓴다. */
@@ -48,6 +50,8 @@ export class Devices {
   onEvent: (deviceId: string, runId: string, seq: number, event: RunEvent) => void = () => {};
   /** 기기가 붙었다. 돌던 실행을 이어 받을 때다. */
   onOnline: (deviceId: string) => void = () => {};
+  /** 업데이트를 그만둔 기기가 다시 일을 받는다. */
+  onAccept: () => void = () => {};
   onChange: () => void = () => {};
 
   constructor(store: Store, local: Device) {
@@ -66,6 +70,11 @@ export class Devices {
   get(id: string): DeviceView | null { return this.list().find((d) => d.id === id) ?? null; }
   online(id: string): boolean { return id === this.local.id || !!this.remotes.get(id)?.info; }
 
+  /** 연결된 기기가 업데이트하려고 새 일을 미루는 중인지. 하던 일은 이어진다. */
+  holding(id: string): boolean { return this.remotes.get(id)?.info?.holding !== undefined; }
+  /** 지금 새 일을 맡길 수 있는지 */
+  accepts(id: string): boolean { return this.online(id) && !this.holding(id); }
+
   async call(id: string, method: string, params: unknown): Promise<any> {
     if (id === this.local.id) {
       this.localCalls++;
@@ -74,6 +83,7 @@ export class Devices {
     }
     const remote = this.remotes.get(id);
     if (!remote?.info) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
+    if (this.holding(id) && STARTS.has(method)) throw new HttpError(409, HOLDING);
     if (method === 'run.startReadOnly' || (method === 'run.start' && (params as RunSpec)?.readOnly !== undefined && (params as RunSpec).readOnly !== false)) {
       if (method !== 'run.startReadOnly' || remote.info.readOnlyTasks !== READ_ONLY_PROTOCOL) throw new HttpError(409, READ_ONLY_UPGRADE);
       validateReadOnlyRun(params as RunSpec);
@@ -156,11 +166,13 @@ export class Devices {
       try { m = JSON.parse(String(data)); } catch { return; }
       if (this.remotes.get(id) !== remote || this.local.updates?.held) return;
       if (m.t === 'info') {
-        const first = !remote.info;
+        const first = !remote.info, held = this.holding(id);
         remote.info = { ...sanitizeInfo(m.info), id };
         this.store.update('devices', { id }, { info: remote.info, last_seen: Date.now() });
         this.onChange();
-        if (first) this.onOnline(id);
+        // 이 답보다 먼저 보낸 일은 기기에 먼저 닿는다. 기기는 답을 받고 나서야 멈출 수 있는지 본다.
+        if (remote.info.holding !== undefined) ws.send(JSON.stringify({ t: 'held', holding: remote.info.holding }));
+        if (first) this.onOnline(id); else if (held && !this.holding(id)) this.onAccept();
       }
       else if (m.t === 'event') this.onEvent(id, m.runId, m.seq, m.event);
       else if (m.t === 'result') {

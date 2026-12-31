@@ -151,10 +151,10 @@ async function serve(): Promise<void> {
   device.onEvent = (runId, seq, event) => { if (store.runRow(runId)) local(runId, seq, event); else link.event(runId, seq, event); };
   device.onChange = () => { changed(); link.info(); };
   let closing = false, ownsLock = false;
-  const blocker = (withQueue: boolean): string | null => closing ? '데몬이 종료 중입니다.' : link.status().url ? '다른 허브에 연결된 기기는 원격 작업을 보호하기 위해 업데이트 적용을 보류합니다.' :
+  const blocker = (withQueue: boolean): string | null => closing ? '데몬이 종료 중입니다.' : withQueue && link.status().url ? '다른 허브에 연결된 기기는 원격 작업을 보호하기 위해 업데이트 적용을 보류합니다.' :
     device.busy() || store.one("SELECT 1 FROM runs WHERE status='running' LIMIT 1") || store.one("SELECT 1 FROM tasks WHERE status='running' LIMIT 1") ? '진행 중인 대화 또는 작업이 끝나기를 기다립니다.' :
       withQueue && (store.one("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1") || store.one('SELECT 1 FROM messages WHERE state=0 LIMIT 1')) ? '대기열의 작업이나 대화가 처리되기를 기다립니다.' :
-        engine.updateInFlight() || devices.inFlight() || http.inFlight() ? '처리 중인 요청이 끝나기를 기다립니다.' : null;
+        engine.updateInFlight() || devices.inFlight() || http.inFlight() ? '처리 중인 요청이 끝나기를 기다립니다.' : withQueue ? null : link.blocker();
   const updates = device.updates = new DaemonUpdates({
     blocker: () => blocker(true),
     pause: () => engine.pause(), close: () => close(),
@@ -197,7 +197,7 @@ async function serve(): Promise<void> {
   const stop = (): void => close();
   process.on('SIGINT', stop); process.on('SIGTERM', stop); process.on('SIGHUP', stop);
   if (once) updates.once = new OnceDaemon(once, { blocker: () => blocker(false), suspend: () => engine.suspendAssignments(),
-    resume: () => engine.resumeAssignments(), close, activate: start });
+    resume: () => engine.resumeAssignments(), close, activate: start, changed: () => device.onChange() });
   if (managed || once?.trial) await device.detect(); else await prepare();
   if (closing) return;
   await http.listen(managed || !!once);
@@ -230,9 +230,10 @@ const UPDATE_HELP = `AOZ 관리형 업데이트 (docs/UPDATE.md, docs/GIT-UPDATE
 비관리형 일회성 (docs/ONCE-UPDATE.md):
   aoz update once-init <새 경로> <공급원> --from-home <기존 데이터> --port <n> --branch <이름> --commit <전체 SHA> [--service-file <기존 등록 파일>]
   aoz update once-serve <경로>    기존 서비스 관리자에서 실행할 고정 시작 명령
+  aoz update once-install <경로> | once-uninstall <경로>    로그인할 때 once-serve를 켜고 지키게 등록하거나 푼다 (macOS, Windows)
   aoz update once-info <경로> | once-recover <경로>
-  aoz daemon update [--sha <전체 SHA>] --confirmed    사용자가 요청한 일회성 예약
-  aoz daemon update-status       현재 SHA와 실행 결과
+  aoz daemon update [--device <연결된 기기>] [--sha <전체 SHA>] --confirmed    사용자가 요청한 일회성 예약
+  aoz daemon update-status [--device <연결된 기기>]    현재 SHA와 실행 결과
 
 관리형 Git 설정·예약·취소 코드는 해당 기기의 로컬 터미널에서 만들고, localhost 화면 또는 CLI 표준 입력에 넣습니다.
 
@@ -266,8 +267,19 @@ async function runUpdate(args: string[]): Promise<void> {
     return print(await initOnce(rest[0], rest[1], values.branch, values.commit, values['from-home'], port, entry, values['service-file']));
   }
   if (action === 'once-serve' && rest.length === 1) {
-    if (process.connected) process.once('disconnect', () => process.kill(process.pid, 'SIGTERM')); // first deployment trial
+    // First deployment trial. A signal to oneself on Windows ends the process without running its handlers.
+    if (process.connected) process.once('disconnect', () => { if (process.platform !== 'win32') process.kill(process.pid, 'SIGTERM'); else if (!process.emit('SIGTERM')) process.exit(1); });
+    if (values.keep) { const { root, config } = (await import('./update/once.ts')).installation(rest[0]); return keep(entry, config.port, root); }
     return (await import('./update/once.ts')).onceServe(rest[0]);
+  }
+  if ((action === 'once-install' || action === 'once-uninstall') && rest.length === 1) {
+    const { installation, stopOnce } = await import('./update/once.ts'), { root, config } = installation(rest[0]);
+    if (process.platform === 'linux') throw new Error('Linux에서는 서비스를 직접 등록하세요 (docs/ONCE-UPDATE.md)');
+    process.env.AOZ_HOME = config.data; // the service definition records it
+    const s = service(config.entry, config.port, process.platform, root);
+    if (action === 'once-install') install(s); else await stopOnce(root, config, () => uninstall(s));
+    console.log(`${action === 'once-install' ? '등록하고 켰습니다' : '등록을 풀고 껐습니다'}: ${s.file}`);
+    return;
   }
   if (action === 'once-info' && rest.length === 1) return print((await import('./update/once.ts')).onceInfo(rest[0]));
   if (action === 'once-recover' && rest.length === 1) return print(await (await import('./update/once.ts')).recoverOnce(rest[0]));

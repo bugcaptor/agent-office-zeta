@@ -17,20 +17,23 @@ function nodePath(): string {
   return process.execPath;
 }
 
-const keeper = (): string => join(dataDir(), 'keeper');
+const keeper = (home = dataDir()): string => join(home, 'keeper');
 /** Windows 시작프로그램은 죽은 프로그램을 다시 켜지 않으므로 데몬을 자식으로 두고 지킨다. keeper 파일이 바뀌거나 없어지면 그만둔다. */
-export async function keep(entry: string, port: number): Promise<void> {
-  const me = `${process.pid} ${Date.now()}`, mine = (): boolean => { try { return readFileSync(keeper(), 'utf8') === me; } catch { return false; } };
-  mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
-  writeFileSync(keeper(), me);
+export async function keep(entry: string, port: number, onceRoot?: string): Promise<void> {
+  const home = onceRoot ?? dataDir(), args = onceRoot ? ['update', 'once-serve', onceRoot] : ['serve', '--port', String(port)];
+  // 새 데몬의 건강 확인이 기다리는 시간보다 짧아야 한다.
+  const longest = onceRoot ? 8 : 60;
+  const me = `${process.pid} ${Date.now()}`, mine = (): boolean => { try { return readFileSync(keeper(home), 'utf8') === me; } catch { return false; } };
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  writeFileSync(keeper(home), me);
   for (let wait = 2; ;) {
     const started = Date.now();
     const why = await new Promise<unknown>((done) => {
-      spawn(nodePath(), [entry, 'serve', '--port', String(port)], { stdio: 'inherit', windowsHide: true }).on('error', done).on('exit', (code, signal) => done(signal ?? code));
+      spawn(nodePath(), [entry, ...args], { cwd: onceRoot, stdio: 'inherit', windowsHide: true }).on('error', done).on('exit', (code, signal) => done(signal ?? code));
     });
     if (!mine()) return;
-    // 켜자마자 죽기를 되풀이하면 간격을 늘린다.
-    wait = Date.now() - started > 60_000 ? 2 : Math.min(wait * 2, 60);
+    // 켜자마자 죽기를 되풀이하면 간격을 늘린다. 업데이트하려고 스스로 끝난 데몬은 바로 다시 켠다.
+    wait = onceRoot && why === 0 ? 1 : Date.now() - started > 60_000 ? 2 : Math.min(wait * 2, longest);
     log(`데몬이 꺼져 ${wait}초 뒤에 다시 켭니다 (${why})`);
     await new Promise((r) => setTimeout(r, wait * 1000));
     if (!mine()) return;
@@ -93,8 +96,12 @@ export function service(entry: string, port: number, plat: string = process.plat
       text: `Set sh = CreateObject("WScript.Shell")\r\nsh.Environment("Process")("AOZ_HOME") = "${dataDir()}"\r\nsh.Run "cmd /c ""${[...command, '--keep'].map(q).join(' ')} >> ${q(logFile)} 2>&1""", 0, False\r\n`,
       start() { run('wscript.exe', [file]); },
       // 지키는 쪽만 그만두게 한다. 데몬은 main.ts가 끈다.
-      stop() { rmSync(keeper(), { force: true }); },
-      blocked: () => 'Windows에서는 아직 등록할 수 없습니다.',
+      stop() { rmSync(keeper(home), { force: true }); },
+      blocked() {
+        let kept = false;
+        try { kept = existsSync(file) && Number(readFileSync(keeper(home), 'utf8').split(' ')[0]) === process.ppid; } catch { /* 지키는 쪽이 없다 */ }
+        return kept ? null : '로그인할 때 켜지는 서비스로 실행한 데몬에서만 등록할 수 있습니다. aoz install로 등록한 뒤 다시 여세요.';
+      },
     };
   }
   const file = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'systemd/user/agent-office-zeta.service');
