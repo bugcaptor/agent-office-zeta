@@ -10,10 +10,9 @@ import { dataDir, errorText, HttpError, id, log, VERSION } from '../util.ts';
 import { assertStoppedData } from './backup.ts';
 import { gitSha } from './daemon.ts';
 import { stageGitRelease, verifiedGitRelease } from './git-release.ts';
-import { lockPort, privateDir, unlockPort, wait } from './git-runtime.ts';
 import { GitRepository, resolveGitSource, type GitCandidate, type GitSource } from './git.ts';
 import { changeOnceSource, initOnce, ONCE_MARKER, onceDataOK, onceSource, onceState, onceView, recoverOnce, type OnceBoot } from './once.ts';
-import { patient, removeTree, WINDOWS, windowsPrivate } from './platform.ts';
+import { lockPort, patient, privateDir, removeTree, unlockPort, wait, WINDOWS, windowsPrivate } from './platform.ts';
 import { bounded, compare, durable } from './release.ts';
 
 /** 웹 설정에서 업데이트의 기준 저장소를 등록하고 바꾼다.
@@ -69,7 +68,6 @@ export class UpdateSource {
   private readonly port: number;
   private readonly entry: string;
   private readonly boot: OnceBoot | undefined;
-  private readonly managed: boolean;
   private readonly hooks: SourceHooks;
   private here: { sha: string | null; dirty: boolean; source: string | null; branch: string | null } = { sha: null, dirty: false, source: null, branch: null };
   private latest: Latest | null = null;
@@ -79,22 +77,21 @@ export class UpdateSource {
   private refusal: string | null | undefined;
   private readonly ready: Promise<void>;
 
-  constructor(p: { entry: string; port: number; boot?: OnceBoot; managed: boolean }, hooks: SourceHooks) {
-    this.entry = p.entry; this.port = p.port; this.boot = p.boot; this.managed = p.managed; this.hooks = hooks;
-    this.ready = p.boot || p.managed ? Promise.resolve() : this.look();
+  constructor(p: { entry: string; port: number; boot?: OnceBoot }, hooks: SourceHooks) {
+    this.entry = p.entry; this.port = p.port; this.boot = p.boot; this.hooks = hooks;
+    this.ready = p.boot ? Promise.resolve() : this.look();
   }
   /** 지금 도는 코드의 커밋. 폴더는 나중에 바뀔 수 있으므로 켤 때 한 번 본다. */
   private async look(): Promise<void> {
     const git = (...args: string[]): Promise<string | null> => capture('git', args, { cwd: ROOT, timeout: 5000 }).then((r) => (r.code === 0 ? r.out.trim() : null), () => null);
     const [top, sha, branch, changes] = await Promise.all([git('rev-parse', '--show-toplevel'), git('rev-parse', 'HEAD'), git('symbolic-ref', '--short', 'HEAD'), git('status', '--porcelain', '--untracked-files=no', '--', 'bin', 'src', 'web', 'package.json')]);
     try { if (!top || realpathSync(top) !== realpathSync(ROOT)) return; } catch { return; }
-    const pin = await resolveGitSource(realpathSync(ROOT), branch).catch(() => null);
+    const pin = await resolveGitSource(realpathSync(ROOT), branch ?? 'main').catch(() => null);
     this.here = { sha: gitSha(sha) ? sha : null, dirty: !!changes, source: pin?.remote ?? null, branch };
   }
   get busy(): boolean { return !!this.job; }
 
   private blocked(): string | null {
-    if (this.managed) return '이 데몬은 관리형 설치입니다. 기준 저장소는 기기 화면의 업데이트 항목에서 정합니다.';
     if (this.refusal === undefined) {
       try { onceDataOK(realpathSync(dataDir())); this.refusal = service(this.entry, this.port).blocked(); }
       catch (e) { this.refusal = errorText(e); }
@@ -121,7 +118,6 @@ export class UpdateSource {
       const running = ['preparing', 'draining', 'trial', 'rollback'].includes(v.phase);
       if (running || v.phase === 'error' || v.phase === 'rolled-back') return { phase: v.phase, running, failed: !running, cancellable: false, detail: v.detail };
     }
-    if (this.managed) return null;
     const plan = readPlan(baseDir());
     if (!plan || (this.boot && plan.phase === 'done' && !plan.detail) || (this.boot && plan.phase === 'failed')) return null;
     return { phase: plan.phase, running: RUNNING.includes(plan.phase), failed: plan.phase === 'failed', cancellable: !!this.job && plan.phase !== 'switching', detail: plan.detail };
@@ -129,7 +125,6 @@ export class UpdateSource {
 
   /** 기준의 최신 커밋을 읽는다. 아무것도 설치하거나 실행하지 않는다. */
   async check(source?: unknown, branch?: unknown): Promise<Latest> {
-    if (this.managed) throw new HttpError(409, this.blocked()!);
     await this.ready;
     const now = this.pin(), from = text(source) ?? now.source, ref = text(branch) ?? now.branch;
     if (!from || !ref) throw new HttpError(400, '기준 저장소와 브랜치를 적으세요');

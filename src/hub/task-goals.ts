@@ -24,7 +24,7 @@ export function workerOutcome(results: Action[]): Exclude<Outcome, 'integration'
   if (status === 'success' || status === 'review' || status === 'partial' || status === 'failed' || status === 'stopped') return status;
 }
 
-/** Additive task_log records work with the existing managed SQLite epoch and preserve old rows. */
+/** Additive task_log records work with the existing SQLite schema version and preserve old rows. */
 export class TaskGoals {
   private readonly store: Store;
   constructor(store: Store) { this.store = store; }

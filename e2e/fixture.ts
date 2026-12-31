@@ -12,9 +12,9 @@ const windows = process.platform === 'win32';
 const system = process.env.SystemRoot ?? 'C:\\Windows';
 const shellQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
-export async function eventually<T>(check: () => T | Promise<T>, label: string): Promise<NonNullable<T>> {
+export async function eventually<T>(check: () => T | Promise<T>, label: string, ms = 12_000): Promise<NonNullable<T>> {
   let last: unknown;
-  for (const end = Date.now() + 12_000; Date.now() < end;) {
+  for (const end = Date.now() + ms; Date.now() < end;) {
     try { const value = await check(); if (value) return value; } catch (e) { last = e; }
     await sleep(40);
   }
@@ -26,7 +26,7 @@ export async function stopProcess(child: ChildProcess, exited: Promise<unknown>)
   try { child.kill(); await exited; } finally { clearTimeout(kill); }
 }
 
-async function freePort(): Promise<number> {
+export async function freePort(): Promise<number> {
   const server = createServer();
   await new Promise<void>((ok, no) => server.once('error', no).listen(0, '127.0.0.1', ok));
   const address = server.address();
@@ -102,7 +102,7 @@ export function fixture(t: TestContext, instrumentGit = false) {
     return { origin, data, api, request, start, stop, signal };
   }
 
-  return { home, gates, daemon, gitWatch, shim,
+  return { home, bin, env, gates, daemon, gitWatch, shim,
     git: (cwd: string, ...args: string[]) => execFileSync(git, args, { cwd, env, encoding: 'utf8', timeout: 5000 }).trim(),
     release: (gate: string) => writeFileSync(join(gates, `${gate}.release`), ''),
   };

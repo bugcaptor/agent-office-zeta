@@ -131,7 +131,7 @@ export class Engine {
     this.quota.load();
     if (held) {
       // Prepare the actual startup reads before reporting trial health. Do not replay or
-      // dispatch jobs until the supervisor has durably promoted this version.
+      // dispatch jobs until the update process has durably promoted this version.
       this.store.one("SELECT 1 FROM tasks WHERE status IN ('queued','running') LIMIT 1");
       this.store.one('SELECT 1 FROM messages WHERE state=0 LIMIT 1');
       const resume = this.planResume(this.devices.local.id);
@@ -156,7 +156,6 @@ export class Engine {
     resume?.();
   }
   stop(): void { if (this.timer) clearInterval(this.timer); }
-  pause(): void { this.suspendAssignments(); this.stop(); }
   suspendAssignments(): void { this.paused = true; }
   resumeAssignments(): void {
     this.paused = false;

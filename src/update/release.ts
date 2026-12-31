@@ -1,12 +1,11 @@
-import { createHash, createPublicKey, randomUUID, verify, type KeyObject } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, fsyncSync, openSync, readdirSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { rename, WINDOWS } from './platform.ts';
 
 export const PACKAGE = 'agent-office-zeta';
 export const DATA_EPOCH = 6;
 export const MAX_BUNDLE = 32 * 1024 * 1024;
-const MAX_VALIDITY = 31 * 24 * 60 * 60 * 1000;
 const TREE = new Set(['bin', 'src', 'web', 'node_modules']);
 export const sha = (data: Buffer): string => createHash('sha256').update(data).digest('hex');
 
@@ -21,25 +20,7 @@ export function compare(a: string, b: string): number {
   return 0;
 }
 
-export interface Manifest { package: typeof PACKAGE; channel: 'stable'; format: 1; dataEpoch: typeof DATA_EPOCH; version: string; issuedAt: number; expiresAt: number; bytes: number; sha256: string }
 export interface Release { version: string; sha256: string }
-export function pinnedKey(pem: Buffer): KeyObject {
-  const text = pem.toString('utf8');
-  if (!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\r?\n?$/.test(text)) throw new Error('Ed25519 공개키 PEM이 필요합니다 (개인키 금지)');
-  const key = createPublicKey(pem);
-  if (key.asymmetricKeyType !== 'ed25519') throw new Error('Ed25519 공개키만 사용할 수 있습니다');
-  return key;
-}
-export function manifest(raw: Buffer, signature: Buffer, key: KeyObject, now = Date.now()): Manifest {
-  if (signature.length !== 64 || !verify(null, raw, key, signature)) throw new Error('안정 릴리스 서명을 확인하지 못했습니다');
-  const m = JSON.parse(raw.toString('utf8'));
-  if (m?.package !== PACKAGE || m.channel !== 'stable' || m.format !== 1 || m.dataEpoch !== DATA_EPOCH || !stable(m.version) ||
-    !Number.isSafeInteger(m.issuedAt) || !Number.isSafeInteger(m.expiresAt) || m.issuedAt > now + 5 * 60_000 || m.expiresAt <= now ||
-    m.expiresAt <= m.issuedAt || m.expiresAt - m.issuedAt > MAX_VALIDITY || !Number.isSafeInteger(m.bytes) || m.bytes <= 0 ||
-    m.bytes > MAX_BUNDLE || typeof m.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(m.sha256)) throw new Error('릴리스 채널, 호환성, 유효 기간 또는 형식이 맞지 않습니다');
-  return m;
-}
-
 /** Open the file once with no symlink following or blocking on a FIFO. */
 export function bounded(file: string, limit: number): Buffer {
   const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -57,41 +38,10 @@ export function bounded(file: string, limit: number): Buffer {
   } finally { closeSync(fd); }
 }
 
-export function readManifest(inbox: string, key: KeyObject): Manifest {
-  return manifest(bounded(join(inbox, 'manifest.json'), 4096), bounded(join(inbox, 'manifest.sig'), 64), key);
-}
-
 export function safePath(name: string): boolean {
   const parts = name.split('/');
   return name === 'package.json' || (name.length <= 240 && parts.length >= 2 && TREE.has(parts[0]) &&
     parts.every((p) => /^[A-Za-z0-9_@.-]+$/.test(p) && !['.', '..', '.git', '.bin'].includes(p)));
-}
-
-/** No tar, links, native plugins or package lifecycle execution; the signed blob describes regular files only. */
-export function unpack(inbox: string, target: string, m: Manifest): string[] {
-  const raw = bounded(join(inbox, 'bundle.json'), m.bytes);
-  if (raw.length !== m.bytes || sha(raw) !== m.sha256) throw new Error('업데이트 묶음의 해시 또는 크기가 다릅니다');
-  const list = JSON.parse(raw.toString('utf8'));
-  if (!Array.isArray(list) || list.length > 10_000 || JSON.stringify(list) !== raw.toString('utf8')) throw new Error('업데이트 파일 목록이 올바르지 않습니다');
-  const seen = new Set<string>();
-  let version: string | undefined;
-  for (const f of list) {
-    if (!Array.isArray(f) || f.length !== 2 || typeof f[0] !== 'string' || !safePath(f[0]) || seen.has(f[0].toLowerCase()) ||
-      typeof f[1] !== 'string' || /[^A-Za-z0-9+/=]/.test(f[1]) || /\.(?:node|dll|dylib|so)$/i.test(f[0])) throw new Error('지원하지 않는 업데이트 파일입니다');
-    const data = Buffer.from(f[1], 'base64');
-    if (data.toString('base64') !== f[1]) throw new Error('업데이트 파일 인코딩이 올바르지 않습니다');
-    seen.add(f[0].toLowerCase());
-    if (f[0] === 'package.json') {
-      const p = JSON.parse(data.toString('utf8'));
-      if (p.name !== PACKAGE) throw new Error('다른 패키지입니다');
-      version = p.version;
-    }
-    const file = join(target, f[0]);
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    writeFileSync(file, data, { mode: 0o600, flag: 'wx', flush: true });
-  }
-  if (version !== m.version || !['bin/aoz.mjs', 'src/main.ts', 'web/index.html'].every((f) => seen.has(f))) throw new Error('릴리스의 버전 또는 필수 파일이 맞지 않습니다');
-  return list.map(([path]) => path);
 }
 
 /** Recheck the runnable tree against the previously authenticated artifact hash, even on a cold start. */

@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, writeSync, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { MANAGED_MARKER } from './daemon.ts';
 import { owned, removeTree, rename } from './platform.ts';
 import { bounded, durable, syncDirectory } from './release.ts';
 
@@ -94,8 +93,7 @@ function tree(source: string, dest?: string): Entry[] {
   return entries;
 }
 
-type Activity = boolean | 'drained';
-function checkDatabase(data: string, scratch: string, requireIdle: Activity): void {
+function checkDatabase(data: string, scratch: string): void {
   const db = join(data, 'aoz.db');
   if (!stat(db)) {
     if (['-wal', '-shm', '-journal'].some((suffix) => stat(db + suffix))) throw new Error('데이터베이스 본체 없이 SQLite 보조 파일만 있습니다');
@@ -112,19 +110,15 @@ function checkDatabase(data: string, scratch: string, requireIdle: Activity): vo
       sql.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
       const rows = sql.prepare('PRAGMA integrity_check(1)').all();
       if (rows.length !== 1 || rows[0].integrity_check !== 'ok') throw new Error('데이터베이스 무결성 확인에 실패했습니다');
-      if (requireIdle) {
-        const exists = sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
-        const checks = [['runs', "status='running'"], ['tasks', requireIdle === 'drained' ? "status='running'" : "status IN ('running','queued')"]];
-        if (requireIdle === true) checks.push(['messages', 'state=0']);
-        for (const [table, condition] of checks) if (exists.get(table) && sql.prepare(`SELECT 1 FROM ${table} WHERE ${condition} LIMIT 1`).get())
-          throw new Error(requireIdle === 'drained' ? '백업할 데이터에 아직 진행 중인 대화·작업이 있습니다' : '백업할 데이터에 진행 중이거나 대기 중인 대화·작업이 있습니다');
-      }
+      const exists = sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+      for (const table of ['runs', 'tasks']) if (exists.get(table) && sql.prepare(`SELECT 1 FROM ${table} WHERE status='running' LIMIT 1`).get())
+        throw new Error('백업할 데이터에 아직 진행 중인 대화·작업이 있습니다');
     } finally { sql.close(); }
   } finally { removeTree(tmp); }
 }
 
 /** Snapshot actual stopped data + optional old service definition. The backup is published only after verification and fsync. */
-export function snapshotData(snapshotPath: string, dataPath: string, serviceFile?: string, requireIdle: Activity = false): void {
+export function snapshotData(snapshotPath: string, dataPath: string, serviceFile?: string): void {
   const snapshot = canonicalLeaf(snapshotPath), data = canonicalLeaf(dataPath), parent = dirname(snapshot);
   requireDir(parent, true);
   if (contains(data, snapshot) || contains(snapshot, data) || stat(snapshot)) throw new Error('백업은 데이터와 분리된 새 경로여야 합니다');
@@ -137,9 +131,9 @@ export function snapshotData(snapshotPath: string, dataPath: string, serviceFile
     const manifest: Manifest = { format: 1, entries, service };
     if (Buffer.byteLength(JSON.stringify(manifest)) > MAX_MANIFEST) throw new Error('백업 목록 크기 한도를 초과했습니다');
     durable(join(temp, MANIFEST), manifest);
-    checkDatabase(copied, temp, requireIdle);
+    checkDatabase(copied, temp);
     assertStoppedData(data);
-    verifySnapshot(temp);
+    verified(canonicalLeaf(temp));
     rename(temp, snapshot);
     syncDirectory(parent);
   } finally { removeTree(temp); }
@@ -155,24 +149,22 @@ function verified(snapshot: string): Manifest {
   return actual;
 }
 
-export function verifySnapshot(snapshot: string): void { verified(canonicalLeaf(snapshot)); }
-
-function installData(snapshot: string, data: string, importMarker = false, skipLockCheck = false, allowSafeParent = false): void {
-  const parent = dirname(data);
-  requireDir(parent, !allowSafeParent);
+/** Restore while the caller holds the data lease. Keep the verified snapshot and replay after an interrupted rename. */
+export function restoreData(snapshotPath: string, dataPath: string): void {
+  const snapshot = canonicalLeaf(snapshotPath), data = canonicalLeaf(dataPath), parent = dirname(data);
+  requireDir(parent);
   if (contains(data, snapshot) || contains(snapshot, data)) throw new Error('백업과 복원 대상은 분리되어야 합니다');
   const expected = verified(snapshot).entries;
   const id = createHash('sha256').update(JSON.stringify([snapshot, data])).digest('hex').slice(0, 32);
   const stage = join(parent, `.restore-stage-${id}`), removed = join(parent, `.restore-old-${id}`);
   const current = stat(data), displaced = stat(removed);
-  if (current) { if (skipLockCheck) requireDir(data); else assertStoppedData(data); }
+  if (current) requireDir(data);
   if (displaced) requireDir(removed);
   const matches = (actual: Entry[]): boolean => JSON.stringify(actual) === JSON.stringify(expected);
   // If we crashed after installing the verified directory but before deleting the old one,
   // do not move the finished directory out of place a second time.
   if (current && displaced) {
-    const actual = tree(data).filter(([name]) => !importMarker || name !== MANAGED_MARKER);
-    if (!matches(actual)) throw new Error('중단된 복원 대상이 검증한 백업과 다릅니다. 자동으로 덮어쓰지 않습니다');
+    if (!matches(tree(data))) throw new Error('중단된 복원 대상이 검증한 백업과 다릅니다. 자동으로 덮어쓰지 않습니다');
     removeTree(removed);
     removeTree(stage);
     syncDirectory(parent);
@@ -180,37 +172,9 @@ function installData(snapshot: string, data: string, importMarker = false, skipL
   }
   removeTree(stage);
   if (!matches(tree(join(snapshot, 'data'), stage)) || !matches(tree(stage))) throw new Error('복원용 사본이 검증한 백업과 다릅니다');
-  if (importMarker) {
-    const fd = openSync(join(stage, MANAGED_MARKER), 'wx', 0o600);
-    try { fsyncSync(fd); } finally { closeSync(fd); }
-    syncDirectory(stage);
-  }
   if (current) { rename(data, removed); syncDirectory(parent); }
   rename(stage, data);
   syncDirectory(parent);
   removeTree(removed);
   syncDirectory(parent);
-}
-
-/** Restore while stopped. Keep the verified snapshot and replay after an interrupted rename. */
-export function restoreData(snapshot: string, data: string, options?: { skipLockCheck?: boolean; allowSafeParent?: boolean }): void {
-  installData(canonicalLeaf(snapshot), canonicalLeaf(data), false, options?.skipLockCheck === true, options?.allowSafeParent === true);
-}
-
-/** Copy a disabled, stopped, unmanaged service's data; never edit its data or service definition. */
-export function importStoppedData(snapshotPath: string, sourcePath: string, targetPath: string, serviceFile?: string): void {
-  const source = canonicalLeaf(sourcePath), target = canonicalLeaf(targetPath), snapshot = canonicalLeaf(snapshotPath);
-  requireDir(source);
-  requireDir(dirname(target), true);
-  if (contains(source, target) || contains(target, source) || contains(snapshot, target) || contains(target, snapshot) || stat(join(source, MANAGED_MARKER)))
-    throw new Error('기존 비관리형 데이터와 분리된 새 관리형 경로가 필요합니다');
-  const exists = stat(target);
-  if (exists) {
-    requireDir(target, true);
-    const entries = readdirSync(target);
-    if (entries.some((name) => name !== MANAGED_MARKER) || (entries.length && (!lstatSync(join(target, MANAGED_MARKER)).isFile() || bounded(join(target, MANAGED_MARKER), 1).length !== 0)))
-      throw new Error('기존 데이터가 있는 관리형 경로에는 가져올 수 없습니다');
-  }
-  snapshotData(snapshot, source, serviceFile, true);
-  installData(snapshot, target, true);
 }

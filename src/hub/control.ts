@@ -485,11 +485,11 @@ export const OPS: Record<string, Op> = {
       const d = c.device(a.device);
       if (!d.self) {
         if (!d.online) throw new HttpError(503, `${d.name}이(가) 연결되어 있지 않습니다`);
-        if (!d.update?.once) throw new HttpError(409, `${d.name}에 비관리형 일회성 업데이트 시작 경로가 설정되지 않았습니다`);
+        if (!d.update?.once) throw new HttpError(409, `${d.name}에 데몬 업데이트의 기준 저장소가 등록되지 않았습니다. 그 기기의 설정 > 데몬 업데이트에서 등록하세요`);
         return c.p.devices.call(d.id, 'update.once', { sha: a.sha });
       }
       const once = c.p.device.updates?.once;
-      if (!once) throw new HttpError(409, '이 허브에 비관리형 일회성 업데이트 시작 경로가 설정되지 않았습니다');
+      if (!once) throw new HttpError(409, '이 허브에 데몬 업데이트의 기준 저장소가 등록되지 않았습니다. 그 기기의 설정 > 데몬 업데이트에서 등록하세요');
       return once.schedule(a.sha);
     } },
   'daemon update-status': { doc: '이 컴퓨터나 연결된 기기의 일회성 업데이트 대상 SHA, 진행 상태와 마지막 결과. 연결된 기기의 실패 까닭은 그 기기에서만 보인다', args: { device },

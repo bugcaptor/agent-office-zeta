@@ -38,7 +38,6 @@ export class Device {
   updates?: DaemonUpdates;
   private meter = new LoadMeter();
   private identity: { id: string; name: string };
-  private identitySaved: boolean;
   private folders: Folder[];
   /** 최근 등록한 경로. 등록을 풀어도 남아 다시 고를 수 있다. */
   private recent: string[];
@@ -51,7 +50,7 @@ export class Device {
   onEvent: Sink = () => {};
   onChange: () => void = () => {};
 
-  constructor(held = false) {
+  constructor() {
     const file = join(dataDir(), 'device.json');
     let saved: any = {};
     try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { /* 처음 실행 */ }
@@ -61,21 +60,17 @@ export class Device {
       return { ...f, access, ...(access === 'full' && isClaudeFullPermissionMode(claudePermissionMode) ? { claudePermissionMode } : {}) };
     });
     this.recent = saved.recent ?? this.folders.map((f) => f.path).reverse();
-    this.identitySaved = !!saved.id;
-    if (!held) this.ensureIdentity();
+    if (!saved.id) this.save();
   }
-
-  ensureIdentity(): void { if (!this.identitySaved) this.save(); }
 
   private save(): void {
     writeAtomic(join(dataDir(), 'device.json'), JSON.stringify({ ...this.identity, folders: this.folders, recent: this.recent }, null, 2));
-    this.identitySaved = true;
   }
 
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, update: publicUpdate(this.updates?.currentView) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, update: publicUpdate(this.updates?.view) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
   }
 
   async detect(): Promise<void> {
@@ -101,10 +96,9 @@ export class Device {
   // ── 허브가 부르는 요청. 원격이면 WebSocket을 거쳐 온다.
   async call(method: string, p: any): Promise<unknown> {
     switch (method) {
-      case 'update.check': return this.updates?.request({ action: 'check' }); // fixed, read-only remote capability; never forwards inputs
       // The hub vouches that its person asked. The source and branch were fixed on this device; the hub can only name the commit it expects.
       case 'update.once':
-        if (!this.updates?.once) throw new HttpError(409, '이 기기에 일회성 업데이트 시작 경로가 설정되지 않았습니다');
+        if (!this.updates?.once) throw new HttpError(409, '이 기기에 데몬 업데이트의 기준 저장소가 등록되지 않았습니다');
         return { ...await this.updates.once.schedule(p?.sha), detail: null };
       case 'run.start': return this.start(p);
       case 'workspace.inspect': return { workspace: await inspectWorkspace(this.folder(p.folderId).path) };

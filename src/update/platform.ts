@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { renameSync, rmSync, type Stats } from 'node:fs';
+import { lstatSync, renameSync, rmSync, type Stats } from 'node:fs';
+import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 
 export const WINDOWS = process.platform === 'win32';
@@ -21,6 +22,19 @@ export function patient<T>(fn: () => T): T {
 }
 export const rename = (from: string, to: string): void => patient(() => renameSync(from, to));
 export const removeTree = (path: string): void => patient(() => rmSync(path, { recursive: true, force: true }));
+
+export const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+export const portOK = (p: number): boolean => Number.isInteger(p) && p > 1023 && p < 65536;
+export function privateDir(dir: string): void {
+  const s = lstatSync(dir);
+  if (!s.isDirectory() || !owned(s, 0o077)) throw new Error('업데이트 디렉터리는 현재 사용자 소유의 비공개 경로여야 합니다');
+}
+/** 이 컴퓨터에서 한 프로세스만 잡을 수 있는 잠금. 프로세스가 죽으면 운영체제가 푼다. */
+export function lockPort(port: number): Promise<Server> {
+  const server = createServer((s) => s.destroy());
+  return new Promise((ok, no) => server.once('error', no).listen({ host: '127.0.0.1', port, exclusive: true }, () => ok(server)));
+}
+export const unlockPort = (server: Server): Promise<void> => new Promise((ok, no) => server.close((e) => e ? no(e) : ok()));
 
 // Rights that let someone change the contents, the access list or the owner.
 const ACL = `$ErrorActionPreference='Stop'

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 
 // A transport/installer may start helpers. Its small IPC guardian survives an abrupt
-// supervisor exit just long enough to terminate the whole process group, even on macOS.
+// parent exit just long enough to terminate the whole process group, even on macOS.
 const [, , program, ...args] = process.argv;
 if (!process.connected || (program !== 'git' && program !== 'npm')) process.exit(1);
 const windows = process.platform === 'win32';

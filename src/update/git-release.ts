@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { privateDir } from './git-runtime.ts';
 import type { GitCandidate, GitRepository } from './git.ts';
-import { removeTree, rename } from './platform.ts';
+import { privateDir, removeTree, rename } from './platform.ts';
 import { bounded, syncDirectory, verifyTree, type Release } from './release.ts';
 
 export interface GitRelease { tip: GitCandidate; artifact: Release }

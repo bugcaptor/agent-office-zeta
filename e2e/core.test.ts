@@ -700,3 +700,42 @@ test('로그인이 풀린 AI CLI를 알리고, 새 작업을 세웠다가 고치
     await hub.api('POST', `/tasks/${task}/stop`);
   });
 });
+
+test('대화를 요약하면 기억을 남기고, 새 세션은 요약과 최근의 말을 이어받는다', { timeout }, async (t) => {
+  const f = fixture(t), hub = await f.daemon('hub');
+  await hub.api('POST', '/setup', { done: true });
+  const self = (await hub.api('GET', '/state')).devices[0].id, path = join(f.home, 'repo');
+  mkdirSync(path);
+  const { id } = await project(hub, self, path, '요약');
+  const read = () => hub.api('GET', `/projects/${id}`);
+  const say = async (text: string) => {
+    await hub.api('POST', `/projects/${id}/messages`, { text });
+    await eventually(async () => (await read()).messages.some((m: any) => m.role === 'assistant' && m.body.endsWith(`: ${text}`)), `답: ${text}`);
+  };
+  const row = (sql: string) => { const db = new DatabaseSync(join(hub.data, 'aoz.db'), { readOnly: true }); try { return db.prepare(sql).get(id) as any; } finally { db.close(); } };
+  const summary = () => row('SELECT body, through_id FROM summaries WHERE project_id=?');
+  let compacted = 0;
+  const compact = async () => {
+    await hub.api('POST', `/projects/${id}/compact`);
+    compacted++;
+    await eventually(() => row("SELECT count(*) n FROM runs WHERE project_id=? AND kind='compact' AND status<>'running'").n === compacted, '요약 끝');
+  };
+  await say('초록 단추를 만들자');
+  await compact();
+  const first = summary();
+  assert.equal(first.body, '요약: 초록 단추를 만들기로 했다');
+  assert.match(JSON.stringify(await hub.api('GET', `/projects/${id}/memory`)), /사용자는 초록을 좋아한다/);
+
+  // 요약이 빠진 답은 앞 요약을 지우지 않는다.
+  await say('크기는 크게');
+  writeFileSync(join(f.gates, 'no-summary'), '');
+  await compact();
+  assert.deepEqual(summary(), first);
+
+  await hub.api('PATCH', `/projects/${id}`, { model: 'claude-sonnet-5-6' });
+  await say('이제 시작하자');
+  const { prompt, args } = JSON.parse(readFileSync(join(f.gates, 'lead.started'), 'utf8'));
+  assert(!args.includes('--resume'), '모델이 바뀌면 새 세션을 연다');
+  assert(prompt.includes(`<summary through="#${first.through_id}">\n${first.body}\n</summary>`), prompt);
+  assert.match(prompt, /크기는 크게/);
+});

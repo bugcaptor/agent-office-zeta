@@ -6,11 +6,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { pathToFileURL } from 'node:url';
 import { errorText, HttpError } from '../util.ts';
 import { assertStoppedData, restoreData, snapshotData } from './backup.ts';
-import { gitSha, MANAGED_MARKER } from './daemon.ts';
+import { gitSha } from './daemon.ts';
 import { stageGitRelease, verifiedGitRelease, type GitRelease } from './git-release.ts';
-import { gitSupported, lockPort, portOK, privateDir, unlockPort, wait } from './git-runtime.ts';
 import { GitRepository, resolveGitSource, type GitCandidate, type GitSource } from './git.ts';
-import { owned, patient, removeTree, WINDOWS, windowsPrivate } from './platform.ts';
+import { lockPort, owned, patient, portOK, privateDir, removeTree, unlockPort, wait, WINDOWS, windowsPrivate } from './platform.ts';
 import { bounded, compare, durable, stable } from './release.ts';
 
 export const ONCE_MARKER = '.aoz-once-v1';
@@ -34,8 +33,9 @@ const sameTip = (a: GitCandidate, b: GitCandidate): boolean => a.sha === b.sha &
 const tipOK = (tip: GitCandidate | null): boolean => tip === null || (gitSha(tip?.sha) && stable(tip.version) && typeof tip.branch === 'string');
 const releaseOK = (v: GitRelease | null): boolean => v === null || (!!v?.tip && tipOK(v.tip) && v.artifact?.version === v.tip.version && /^[a-f0-9]{64}$/.test(v.artifact.sha256));
 const within = (a: string, b: string): boolean => { const r = relative(a, b); return r === '' || (!r.startsWith(`..${sep}`) && r !== '..' && !isAbsolute(r)); };
-/** Unlike the managed Git supervisor, this path also runs on Windows, where a new process replaces the exited one. */
-const supported = (): void => { if (!WINDOWS) gitSupported(); };
+const supported = (): void => {
+  if (!WINDOWS && (!['darwin', 'linux'].includes(process.platform) || !process.getuid?.())) throw new Error('업데이트는 macOS·Linux의 일반 사용자와 Windows에서만 지원합니다');
+};
 
 export function installation(path: string): { root: string; config: Config } {
   supported();
@@ -65,8 +65,8 @@ export function onceInfo(path: string): OnceView { return onceView(onceState(ins
 const save = (root: string, state: State): void => durable(journal(root), state);
 function dataOK(config: Config, root?: string): void {
   const parent = lstatSync(dirname(config.data)), data = lstatSync(config.data);
-  if (realpathSync(config.data) !== config.data || !parent.isDirectory() || !data.isDirectory() || [parent, data].some((s) => !owned(s, 0o022)) ||
-    existsSync(join(config.data, MANAGED_MARKER))) throw new Error('사용자 소유의 안전한 기존 비관리형 데이터와 부모 경로가 필요합니다');
+  if (realpathSync(config.data) !== config.data || !parent.isDirectory() || !data.isDirectory() || [parent, data].some((s) => !owned(s, 0o022)))
+    throw new Error('데이터 폴더와 그 위 폴더는 현재 사용자 소유이고 다른 계정이 쓸 수 없어야 합니다');
   windowsPrivate([dirname(config.data), config.data, ...(root ? [root] : [])]);
 }
 const guard = (c: Config): Promise<Server> => lockPort(c.guard).catch(() => { throw new HttpError(409, '이미 일회성 업데이트가 실행 중이거나 잠금 포트가 사용 중입니다'); });
@@ -169,7 +169,7 @@ async function undo(root: string, config: Config, why: string): Promise<void> {
     try {
       lock = await lease(config);
       if (s.active) verifiedGitRelease(root, s.active);
-      restoreData(backup(root, a.id), config.data, { skipLockCheck: true, allowSafeParent: true });
+      restoreData(backup(root, a.id), config.data);
       save(root, { ...s, attempt: null, result });
     } catch (e) {
       save(root, { ...s, attempt: { ...a, phase: 'rollback' }, result: { ...result, phase: 'error', detail: `${why} 복구 차단: ${diagnostic(e)}` } });
@@ -224,7 +224,7 @@ async function prepare(root: string, config: Config, s: State, a: Attempt, signa
   if (old && sameTip(old, tip)) throw new Error('이미 이 커밋을 실행 중입니다');
   for (const base of [old, s.anchor]) if (base && !sameTip(base, tip) && (base.branch !== tip.branch || compare(tip.version, base.version) < 0 || !await git.isAncestor(base.sha, tip.sha)))
     throw new Error('브랜치 변경·버전 하락·역행 또는 강제 푸시는 이 예약에서 적용할 수 없습니다');
-  // Keep the last trusted check even on stage/trial failure, just as the managed Git updater does.
+  // Keep the last trusted check even on stage/trial failure.
   s.anchor = tip;
   save(root, { ...s, attempt: a });
   if (s.active) verifiedGitRelease(root, s.active); // rollback executable remains untouched
@@ -254,7 +254,7 @@ async function replace(root: string, config: Config, s: State, a: Attempt, signa
   const lock = await lease(config), trial: Attempt = { ...a, phase: 'trial', target };
   try {
     dataOK(config);
-    snapshotData(backup(root, a.id), config.data, config.serviceFile, 'drained');
+    snapshotData(backup(root, a.id), config.data, config.serviceFile);
     await recheck();
     save(root, { ...s, attempt: trial }); // before any candidate can open SQLite for writing
   } finally { await unlockPort(lock); }
@@ -379,7 +379,7 @@ export async function initOnce(path: string, source: string, branch: string, sha
 export function onceDataOK(data: string): void { supported(); dataOK({ data } as Config); }
 export function onceSource(root: string): { source: string; remote: string; branch: string } {
   const { source, remote, branch } = installation(root).config.source;
-  return { source, remote, branch: branch! };
+  return { source, remote, branch };
 }
 /** 로컬 관리자가 새 기준을 승인했다. 지금 실행 중인 커밋을 담고 있는 브랜치로만 바꾼다. */
 export async function changeOnceSource(path: string, source: string, branch: string, sha: string): Promise<void> {

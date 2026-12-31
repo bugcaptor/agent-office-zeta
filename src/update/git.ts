@@ -7,7 +7,7 @@ import { gitSha } from './daemon.ts';
 import { owned, removeTree, WINDOWS } from './platform.ts';
 import { bounded, durable, MAX_BUNDLE, PACKAGE, safePath, sha, stable, verifyTree, type Release } from './release.ts';
 
-export interface GitSource { source: string; remote: string; branch: string | null; localIdentity?: string }
+export interface GitSource { source: string; remote: string; branch: string; localIdentity?: string }
 export interface GitCandidate { sha: string; version: string; branch: string }
 const COMMAND = fileURLToPath(new URL('./git-command.ts', import.meta.url));
 const noFollow = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
@@ -124,8 +124,8 @@ function canonicalRemote(raw: string, checkout?: string): Pick<GitSource, 'remot
   throw new Error('지원하지 않는 Git 원격입니다 (HTTPS, SSH 또는 이 기기의 file:// bare 저장소만 허용)');
 }
 
-export async function resolveGitSource(source: string, branch: string | null, signal?: AbortSignal): Promise<GitSource> {
-  if (typeof source !== 'string' || !source || source.length > 4096 || /[\x00-\x1f\x7f]/.test(source) || (branch !== null && (typeof branch !== 'string' || !gitBranch(branch)))) throw new Error('Git 공급원 또는 브랜치 형식이 맞지 않습니다');
+export async function resolveGitSource(source: string, branch: string, signal?: AbortSignal): Promise<GitSource> {
+  if (typeof source !== 'string' || !source || source.length > 4096 || /[\x00-\x1f\x7f]/.test(source) || typeof branch !== 'string' || !gitBranch(branch)) throw new Error('Git 공급원 또는 브랜치 형식이 맞지 않습니다');
   if (!isAbsolute(source)) {
     const remote = canonicalRemote(source);
     return { source: remote.remote, ...remote, branch };
@@ -224,15 +224,8 @@ function localSnapshot(source: string, target: string): void {
   }
 }
 
-function tip(out: Buffer, branch: string | null): { branch: string; sha: string } {
+function tip(out: Buffer, branch: string): { branch: string; sha: string } {
   const lines = out.toString('utf8').trimEnd().split('\n');
-  if (branch === null) {
-    const symbolic = /^ref: refs\/heads\/([^\t]+)\tHEAD$/.exec(lines[0])?.[1];
-    if (!symbolic || !gitBranch(symbolic)) throw new Error('원격 기본 브랜치를 자동으로 확인하지 못했습니다');
-    branch = symbolic;
-    if (lines.length !== 2 || !lines[1].endsWith('\tHEAD')) throw new Error('원격 기본 브랜치 끝이 올바르지 않습니다');
-    lines[0] = lines[1].replace(/\tHEAD$/, `\trefs/heads/${branch}`); lines.length = 1;
-  }
   const [oid, ref, extra] = lines[0].split('\t');
   if (lines.length !== 1 || !gitSha(oid) || extra !== undefined || ref !== `refs/heads/${branch}`) throw new Error('원격 브랜치에서 확인할 커밋을 찾지 못했습니다');
   return { branch, sha: oid };
@@ -276,7 +269,7 @@ function locked(pkg: any, lock: any): { pkg: any; lock: any } {
   return { pkg: root, lock: { name: pkg.name, version: pkg.version, lockfileVersion: 3, requires: true, packages } };
 }
 
-/** One private, isolated Git object store per managed installation. Never invokes Git in a user's checkout. */
+/** A private, isolated Git object store for one check or update. Never invokes Git in a user's checkout. */
 export class GitRepository {
   private readonly workDir: string;
   private readonly home: string;
@@ -319,8 +312,7 @@ export class GitRepository {
         if (current.localIdentity !== pinned.localIdentity) throw new Error('설정한 로컬 Git 원격이 바뀌었습니다');
         remote = pathToFileURL(scratch).href;
       }
-      const ref = source.branch === null ? 'HEAD' : `refs/heads/${source.branch}`;
-      const listed = await this.cmd(['ls-remote', '--symref', '--', remote, ref], { limit: 8192, ssh });
+      const listed = await this.cmd(['ls-remote', '--', remote, `refs/heads/${source.branch}`], { limit: 8192, ssh });
       const found = tip(listed.out, source.branch);
       const budget = (): void => { packSize(join(this.repo, 'objects')); };
       budget();

@@ -3,7 +3,6 @@ import { CLAUDE_UPDATE, ClaudePermissionSelect, FolderDialog } from '/folders.js
 import { HealthRow, Trouble } from '/health.js';
 import { Lan } from '/lan.js';
 import { Tailnet } from '/settings.js';
-import { Update } from '/update.js';
 
 const PLATFORM = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' };
 
@@ -13,20 +12,19 @@ export function Devices({ state }) {
   return html`<main class="page"><header class="top"><button class="ghost only-small" aria-label="프로젝트 목록" onClick=${() => go('/')}><${Icon} name="back" /></button><h1>기기</h1>
       <div class="buttons"><button onClick=${force}><${Icon} name="refresh" />사용량 새로 읽기</button><button class="primary" onClick=${() => setPairing(true)}><${Icon} name="plus" />기기 추가</button></div></header>
     <div class="scroll"><div class="wide stack">
-      ${state.devices.map((d) => html`<${DeviceCard} key=${d.id} d=${d} here=${state.here} linked=${!!state.link?.url} limits=${limits.data?.filter((l) => l.device === d.id)} />`)}
+      ${state.devices.map((d) => html`<${DeviceCard} key=${d.id} d=${d} limits=${limits.data?.filter((l) => l.device === d.id)} />`)}
     </div></div>
     ${pairing && html`<${Dialog} title="기기 추가" onClose=${() => setPairing(false)}>${state.urls.length > 1 ? html`<${PairSteps} state=${state} onAdded=${() => setPairing(false)} />` : html`<p>다른 컴퓨터가 접속할 수 있게 먼저 tailnet이나 LAN에 여세요.</p><${Tailnet} state=${state} /><h3>Tailscale이 없다면</h3><${Lan} state=${state} />`}<//>`}</main>`;
 }
 
-function DeviceCard({ d, here, linked, limits }) {
+function DeviceCard({ d, limits }) {
   const [adding, setAdding] = useState(false), [name, setName] = useState(null), [keyFor, setKeyFor] = useState(null);
   const rename = () => { const v = name; setName(null); if (v !== null && v.trim() && v !== d.name) attempt(() => device(d.id, 'device.rename', { name: v })); };
   return html`<section class=${'device' + (d.online ? '' : ' off')}><header><${Icon} name="device" />
       <input class="title" aria-label="기기 이름" disabled=${!d.online} value=${name ?? d.name} onInput=${(e) => setName(e.target.value)} onBlur=${rename} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) e.target.blur(); }} />
-      <small>${PLATFORM[d.platform] ?? d.platform}${d.self ? ', 이 허브' : ''}${d.online ? '' : `, 꺼짐 (${when(d.lastSeen)})`}</small>
+      <small>${PLATFORM[d.platform] ?? d.platform}${d.self ? ', 이 허브' : ''}${d.version ? `, ${d.version}` : ''}${d.update?.once ? ', 대화로 업데이트 가능' : ''}${d.online ? '' : `, 꺼짐 (${when(d.lastSeen)})`}</small>
       ${d.online && html`<button class="ghost" title="설치된 도구 다시 찾기" aria-label="설치된 도구 다시 찾기" onClick=${() => attempt(() => device(d.id, 'device.refresh'), '다시 찾았습니다')}><${Icon} name="refresh" /></button>`}
       ${!d.self && html`<${Confirm} label="기기 빼기" again="정말 빼기" onConfirm=${() => attempt(() => api('DELETE', `/devices/${d.id}`), '기기를 뺐습니다')} />`}</header>
-    <${Update} d=${d} here=${here} linked=${linked} />
     <div class="backends">${d.backends.map((b) => { const l = limits?.find((x) => x.backend === b.id); return html`<div key=${b.id} class=${b.ready ? '' : 'off'}><div class="row"><b>${b.label}</b><small>${b.ready ? b.detail : b.kind === 'api' ? '키 없음' : '설치 안 됨'}</small></div>
         ${l && html`${l.windows.length > 0 && html`<${Limits} list=${l.windows} />`}${l.note && html`<small>${l.note}</small>`}${l.error && html`<small class="bad-text">${l.error}</small>`}`}
         <${Trouble} d=${d} id=${b.id} />
