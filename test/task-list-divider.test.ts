@@ -1,4 +1,4 @@
-import { FakeDevice, home } from './helpers.ts';
+import { FakeDevice, home, until } from './helpers.ts';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,12 +11,13 @@ import { chromeSession, eventually } from './chat-chrome.ts';
 
 const chrome = process.env.AOZ_TEST_CHROME;
 
-test('Chrome 작업 목록: 보이는 활성·종료 그룹 사이에만 구분선 하나를 표시', { skip: !chrome, timeout: 40_000 }, async (t) => {
-  const pid = 'prj_000000000001', store = new Store(':memory:'), dev = new FakeDevice();
+test('Chrome 작업 목록: 대기열 변경·재접속과 활성/종료 구분선', { skip: !chrome, timeout: 40_000 }, async (t) => {
+  const pid = 'prj_000000000001', other = 'prj_000000000002', store = new Store(':memory:'), dev = new FakeDevice();
   const devices = new Devices(store, dev as any), engine = new Engine(store, devices), now = Date.now();
   engine.pause();
   saveConfig({ setup: true });
-  store.insert('projects', { id: pid, name: '작업 목록', device_id: dev.id, backend: 'claude', work_backend: 'claude', created_at: now });
+  for (const [id, name] of [[pid, '작업 목록'], [other, '다른 프로젝트']])
+    store.insert('projects', { id, name, device_id: dev.id, backend: 'claude', work_backend: 'claude', created_at: now });
   // 만료는 이 버전의 엔진이 발행하지 않으므로 목록 입력으로만 시험한다.
   const add = (title: string, status: Task['status'] | 'expired', extra: Partial<Task> = {}) => store.insert('tasks', {
     project_id: pid, device_id: dev.id, folder_id: 'f1', label: 'repo', title, backend: 'claude', status,
@@ -59,13 +60,17 @@ test('Chrome 작업 목록: 보이는 활성·종료 그룹 사이에만 구분�
       windows: [{ name: '5시간', left: 0, resetsAt: now + 60_000 }], reserve: 5, since: now, read: now, next: now + 60_000 } : null);
     t.mock.method(engine.fallback, 'brief', () => ({ waiting: false, ready: ['codex'] }));
     const blocked = add('권한 대기', 'blocked'), stopped = add('중단', 'stopped'), worktree = add('통합 대기', 'blocked');
+    const dependent = add('선행 작업 대기', 'queued');
     const spec = { key: 'wt-test', repo: '/repo', paths: ['src'] };
     engine.worktrees.save(worktree, { requested: true, paths: spec.paths, dependsOn: [], status: 'ready', spec });
-    changed(worktree);
+    engine.worktrees.save(dependent, { requested: false, paths: [], dependsOn: [worktree], status: 'waiting', reason: `선행 작업 완료·통합 대기: ${worktree}` });
+    changed(dependent);
     const history = [stopped, expired, failed, done];
-    await expectList([resumed, held, worktree, blocked, running, ...history], stopped);
+    await expectList([running, resumed, held, dependent, worktree, blocked, ...history], stopped);
     assert.match(await js(`${row(held)}.textContent`), /사용량 회복 대기.*확인 필요/);
+    assert.match(await js(`${row(dependent)}.textContent`), /대기열 3번 \(실행 검토\).*선행 작업 완료·통합 대기/);
     assert.match(await js(`${row(worktree)}.textContent`), /통합 준비됨/);
+    for (const id of [running, worktree, blocked]) assert.doesNotMatch(await js(`${row(id)}.textContent`), /대기열/);
     assert.equal(await js(`${row(expired)}.querySelector('small').textContent.startsWith('만료 ')`), true);
     assert.deepEqual(await js(`[...document.querySelectorAll('.tasks .task-muted')].map(a => Number(a.parentElement.dataset.row))`), [stopped, done]);
 
@@ -85,9 +90,24 @@ test('Chrome 작업 목록: 보이는 활성·종료 그룹 사이에만 구분�
     // API가 정한 대기 순서와 행의 노드는 그대로 유지한다.
     await js(`window.heldLink = ${link(held)}`);
     assert.equal((await post('/control', { op: 'task move', params: { task: held, first: true } })).status, 200);
-    const reordered = [held, resumed, worktree, blocked, running, ...history];
-    await expectList(reordered, stopped);
+    await expectList([running, held, resumed, dependent, worktree, blocked, ...history], stopped);
     assert.ok(await js(`heldLink === ${link(held)} && heldLink.textContent.includes('대기열 1번')`));
+
+    // Miss a task event: opening the SSE stream again must pick up the saved queue, without a page reload.
+    await until(() => hub['streams'].size > 0);
+    for (const stream of hub['streams'].keys()) stream.destroy();
+    await until(() => hub['streams'].size === 0);
+    engine.moveTask(pid, dependent, { first: true });
+    const reordered = [running, dependent, held, resumed, worktree, blocked, ...history];
+    await expectList(reordered, stopped);
+    assert.ok(await js(`heldLink === ${link(held)} && heldLink.textContent.includes('대기열 2번')`));
+
+    const otherFirst = add('다른 대기 1', 'queued', { project_id: other }), otherSecond = add('다른 대기 2', 'queued', { project_id: other });
+    engine.moveTask(other, otherSecond, { first: true });
+    await js(`${query(`.side a[href="/p/${other}"]`)}.click()`);
+    await expectList([otherSecond, otherFirst]);
+    await js(`${query(`.side a[href="/p/${pid}"]`)}.click()`);
+    await expectList(reordered, stopped);
 
     // 첫 종료 행도 다른 행처럼 링크로 끌거나 열 수 있다.
     await eventually(() => js(`innerWidth === 1440`), '데스크톱 폭으로 복귀');
@@ -115,14 +135,14 @@ test('Chrome 작업 목록: 보이는 활성·종료 그룹 사이에만 구분�
     // 통합 완료/재지시가 오면 새로고침 없이 경계가 옮겨진다.
     engine.worktrees.save(worktree, { requested: true, paths: spec.paths, dependsOn: [], status: 'integrated', spec });
     store.update('tasks', { id: worktree }, { status: 'done' }); changed(worktree);
-    await expectList([held, resumed, blocked, running, worktree, ...history], worktree);
+    await expectList([running, dependent, held, resumed, blocked, worktree, ...history], worktree);
     assert.equal((await post(`/tasks/${stopped}/send`, { text: '이어서 작업' })).status, 200);
-    await expectList([held, resumed, stopped, blocked, running, worktree, expired, failed, done], worktree);
+    await expectList([running, dependent, held, resumed, stopped, blocked, worktree, expired, failed, done], worktree);
 
     // 종료 이력이 남아 있어도 최근 50개 필터 밖이면 선을 그리지 않는다.
     const newer = Array.from({ length: 50 }, (_, i) => add(`최신 실행 ${i}`, 'running')).reverse();
     changed(newer[0]);
-    await expectList([held, resumed, stopped, ...newer, running]);
+    await expectList([...newer, running, dependent, held, resumed, stopped]);
     assert.deepEqual(errors, []);
   });
 });

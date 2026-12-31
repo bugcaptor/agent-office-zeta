@@ -206,22 +206,24 @@ test('대기는 배정 기기, 나머지는 마지막 실행 기기를 우선한
   } finally { store.close(); }
 });
 
-test('프로젝트 작업 목록은 최신 50개 밖의 진행·대기 작업도 포함한다', () => {
+test('프로젝트 작업 목록은 최신 50개 밖의 진행·대기 작업도 포함한다', async () => {
   const { store, control } = setup();
   try {
-    const task = (status: Task['status'], project_id = 'p') => store.insert('tasks', { project_id, device_id: 'worker', folder_id: 'f', label: 'repo', title: status, backend: 'claude', status, created_at: 1, updated_at: 100 });
-    const past = task('failed'), running = task('running'), queued = task('queued');
+    const task = (status: Task['status'], project_id = 'p') => store.insert('tasks', { project_id, device_id: 'worker', folder_id: 'f', label: 'repo', title: status, backend: 'claude', status, next_prompt: status === 'queued' ? '일' : null, created_at: 1, updated_at: 100 });
+    const past = task('failed'), running = task('running'), queued = task('queued'), newer = task('queued');
     task('running', '다른 프로젝트');
     const recent = Array.from({ length: 50 }, () => task('done')).reverse();
     for (const [id, task_id, status, started_at] of [['prev', running, 'done', 5], ['now', running, 'running', 10], ['waiting', queued, 'done', 20]] as const) {
       store.insert('runs', { id, project_id: 'p', task_id, kind: 'task', backend: 'claude', status, device_id: 'worker', started_at });
     }
+    await control.run('task move', { task: newer, first: true });
     const view = control.projectTasks('p');
-    assert.deepEqual(view.map((t) => t.id), [queued, ...recent, running]);
-    assert.deepEqual([view[0], view.at(-1)!].map((t) => [t.status, t.startedAt, t.queuePosition]), [['queued', null, 1], ['running', 10, null]]);
+    assert.deepEqual(view.map((t) => t.id), [running, newer, queued, ...recent]);
+    assert.deepEqual(view.slice(0, 3).map((t) => [t.status, t.startedAt, t.queuePosition]), [['running', 10, null], ['queued', null, 1], ['queued', null, 2]]);
     assert.ok(!view.some((t) => t.id === past));
     store.update('tasks', { id: running }, { status: 'done' });
     store.update('tasks', { id: queued }, { status: 'stopped' });
+    store.update('tasks', { id: newer }, { status: 'stopped' });
     assert.deepEqual(control.projectTasks('p').map((t) => t.id), recent);
   } finally { store.close(); }
 });

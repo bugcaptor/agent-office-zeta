@@ -245,9 +245,18 @@ export class Control {
         const hold = this.hold(t), last = lastTaskExecution({ runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported });
         return { ...t, ...this.taskMode(t), hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
       });
-    const queued = new Map(list.filter((t) => t.status === 'queued').map((t) => [t.id, t]));
-    return [...this.p.engine.taskQueue.list(pid).map(({ id, queuePosition }) => ({ ...queued.get(id)!, queuePosition })),
-      ...list.filter((t) => t.status !== 'queued').map((t) => ({ ...t, queuePosition: null }))];
+    type Listed = (typeof list)[number];
+    const running: (Listed & { queuePosition: null })[] = [], other: typeof running = [], queued = new Map<number, Listed>();
+    for (const t of list) {
+      if (t.status === 'queued') queued.set(t.id, t);
+      else (t.status === 'running' ? running : other).push({ ...t, queuePosition: null });
+    }
+    // Use the scheduler's full scan, not the lane-local numbers, to order visible waiting tasks.
+    const waiting = this.p.engine.taskQueue.list(pid).flatMap(({ id, queuePosition }) => {
+      const t = queued.get(id);
+      return t ? [{ ...t, queuePosition }] : [];
+    });
+    return [...running, ...waiting, ...other];
   }
   taskRun(tid: number): (Pick<RunRow, 'id' | 'device_id' | 'error' | 'meta'> & RunDisplay) | null {
     return this.p.store.one(`SELECT r.id,r.device_id,r.error,r.meta,${RUN_DISPLAY} FROM runs r WHERE task_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1`, tid);

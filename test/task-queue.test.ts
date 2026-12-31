@@ -53,20 +53,28 @@ test('같은 쓰기 대기열의 이동을 원자적으로 저장해 재시작 �
   assert.throws(() => s.move(c, { before: blocker }), { status: 409 });
   const d = await s.work(p);
   assert.deepEqual(s.order(p), [c, a, b, d]);
-  assert.deepEqual(s.control.projectTasks(p).map((q) => [q.id, q.queuePosition]), [[c, 1], [a, 2], [b, 3], [d, 4], [blocker, null]]);
+  const initial = [[blocker, null], [c, 1], [a, 2], [b, 3], [d, 4]];
+  const listed = ({ control }: ReturnType<typeof office>) => control.projectTasks(p).map((q) => [q.id, q.queuePosition]);
+  assert.deepEqual(listed(s), initial);
   s.engine.pause(); store.close();
   const restored = new Store(file, { epoch: 6 }), next = office(t, { keep: true, store: restored, dev: s.dev });
   t.after(() => restored.close());
   next.engine.start(); next.engine.stop(); await settle();
   assert.deepEqual(next.order(p), [c, a, b, d]);
+  assert.deepEqual(listed(next), initial);
   assert.deepEqual(next.dev.replays, [[next.runs(blocker)[0].id, 0]]);
+  const scheduled = [c, a, b, d], ended: number[] = [];
   let current = blocker;
-  for (const id of [c, a, b, d]) {
+  for (const [i, id] of scheduled.entries()) {
     await next.finish(current);
+    ended.push(current);
     assert.deepEqual([next.task(id).status, next.runs(id).length], ['running', 1]);
+    assert.deepEqual(listed(next), [[id, null], ...scheduled.slice(i + 1).map((q, j) => [q, j + 1]), ...ended.toSorted((a, b) => b - a).map((q) => [q, null])]);
     assert.equal(next.store.one(`SELECT 1 FROM task_log WHERE task_id=? AND kind='queue'`, id), null);
     current = id;
   }
+  await next.finish(d);
+  assert.deepEqual(listed(next), [d, c, b, a, blocker].map((q) => [q, null]));
   assert.deepEqual(next.dev.stopped, []);
 });
 
@@ -74,9 +82,11 @@ test('프로젝트·기기·폴더의 경계를 지키고 공유 폴더에서 �
   const s = office(t), a = s.project('a'), b = s.project('b'), remote = 'dev_remote';
   s.store.insert('devices', { id: remote, token_hash: 'fake', info: { ...s.dev.info(), id: remote }, last_seen: 1 });
   s.store.insert('project_folders', { project_id: a, device_id: remote, folder_id: 'f1', label: 'remote' });
-  const blocker = await s.work(b), foreign = await s.work(b), first = await s.work(a), off1 = await s.work(a, { folder: 'remote' }), parallel = await s.start(a), second = await s.work(a), off2 = await s.work(a, { folder: 'remote' });
+  const blocker = await s.work(b), foreign = await s.work(b), parallel = await s.start(a);
+  const first = await s.work(a), off1 = await s.work(a, { folder: 'remote' }), second = await s.work(a);
+  const docs1 = await s.start(a), off2 = await s.work(a, { folder: 'remote' }), docs2 = await s.start(a);
   assert.deepEqual([s.task(blocker).status, s.task(parallel).status], ['running', 'running']);
-  assert.deepEqual(s.order(a), [first, off1, second, off2]);
+  assert.deepEqual(s.order(a), [first, off1, second, docs1, off2, docs2]);
   const by: Caller = { kind: 'project', project: s.store.project(a)!, chain: { depth: 0, hops: 0, person: true } };
   await assert.rejects(s.control.run('task move', { task: foreign, first: true }, by), { status: 404 });
   await assert.rejects(s.control.run('task move', { task: first, before: foreign }, by), { status: 404 });
@@ -84,9 +94,16 @@ test('프로젝트·기기·폴더의 경계를 지키고 공유 폴더에서 �
   await assert.rejects(s.control.run('task queue', { project: b }, by), { status: 403 });
   await assert.rejects(s.control.run('task move', { task: first, first: true }, { ...by, chain: { ...by.chain, person: false } }), { status: 403 });
   assert.throws(() => s.move(first, { before: off1 }), { status: 409 });
-  // Reordering the offline lane cannot move its slots or delay work in the other lanes.
-  s.move(off2, { first: true }); s.move(second, { first: true });
-  assert.deepEqual(s.order(a), [second, off2, first, off1]);
+  assert.throws(() => s.move(first, { before: docs1 }), { status: 409 });
+  // Lane slots stay interleaved, even when an earlier slot of one lane has a higher number than another lane.
+  s.move(off2, { first: true }); s.move(second, { first: true }); s.move(docs2, { first: true });
+  assert.deepEqual(s.order(a), [second, off2, first, docs2, off1, docs1]);
+  const positions = (rows: { id: number; queuePosition: number | null }[]) => rows.map((q) => [q.id, q.queuePosition]);
+  const check = (queue: number[][]) => {
+    assert.deepEqual(positions(s.control.queueView(a)), queue);
+    assert.deepEqual(positions(s.control.projectTasks(a).filter((q) => q.status === 'queued')), queue);
+  };
+  check([[second, 1], [off2, 1], [first, 2], [docs2, 1], [off1, 2], [docs1, 2]]);
   assert.deepEqual(s.order(b), [foreign]);
   await s.finish(blocker);
   assert.deepEqual([s.task(foreign).status, s.task(second).status], ['running', 'queued']);
@@ -111,6 +128,8 @@ test('프로젝트·기기·폴더의 경계를 지키고 공유 폴더에서 �
   assert.equal(s.runs(off2).length, 1);
   await s.finish(foreign);
   assert.deepEqual([s.task(second).status, s.task(first).status, s.task(off2).status, s.task(parallel).status], ['running', 'queued', 'running', 'running']);
+  assert.deepEqual(s.control.projectTasks(a).slice(0, 3).map((q) => q.id), [off2, second, parallel]);
+  check([[first, 1], [off1, 1], [docs2, 1], [docs1, 2]]);
 });
 
 test('높은 순위도 구독·전환 확인을 건너뛰지 않으며 같은 폴더의 실행 가능한 작업은 시작한다', async (t) => {
@@ -129,6 +148,9 @@ test('높은 순위도 구독·전환 확인을 건너뛰지 않으며 같은 �
   assert.equal(f.brief(held2).waiting, true);
   const eligible = await s.work(p, { backend: 'claude' });
   assert.deepEqual(s.order(p), [held2, held1]); assert.equal(s.task(eligible).status, 'running');
+  assert.deepEqual(s.control.projectTasks(p).map((q) => [q.id, q.status, q.queuePosition, q.hold?.kind]), [
+    [eligible, 'running', null, undefined], [held2, 'queued', 1, 'exhausted'], [held1, 'queued', 2, 'exhausted'],
+  ]);
   assert.equal(s.runs(held1).length + s.runs(held2).length, 0);
   s.dev.windows.codex = [win('5시간', 10, START + 3 * HOUR)]; s.dev.forget();
   await s.pass(2 * HOUR + 10 * MIN); await s.finish(eligible);
@@ -183,7 +205,7 @@ test('실제 aoz 블록, 명령 도움말, CLI/HTTP를 통해 같은 순서를 �
   assert.deepEqual(JSON.parse((await cli('move', String(b), '--before', String(c))).stdout).order, [b, c, a]);
   assert.deepEqual(JSON.parse((await cli('queue', '--project', p)).stdout).map((q: any) => q.id), [b, c, a]);
   const view = await (await get(`/projects/${p}`)).json() as any;
-  assert.deepEqual(view.tasks.filter((q: any) => q.status === 'queued').map((q: any) => q.id), [b, c, a]);
+  assert.deepEqual(view.tasks.map((q: any) => [q.id, q.queuePosition]), [[running, null], [b, 1], [c, 2], [a, 3]]);
   const detail = await (await get(`/tasks/${b}`)).json() as any;
   assert.deepEqual(detail.log.map((r: any) => r.kind), ['user'], '순위 메타데이터는 사용자 이력이 아니다');
   assert.match((await cli('start', '--help')).stdout, /--read-only/);
