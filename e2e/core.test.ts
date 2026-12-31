@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -245,6 +245,136 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
     assert.equal(f.git(repo, 'status', '--porcelain'), '');
     assert.equal(readFileSync(join(repo, 'cancel.txt'), 'utf8'), 'before cancel\n');
     assert.equal(readFileSync(join(cancel.cwd, 'cancel.txt'), 'utf8'), 'after cancel\n');
+  });
+});
+
+test('Worktree 없이 검증된 파일만 병렬 수정하고 공유 Git·중단·재연결의 변경을 보존', { timeout }, async (t) => {
+  const f = fixture(t), gates = new Map<string, () => void>(), replies = new Map<string, string[]>();
+  const targets: Record<string, string> = { left: 'left.txt', right: 'src/right.txt', recover: 'left.txt', later: 'spare.txt' };
+  const model = createServer(async (req, res) => {
+    try {
+      if (req.url === '/models') { res.end('{"data":[{"id":"fixture/editor","supported_parameters":["tools"]}]}'); return; }
+      if (req.url === '/key') { res.end('{"data":{}}'); return; }
+      assert.equal(req.url, '/chat/completions');
+      let input = ''; for await (const chunk of req) input += chunk;
+      const { messages, tools } = JSON.parse(input);
+      assert.deepEqual(tools.map((tool: any) => tool.function.name), ['read_file', 'list_dir', 'search', 'write_file', 'edit_file']);
+      const user = messages.findLastIndex((m: any) => m.role === 'user'), job = /Fixture scope ([a-z-]+)/.exec(messages[user].content)?.[1] ?? '';
+      assert.ok(targets[job], `예기치 않은 모델 실행: ${job}`);
+      assert.match(messages[0].content, /share the original checkout/);
+      const answers = messages.slice(user).filter((m: any) => m.role === 'tool').map((m: any) => m.content);
+      const list = [['write_file', { path: targets[job], content: `scoped ${job}\n` }], ['write_file', { path: 'user.txt', content: 'must not overwrite' }],
+        ['write_file', { path: '.git/index', content: 'must not touch the index' }], ['run_command', { command: 'git add -A' }]];
+      const delta = answers.length ? { content: '지정 파일 수정 완료\n\n```aoz\n{"do":"task.result","status":"success"}\n```' } : {
+        tool_calls: list.map(([name, args], index) => ({ index, id: `${job}-${index}`, function: { name, arguments: JSON.stringify(args) } })),
+      };
+      if (answers.length) {
+        replies.set(job, answers);
+        if (job !== 'later') await new Promise<void>((resolve) => { gates.set(job, resolve); res.once('close', resolve); });
+      }
+      if (!res.destroyed) res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: answers.length ? 'stop' : 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+    } catch (error) { res.writeHead(500).end(String(error)); }
+  });
+  t.after(() => { model.close(); model.closeAllConnections(); });
+  await new Promise<void>((ok, no) => model.once('error', no).listen(0, '127.0.0.1', ok));
+  const address = model.address();
+  assert(address && typeof address !== 'string');
+  const hub = await f.daemon('hub'), device = await f.daemon('device', { url: `http://127.0.0.1:${address.port}`, key: 'scoped-edit-fixture' });
+  await hub.api('POST', '/setup', { done: true });
+  const local = (await hub.api('GET', '/state')).devices[0].id, remote = (await device.api('GET', '/state')).devices[0].id;
+  const pair = await hub.api('POST', '/pair-code');
+  await device.api('POST', '/link', { url: hub.origin, code: pair.code });
+  const connect = () => eventually(async () => (await hub.api('GET', '/state')).devices.some((d: any) => d.id === remote && d.online), '범위 실행 기기 연결');
+  await connect();
+
+  const repo = join(f.home, 'original'), src = join(repo, 'src'), other = join(f.home, 'independent');
+  mkdirSync(src, { recursive: true }); mkdirSync(other);
+  for (const file of ['left.txt', 'src/right.txt', 'spare.txt', 'staged.txt', 'user.txt', 'hard.txt']) writeFileSync(join(repo, file), `before ${file}\n`);
+  for (const folder of [repo, other]) {
+    f.git(folder, 'init', '--quiet', '--initial-branch=main', '--template=');
+    f.git(folder, 'add', '.'); f.git(folder, 'commit', '-qm', 'base', '--allow-empty');
+  }
+  writeFileSync(join(repo, 'staged.txt'), 'already staged\n'); f.git(repo, 'add', '--', 'staged.txt');
+  writeFileSync(join(repo, 'user.txt'), 'keep local change\n');
+  const hard = join(repo, 'hard.txt'), outside = join(f.home, 'outside.txt');
+  writeFileSync(outside, 'outside\n'); unlinkSync(hard); linkSync(outside, hard);
+  const index = join(repo, '.git', 'index'), savedIndex = readFileSync(index), base = f.git(repo, 'rev-parse', 'HEAD');
+  const { id } = await project(hub, remote, repo, '원본 병렬'), nested = await project(hub, remote, src, '같은 Git 하위 폴더'),
+    peer = await project(hub, local, repo, '별도 기기 같은 저장소'), independent = await project(hub, remote, other, '별도 저장소');
+  const policy = await hub.api('GET', `/projects/${id}/worktree`);
+  assert.equal(policy.effective.enabled, false);
+  const edit = async (job: string, paths: string[], worktree?: boolean) => (await hub.api('POST', `/projects/${id}/tasks`, {
+    folder: 'repo', title: job, instructions: `Fixture scope ${job}`, backend: 'openrouter', model: 'fixture/editor', paths, worktree,
+  })).id as number;
+  const cli = async (pid: string, job: string, paths?: string[], dependsOn?: number[]) => (await hub.api('POST', `/projects/${pid}/tasks`, {
+    folder: 'repo', title: job, instructions: `Fixture job: ${job}`, paths, dependsOn,
+  })).id as number;
+  const stop = (task: number) => hub.api('POST', `/tasks/${task}/stop`);
+  const queued = (task: number) => waitTask(hub, task, (x) => x.status === 'queued' && /작업 완료 대기/.test(x.queueWait), '충돌한 작업은 대기');
+  const done = (task: number) => waitTask(hub, task, (x) => x.goal?.outcome === 'success', '목표 성공');
+  const left = await edit('left', ['left.txt']), right = await edit('right', ['src/right.txt']);
+  for (const [task, job] of [[left, 'left'], [right, 'right']] as const) {
+    await waitTask(hub, task, (x) => x.status === 'running' && x.scopedEdit && gates.has(job), '두 원본 파일의 동시 수정');
+    const [write, other, metadata, shell] = replies.get(job)!;
+    assert.match(write, /저장/); assert.match(other, /수정 파일 밖/); assert.match(metadata, /수정 파일 밖/); assert.match(shell, /쓸 수 없는 도구/);
+  }
+  assert.equal(readFileSync(join(repo, 'left.txt'), 'utf8'), 'scoped left\n');
+  assert.equal(readFileSync(join(repo, 'src/right.txt'), 'utf8'), 'scoped right\n');
+  assert.deepEqual(readFileSync(index), savedIndex);
+  assert.ok(!existsSync(join(repo, '.worktrees')));
+  await done(await cli(independent.id, 'independent'));
+  assert.equal(JSON.parse(readFileSync(join(f.gates, 'independent.started'), 'utf8')).cwd, other);
+  const isolation = await edit('isolated', ['spare.txt'], true);
+  await waitTask(hub, isolation, (x) => x.status === 'queued' && /정책이 꺼져/.test(x.queueWait), '별도 격리 요청은 원본에서 시작하지 않음');
+  const overlap = await edit('overlap', ['left.txt']); await queued(overlap);
+  const directory = await edit('directory', ['src']); await queued(directory);
+  const alias = await edit('alias', ['hard.txt']); await queued(alias);
+  const serial = await cli(id, 'hold', ['spare.txt']); await queued(serial);
+  const later = await edit('later', ['spare.txt']); await queued(later);
+  const sub = await cli(nested.id, 'subfolder'), sameGit = await cli(peer.id, 'peer');
+  await queued(sub); await queued(sameGit);
+  const sharedIndex = join(other, '.git', 'index');
+  if (existsSync(sharedIndex)) unlinkSync(sharedIndex);
+  linkSync(index, sharedIndex);
+  const indexWait = await cli(independent.id, 'shared-index');
+  await queued(indexWait); // A distinct common directory alone is not proof of a distinct index.
+  await stop(indexWait);
+  unlinkSync(sharedIndex);
+  for (const job of ['hold', 'subfolder', 'peer', 'shared-index']) assert.ok(!existsSync(join(f.gates, `${job}.started`)));
+  assert.ok(!replies.has('later'));
+
+  await browser(f.home, hub.origin, async (b) => {
+    const taskPath = `/p/${id}/tasks/${left}`;
+    await b.open(taskPath);
+    await b.text('.panel .lead', '범위 제한 파일 수정');
+    await stop(overlap);
+    await b.button('.panel button', '작업 중단');
+    await b.text('.panel .lead', '중단');
+    for (const task of [isolation, directory, alias, serial, sub, sameGit]) await stop(task);
+    await done(later);
+    assert.equal(readFileSync(join(repo, 'left.txt'), 'utf8'), 'scoped left\n');
+    assert.equal(readFileSync(join(repo, 'src/right.txt'), 'utf8'), 'scoped right\n');
+    assert.equal((await detail(hub, right)).status, 'running');
+
+    await hub.stop(); await b.text('.offline', '연결이 끊겼습니다');
+    await hub.start(); await connect(); await b.wait(`!${el('.offline')}`, '원본 병렬 작업의 대기열 재연결');
+    assert.equal((await detail(hub, right)).status, 'running');
+    await b.fill('.panel textarea[aria-label="이 작업에 이어서 지시"]', 'Fixture scope recover');
+    await b.button('.panel button', '명시적으로 재개');
+    await waitTask(hub, left, (x) => x.status === 'running' && x.scopedEdit && gates.has('recover'), '중단된 파일만 다시 수정');
+    const commit = await cli(id, 'serial-commit', undefined, [left, right]);
+    gates.get('recover')!(); await done(left);
+    assert.equal((await detail(hub, commit)).status, 'queued');
+    assert.ok(!existsSync(join(f.gates, 'serial-commit.started')));
+    assert.deepEqual(readFileSync(index), savedIndex, '파일 작업은 인덱스를 바꾸지 않음');
+    assert.equal(f.git(repo, 'rev-parse', 'HEAD'), base, '파일 작업은 커밋하지 않음');
+    gates.get('right')!(); await done(right); await done(commit);
+    assert.deepEqual(f.git(repo, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').split(/\r?\n/), ['left.txt', 'src/right.txt']);
+    assert.equal(f.git(repo, 'diff', '--cached', '--name-only'), 'staged.txt');
+    assert.equal(readFileSync(join(repo, 'user.txt'), 'utf8'), 'keep local change\n');
+    assert.equal(readFileSync(join(repo, 'spare.txt'), 'utf8'), 'scoped later\n');
+    assert.equal(readFileSync(outside, 'utf8'), 'outside\n');
+    assert.deepEqual(await hub.api('GET', `/projects/${id}/worktree`), policy);
   });
 });
 

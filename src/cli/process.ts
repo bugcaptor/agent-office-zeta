@@ -43,6 +43,7 @@ export function childEnv(extra: Record<string, string> = {}, worktree = false): 
   return env;
 }
 const GIT_REDIRECT = /^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|QUARANTINE_PATH|PREFIX|NAMESPACE|SHALLOW_FILE|GRAFT_FILE|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/i;
+export const inheritedGitRedirect = (): boolean => Object.keys(process.env).some((key) => GIT_REDIRECT.test(key) || /^GIT_(?:CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM)$/i.test(key));
 const KEEP = new Set(['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'CLAUDE_CODE_GIT_BASH_PATH']);
 
 const META = /([()\][%!^"`<>&|;, *?])/g;

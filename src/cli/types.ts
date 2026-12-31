@@ -1,3 +1,5 @@
+import type { ScopedEdit, Workspace } from './workspace.ts';
+
 export const CLI_IDS = ['claude', 'codex', 'pi', 'agy'] as const;
 export interface WorkModel { id: string; efforts: string[] }
 
@@ -49,6 +51,10 @@ export interface RunSpec {
   /** work에서만 쓴다. 등록된 폴더의 id. */
   folderId?: string;
   worktree?: WorktreeSpec;
+  /** Device-inspected original checkout; checked again before launch. */
+  workspace?: Workspace;
+  /** Only accepted by the versioned file-only run RPC. */
+  scopedEdit?: ScopedEdit;
   /** Per-task enforced read-only mode, never inferred from prompt text or folder access. */
   readOnly?: boolean;
   /** Opaque device-local selection for a Pi worker; rechecked on every launch. */

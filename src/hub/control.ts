@@ -220,7 +220,8 @@ export class Control {
   taskMode(t: Pick<Task, 'id' | 'status' | 'device_id' | 'project_id'>) {
     const { engine, store, devices } = this.p, worktree = engine.worktrees.view(t.id), readOnly = store.taskReadOnly(t.id);
     const goal = engine.goals.goal(t), { held, retry } = engine.goals.state(t.id);
-    return { goal, completion: engine.goals.policy(t.id), dependencies: engine.dependencies(t), queueWait: engine.taskWait(t), held, retry,
+    const scope = engine.worktrees.record(t.id), editPaths = !scope?.requested && scope?.paths.length ? scope.paths : undefined;
+    return { goal, ...(editPaths ? { editPaths, scopedEdit: t.status !== 'queued' && !!engine.goals.lastRun(t.id)?.meta.scopedEdit } : {}), completion: engine.goals.policy(t.id), dependencies: engine.dependencies(t), queueWait: engine.taskWait(t), held, retry,
       ...(worktree ? { worktree: { ...worktree, canIntegrate: worktree.canIntegrate && (goal?.outcome === 'integration' || !!goal?.legacy) } } : {}),
       ...(readOnly ? { readOnly, ...(t.status === 'queued' && !devices.online(t.device_id) ? { readOnlyWaiting: '읽기 전용 작업의 실행 기기가 오프라인입니다' } : {}) } : {}) };
   }
@@ -513,7 +514,7 @@ export const OPS: Record<string, Op> = {
     const p = by.kind === 'project' ? c.project(by.project.id) : c.project(a.project);
     return projectSkills(c.p.store, c.p.devices, p, a);
   } },
-  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, device: { doc: '스킬 지정 시 skill list의 기기 id' }, skill: { doc: 'skill list 후보의 스킬 id' }, confirmed: { doc: '스킬·읽기 전용 작업의 기본 백엔드/모델과 다른 실행 대상을 사용자가 확인함', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, read_only: { doc: '강제 읽기 전용 조사 (JSON: readOnly). 지원 기기와 OpenRouter 필요', type: 'boolean' }, paths: { doc: '작업할 저장소 상대 경로 (쉼표로 구분 또는 JSON 배열)' }, depends_on: { doc: '먼저 성공해야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' }, review: { doc: '완료 확인 주체: lead 또는 user' }, changed_paths: { doc: 'Worktree 커밋에 반드시 포함할 등록 파일 경로 (쉼표 구분). JSON에서는 completion:{review?,changedPaths?}' } },
+  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름', required: true }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, device: { doc: '스킬 지정 시 skill list의 기기 id' }, skill: { doc: 'skill list 후보의 스킬 id' }, confirmed: { doc: '스킬·읽기 전용 작업의 기본 백엔드/모델과 다른 실행 대상을 사용자가 확인함', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, read_only: { doc: '강제 읽기 전용 조사 (JSON: readOnly). 지원 기기와 OpenRouter 필요', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). Worktree 없이 병렬 파일 수정은 추적된 정확한 기존 파일만' }, depends_on: { doc: '먼저 성공해야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' }, review: { doc: '완료 확인 주체: lead 또는 user' }, changed_paths: { doc: 'Worktree 커밋에 반드시 포함할 등록 파일 경로 (쉼표 구분). JSON에서는 completion:{review?,changedPaths?}' } },
     run: (c, a, by) => {
       const p = c.project(a.project);
       if (a.skill !== undefined && by.kind === 'project' && p.id !== by.project.id) throw new HttpError(403, '스킬 작업은 자기 프로젝트에서만 시작할 수 있습니다');

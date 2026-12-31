@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, opendirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { track } from '../cli/orphans.ts';
 import { childEnv, kill } from '../cli/process.ts';
 import type { Access } from '../cli/types.ts';
+import type { ScopedEdit } from '../cli/workspace.ts';
+import { scopedFile } from '../device/worktree.ts';
 
 const MAX_OUTPUT = 30_000;
 const SKIP = new Set(['.git', 'node_modules', 'target', 'dist', 'build', '.venv', '__pycache__']);
@@ -30,6 +32,43 @@ const EXEC = [tool('run_command', 'Run a shell command in the folder. Stops afte
  */
 export const toolsFor = (access: Access): unknown[] => [...READ, ...(access === 'read' ? [] : WRITE), ...(access === 'full' ? EXEC : [])];
 export const readOnlyTools = (): unknown[] => STRICT_READ;
+export const scopedEditTools = (): unknown[] => [...STRICT_READ, ...WRITE];
+
+/** Do not delegate a scoped write to the generic dispatcher (it can create files or execute commands). */
+export function useScopedEditTool(name: string, args: any, scope: ScopedEdit, signal: AbortSignal): string {
+  const { workspace: { folderPath }, paths, fileIds } = scope;
+  if (name !== 'edit_file' && name !== 'write_file') {
+    if (!STRICT_READ.some((t) => t.function.name === name)) throw new Error(`범위 제한 수정에서 쓸 수 없는 도구입니다: ${name}`);
+    return useReadOnlyTool(name, args, folderPath, signal);
+  }
+  signal.throwIfAborted();
+  const index = paths.indexOf(args?.path);
+  if (index < 0) throw new Error('등록된 수정 파일 밖에는 쓸 수 없습니다');
+  const { at, entry, id } = scopedFile(folderPath, paths[index]);
+  if (id !== fileIds[index]) throw new Error('확인한 수정 파일이 바뀌었습니다');
+  const fd = openSync(at, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const open = fstatSync(fd, { bigint: true });
+    if (!open.isFile() || open.nlink !== 1n || open.dev !== entry.dev || open.ino !== entry.ino || realpathSync(at) !== at) throw new Error('수정 파일이 바뀌었습니다');
+    let content: unknown = args.content;
+    if (name === 'edit_file') {
+      if (typeof args.old_text !== 'string' || !args.old_text || typeof args.new_text !== 'string') throw new Error('바꿀 텍스트가 올바르지 않습니다');
+      if (open.size > MAX_READ_BYTES) throw new Error('수정 파일의 크기 한도를 넘었습니다');
+      const old = readFileSync(fd, 'utf8');
+      if (old.split(args.old_text).length !== 2) throw new Error('old_text는 정확히 한 번 나와야 합니다');
+      content = old.replace(args.old_text, () => args.new_text);
+    }
+    if (typeof content !== 'string') throw new Error('저장할 텍스트가 올바르지 않습니다');
+    const data = Buffer.from(content);
+    for (let offset = 0; offset < data.length;) {
+      const wrote = writeSync(fd, data, offset, data.length - offset, offset);
+      if (!wrote) throw new Error('파일에 쓸 수 없습니다');
+      offset += wrote;
+    }
+    ftruncateSync(fd, data.length);
+    return '저장했습니다';
+  } finally { closeSync(fd); }
+}
 
 // Separate, exhaustive dispatcher: no fall-through to generic shell/file-write tools.
 // Reject symlinks, junctions, special files and Windows device/stream syntax. Never open for writing.

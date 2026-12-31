@@ -91,6 +91,7 @@ function TaskView({ pid, id, state, tasks }) {
     <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><h2>${t.title}</h2><p class="dim task-meta"><span><i class=${dot(t)} />${taskPhase(t)}, ${t.label}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
       <${ExecutionInfo} task=${t} />
       ${t.readOnly && html`<p class="dim">읽기 전용 조사 · 현재 작업 폴더${t.readOnlyWaiting ? ` · ${t.readOnlyWaiting}` : ''}</p>`}
+      ${t.editPaths && html`<p class="dim">${t.scopedEdit ? '범위 제한 파일 수정 · 셸/Git 실행 없음' : '등록한 수정 경로'}: ${t.editPaths.join(', ')}</p>`}
       ${t.requested && html`<p class="requested">요청한 AI: ${brainName(t.requested)}</p>`}
       ${t.requestedPermissionMode && html`<p class="dim">${t.status === 'queued' ? '이전 실행 ' : ''}Claude 권한: 요청 ${t.requestedPermissionMode} · 보고 ${t.permissionMode ?? '확인되지 않음'}</p>`}
       ${u.runs > 0 && html`<p class="dim">토큰 ${tokens(u.input + u.cache_read + u.cache_write)} 읽음 (캐시 ${hitRate(u)}%), ${tokens(u.output)} 씀, ${u.unpriced ? '비용 알 수 없음' : `약 ${money(u.cost)}`}</p>`}

@@ -6,7 +6,7 @@ import { hasTokenCounts, noTokens } from '../cli/types.ts';
 import { clip, dataDir, digest, errorText, imageType, writeAtomic } from '../util.ts';
 import { secret } from './secrets.ts';
 import { validateReadOnlyRun } from '../cli/read-only.ts';
-import { readOnlyTools, toolsFor, useReadOnlyTool, useTool } from './tools.ts';
+import { readOnlyTools, scopedEditTools, toolsFor, useReadOnlyTool, useScopedEditTool, useTool } from './tools.ts';
 
 const base = (): string => process.env.OPENROUTER_BASE_URL ?? 'https://openrouter.ai/api/v1';
 const MAX_STEPS = 100;
@@ -223,10 +223,11 @@ async function request(body: any, signal: AbortSignal, onText: (d: string) => vo
 }
 
 /** API 직접 호출. 대화는 요청 한 번, 작업은 도구를 다 쓸 때까지 반복한다. */
-export async function runApi(spec: RunSpec, folder: { path: string; access: Access } | null, signal: AbortSignal, emit: (e: RunEvent) => void): Promise<{ text: string; error?: string; failure?: RunFailure }> {
+export async function runApi(spec: RunSpec, folder: { path: string; access: Access } | null, signal: AbortSignal, emit: (e: RunEvent) => void, authorizeEdit?: () => unknown): Promise<{ text: string; error?: string; failure?: RunFailure }> {
   validateReadOnlyRun(spec);
-  const readOnly = spec.readOnly === true;
+  const readOnly = spec.readOnly === true, scoped = spec.scopedEdit;
   if (readOnly && !folder) throw new Error('읽기 전용 실행에 등록된 폴더가 없습니다');
+  if (scoped && (readOnly || folder?.access !== 'work' || folder.path !== scoped.workspace.folderPath)) throw new Error('수정 범위의 등록 폴더·권한이 바뀌었습니다');
   if (!spec.model) return { text: '', error: 'OpenRouter는 모델을 지정해야 합니다. 예: anthropic/claude-sonnet-5.6' };
   loadWindows();
   const session = spec.session ?? randomUUID();
@@ -250,7 +251,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
       if (step && text && !text.endsWith('\n')) emit({ t: 'text', delta: '\n\n' });
       const { message, usage, finish } = await request({
         model: spec.model, session_id: session, messages: withCacheMarks(spec.model, messages, ttl),
-        ...(readOnly ? { tools: readOnlyTools(), provider: { allow_fallbacks: false } } : folder ? { tools: toolsFor(folder.access) } : {}), ...(spec.effort ? { reasoning: { effort: spec.effort } } : {}),
+        ...(readOnly ? { tools: readOnlyTools(), provider: { allow_fallbacks: false } } : scoped ? { tools: scopedEditTools() } : folder ? { tools: toolsFor(folder.access) } : {}), ...(spec.effort ? { reasoning: { effort: spec.effort } } : {}),
       }, signal, (delta) => emit({ t: 'text', delta }), (model) => emit({ t: 'model', model }), !readOnly).catch((e) => {
         emit({ t: 'usage-part', at: Date.now(), model: spec.model, tokens: null });
         throw e;
@@ -280,11 +281,13 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
       }
       if (!folder) { error = '도구 없는 대화에서 도구를 불렀습니다'; messages.pop(); break; }
       for (const call of message.tool_calls) {
+        authorizeEdit?.();
         let result: string;
         try {
           const args = JSON.parse(call.function.arguments || '{}');
           emit({ t: 'tool', name: call.function.name, detail: clip(String(args.command ?? args.path ?? args.pattern ?? ''), 200) });
-          result = readOnly ? useReadOnlyTool(call.function.name, args, folder.path, signal) : await useTool(call.function.name, args, folder.path, folder.access, signal, spec.runId, !!spec.worktree);
+          result = readOnly ? useReadOnlyTool(call.function.name, args, folder.path, signal) : scoped ? useScopedEditTool(call.function.name, args, scoped, signal) :
+            await useTool(call.function.name, args, folder.path, folder.access, signal, spec.runId, !!spec.worktree);
         } catch (e) { result = `오류: ${errorText(e)}`; }
         messages.push({ role: 'tool', tool_call_id: call.id, content: result });
       }
@@ -301,8 +304,9 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
     if (last.role === 'assistant' && !last.tool_calls) break;
     messages.pop();
   }
-  // Keep even an empty read-only session so a bounded retry can resume the very same id.
-  if (readOnly || messages.some((m) => m.role === 'assistant')) writeAtomic(file(session, readOnly), JSON.stringify({ model: spec.model, messages } satisfies Saved));
+  // Scoped edits can already be on disk before the first final answer. Save the session
+  // (without its unfinished tool turn) so an explicit resume can inspect those files.
+  if (readOnly || scoped || messages.some((m) => m.role === 'assistant')) writeAtomic(file(session, readOnly), JSON.stringify({ model: spec.model, messages } satisfies Saved));
   if (measured) emit({ t: 'usage', tokens, cumulative: false, costUsd: priced ? cost : undefined, context: context || undefined, window: finite(windows?.of.get(spec.model)), model: spec.model, ttl: tokens.cacheWrite1h ? '1h' : undefined });
   return { text, error, failure };
 }

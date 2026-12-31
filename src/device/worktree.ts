@@ -2,8 +2,9 @@ import { execFile, spawn } from 'node:child_process';
 import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
-import { which } from '../cli/process.ts';
+import { inheritedGitRedirect, which } from '../cli/process.ts';
 import type { WorktreeResult, WorktreeSpec } from '../cli/types.ts';
+import { disjointEdits, pathOverlap, validEditPath, workspaceOverlap, type ScopedEdit, type Workspace } from '../cli/workspace.ts';
 import { clip, errorText, writeAtomic } from '../util.ts';
 
 interface Repo { root: string; common: string; gitDir: string }
@@ -19,7 +20,7 @@ interface Journal extends WorktreeSpec {
   applying?: { from: string; target: string };
   result?: WorktreeResult;
 }
-export interface WorktreeInspection { repo?: string; reason?: string; unsupported?: boolean }
+export interface WorktreeInspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace }
 export interface WorktreeCheckout {
   path: string;
   resumed: boolean;
@@ -27,7 +28,7 @@ export interface WorktreeCheckout {
   finish(accept?: () => void): Promise<WorktreeResult>;
   fail(reason: string): WorktreeResult;
 }
-interface Lease { kind: 'direct' | 'worktree' | 'integration'; path: string; repo?: string; key?: string }
+interface Lease { kind: 'direct' | 'worktree' | 'integration'; path: string; repo?: string; key?: string; workspace?: Workspace; scopedEdit?: ScopedEdit }
 
 const KEY = /^wt-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -51,7 +52,7 @@ class GitError extends Error {
   }
 }
 
-function gitCommand(args: string[]) {
+function gitCommand(args: string[], inspectUserConfig = false) {
   const executable = gitFile();
   if (!executable) throw new Error('Git executable not available');
   const binary = realpathSync(executable);
@@ -60,12 +61,21 @@ function gitCommand(args: string[]) {
     GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0',
     GIT_AUTHOR_NAME: 'Agent Office', GIT_AUTHOR_EMAIL: 'agent-office@localhost',
     GIT_COMMITTER_NAME: 'Agent Office', GIT_COMMITTER_EMAIL: 'agent-office@localhost' });
+  if (inspectUserConfig) {
+    // Only rev-parse uses this path; it must see the same checkout config as an ordinary worker.
+    for (const key of ['GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM']) {
+      if (process.env[key] === undefined) delete env[key]; else env[key] = process.env[key];
+    }
+  }
   // An executable is not a directory. Git won't find any hooks under this path.
   return { binary, env, argv: ['-c', `core.hooksPath=${binary}`, ...GIT_CONFIG.flatMap((c) => ['-c', c]), ...args] };
 }
 
-async function git(cwd: string, ...args: string[]): Promise<string> {
-  const { binary, env, argv } = gitCommand(args);
+const git = (cwd: string, ...args: string[]): Promise<string> => callGit(cwd, args);
+const discoverGit = (cwd: string, ...args: string[]): Promise<string> => callGit(cwd, ['rev-parse', ...args], true);
+
+async function callGit(cwd: string, args: string[], inspectUserConfig = false): Promise<string> {
+  const { binary, env, argv } = gitCommand(args, inspectUserConfig);
   return new Promise((ok, no) => {
     execFile(binary, argv,
       { cwd, env, timeout: 15_000, maxBuffer: 16 * 1024 * 1024, encoding: 'buffer', windowsHide: true }, (e, stdout, stderr) => {
@@ -117,11 +127,71 @@ export function validateWorktreeSpec(spec: WorktreeSpec): void {
 
 /** The common directory is available for overlap detection even for linked, bare and nested registrations. */
 export async function worktreeRepo(path: string): Promise<string | undefined> {
-  try { return realpathSync(resolve(path, line(await git(path, 'rev-parse', '--git-common-dir')))); }
+  return commonRepo(path, () => git(path, 'rev-parse', '--git-common-dir'));
+}
+
+async function commonRepo(path: string, probe: () => Promise<string>): Promise<string | undefined> {
+  try { return realpathSync(resolve(path, line(await probe()))); }
   catch (e) {
     if (e instanceof GitError && e.code === 128 && /not a git repository/.test(e.message)) return undefined;
     throw e;
   }
+}
+
+const physicalId = ({ dev, ino }: { dev: bigint; ino: bigint }): string => {
+  if (ino <= 0n) throw new Error('파일시스템에서 물리 경로를 확인할 수 없습니다');
+  return `${dev}:${ino}`;
+};
+
+export async function inspectWorkspace(path: string): Promise<Workspace> {
+  // The read-only probe intentionally strips Git environment variables. If an ordinary CLI
+  // would inherit a redirect, this proof would describe the wrong checkout or index.
+  if (inheritedGitRedirect()) throw new Error('공유 Git 경로를 바꾸는 환경 변수 때문에 독립성을 확인할 수 없습니다');
+  const folderPath = realpathSync(path), folder = lstatSync(folderPath, { bigint: true });
+  if (!folder.isDirectory()) throw new Error('등록된 폴더를 확인할 수 없습니다');
+  const repo = await commonRepo(folderPath, () => discoverGit(folderPath, '--git-common-dir')), folderId = physicalId(folder);
+  if (!repo) return { folderPath, folderId };
+  const [root, admin, index, ...extra] = line(await discoverGit(folderPath, '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', '--git-path', 'index')).split(/\r?\n/);
+  if (extra.length || ![root, admin, index].every((p) => p && isAbsolute(p))) throw new Error('Git 작업 경로를 확인할 수 없습니다');
+  const checkout = realpathSync(root), gitDir = realpathSync(admin);
+  if (resolve(index) !== join(gitDir, 'index')) throw new Error('Git 인덱스 경로가 다릅니다');
+  plainGitFile(gitDir, 'index'); // A linked/special index is not an independent writer.
+  plainGitFile(gitDir, 'HEAD');
+  return { folderPath, folderId, checkout, gitDir, repo, repoId: physicalId(lstatSync(repo, { bigint: true })) };
+}
+
+/** Never reserve Git metadata, directory trees, symlinks, hard links or new/untracked files as shared edits. */
+export function scopedFile(root: string, path: string) {
+  if (!validEditPath(path) || /[<>"|?*~]/.test(path) || realpathSync(root) !== root) throw new Error('확인된 수정 경로가 아닙니다');
+  let at = root;
+  const git = lstatSync(join(root, '.git'), { bigint: true });
+  if (!git.isDirectory()) throw new Error('Git 원본 폴더가 바뀌었습니다');
+  const parts = path.split('/');
+  for (const [i, part] of parts.entries()) {
+    if (/^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:[. ]|$)/i.test(part)) throw new Error('예약된 파일 이름입니다');
+    at = join(at, part);
+    const entry = lstatSync(at, { bigint: true });
+    if (i + 1 === parts.length) {
+      if (!entry.isFile() || entry.nlink !== 1n || realpathSync(at) !== at) throw new Error('링크나 별칭이 없는 일반 파일만 병렬로 수정할 수 있습니다');
+      return { at, entry, id: physicalId(entry) };
+    }
+    if (!entry.isDirectory() || (entry.dev === git.dev && entry.ino === git.ino)) throw new Error('링크 또는 Git 메타데이터 디렉터리를 수정할 수 없습니다');
+  }
+  throw new Error('확인된 수정 경로가 아닙니다');
+}
+
+export async function checkScopedEdit(workspace: Workspace, paths: string[]): Promise<string[]> {
+  const { folderPath, checkout, repo } = workspace;
+  if (!repo || checkout !== folderPath || !Array.isArray(paths) || !paths.length || paths.length > 40 || !paths.every(validEditPath))
+    throw new Error('병렬 파일 수정에는 Git 원본 루트와 정확한 파일 경로가 필요합니다');
+  const root = await primary(folderPath, repo);
+  const tracked = new Set(records(await git(folderPath, '--literal-pathspecs', 'ls-files', '--stage', '-z', '--', ...paths))
+    .filter((row) => /^100(?:644|755) [0-9a-f]+ 0\t/.test(row)).map((row) => row.slice(row.indexOf('\t') + 1)));
+  if (INSIDE_OPERATIONS.some((name) => stat(join(root.gitDir, name)))) throw new Error('진행 중인 Git 작업이 있습니다');
+  return paths.map((path) => {
+    if (!tracked.has(path)) throw new Error('Git에 추적되는 정확한 기존 파일만 병렬로 수정할 수 있습니다');
+    return scopedFile(folderPath, path).id;
+  });
 }
 
 async function primary(path: string, common: string): Promise<Repo> {
@@ -301,13 +371,14 @@ export class DeviceWorktrees {
 
   claim(lease: Lease): () => void {
     const path = realpathSync(lease.path);
+    const entry = { ...lease, path, workspace: lease.workspace ?? (lease.repo ? { folderPath: path, repo: lease.repo, repoId: physicalId(lstatSync(lease.repo, { bigint: true })) } : undefined) };
     for (const active of this.leases) {
       if (lease.key && active.key === lease.key) throw new Error('This worktree already has an active operation on the device');
-      if (lease.kind === active.kind && lease.kind !== 'integration') continue;
-      if ((lease.repo && active.repo === lease.repo) || inside(path, active.path) || inside(active.path, path))
+      if (entry.kind === 'worktree' && active.kind === 'worktree') continue; // Existing Worktree allocation policy is enforced by the hub.
+      if (disjointEdits(entry.scopedEdit, active.scopedEdit)) continue;
+      if (!entry.workspace || !active.workspace || pathOverlap(path, active.path) || workspaceOverlap(entry.workspace, active.workspace))
         throw new Error('The repository is busy with another device run or integration');
     }
-    const entry = { ...lease, path };
     this.leases.add(entry);
     return () => { this.leases.delete(entry); };
   }
@@ -356,7 +427,7 @@ export class DeviceWorktrees {
       worktreeRoot(checkout);
       excludeFile(checkout);
       await snapshot(checkout);
-      return { repo };
+      return { repo, workspace: await inspectWorkspace(checkout.root).catch(() => undefined) };
     } catch (e) { return { repo, reason: errorText(e) }; }
   }
 

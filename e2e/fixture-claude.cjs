@@ -56,6 +56,11 @@ async function main() {
   }
   mark(job, { cwd, runId: process.env.AOZ_RUN, session, resumed, prompt });
   if (job === 'hold' || job === 'worker-stop') await gate(job);
+  if (job === 'serial-commit') {
+    assert.equal(readFileSync('left.txt', 'utf8'), 'scoped recover\n');
+    assert.equal(readFileSync('src/right.txt', 'utf8'), 'scoped right\n');
+    git('commit', '-qm', 'Fixture: scoped edits only', '--only', '--', 'left.txt', 'src/right.txt');
+  }
   if (job === 'fail-release') return report('테스트 실패로 릴리스하지 못했습니다.', 'failed');
   if (job === 'worker-stop') return report('작업을 안전하게 중단했습니다.', 'stopped');
   report(`완료 응답: ${job}`);
