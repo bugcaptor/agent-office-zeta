@@ -47,19 +47,28 @@ function HoldNote({ task: t }) {
     ${t.choices && html`<${SwitchCard} task=${t} />`}</section>`;
 }
 
-function LegacyReviews({ pid }) {
-  const [open, toggle] = useState(false), [ids, select] = useState([]), [pin, setPin] = useState(''), [busy, run] = useBusy();
+function LegacyReviewMenu({ pid }) {
+  const [open, toggle] = useState(false);
+  return html`<details class="pad task-management" onToggle=${(e) => { if (!e.currentTarget.open) toggle(false); }}>
+    <summary>작업 관리</summary>
+    <div class="pad">${open ? html`<${LegacyReviews} pid=${pid} onClose=${() => toggle(false)} />` : html`<button type="button" onClick=${() => toggle(true)}>과거 결과 검토 위임</button>`}</div>
+  </details>`;
+}
+
+function LegacyReviews({ pid, onClose }) {
+  const [ids, select] = useState([]), [pin, setPin] = useState(''), [busy, run] = useBusy();
   const path = `/projects/${pid}/legacy-reviews`;
-  const { data, error, reload } = useData(open ? path : null, (e) => e.type === 'task' && e.projectId === pid);
+  const { data, error, reload } = useData(path, (e) => e.type === 'task' && e.projectId === pid);
   const chosen = (data ?? []).filter((x) => ids.includes(x.id)).map((x) => x.id);
-  return html`<section class="pad stack"><button type="button" aria-expanded=${open} onClick=${() => { toggle(!open); select([]); setPin(''); }}>과거 결과 검토 위임</button>
-    ${open && (error ? html`<p class="bad-text">${error}</p>` : !data ? html`<p class="dim">불러오는 중</p>` : !data.length ? html`<p class="dim">위임 가능한 과거 결과가 없습니다.</p>` : html`<form class="stack" onSubmit=${async (e) => {
+  return html`<section class="stack">
+    ${error ? html`<p class="bad-text">${error}</p>` : !data ? html`<p class="dim">불러오는 중</p>` : !data.length ? html`<p class="dim">위임 가능한 과거 결과가 없습니다.</p>` : html`<form class="stack" onSubmit=${async (e) => {
       e.preventDefault();
       if (await run(() => api('POST', path, { tasks: chosen, pin }), '검토만 위임했습니다. 총괄이 결과마다 판단합니다.')) { select([]); setPin(''); reload(); }
     }}><p class="dim">목표 기록이 없던 과거 작업만 선택할 수 있습니다. 위임은 성공, 권한 변경 또는 통합 승인이 아닙니다.</p>
       ${data.map((x) => html`<label key=${x.id}><input type="checkbox" checked=${chosen.includes(x.id)} disabled=${busy} onChange=${(e) => select((all) => e.target.checked ? [...all, x.id] : all.filter((id) => id !== x.id))} /> #${x.id} ${x.title}</label>`)}
       <${Field} label="검토 위임 승인 암호"><input type="password" autocomplete="off" required value=${pin} onInput=${(e) => setPin(e.target.value)} /><//>
-      <button disabled=${busy || !chosen.length || !pin}>선택한 결과를 총괄에 위임</button></form>`)}
+      <button type="submit" disabled=${busy || !chosen.length || !pin}>선택한 결과를 총괄에 위임</button></form>`}
+    <div><button type="button" class="quiet" disabled=${busy} onClick=${onClose}>입력 취소</button></div>
   </section>`;
 }
 
@@ -68,7 +77,7 @@ function TaskList({ pid, view, state }) {
   // 서버가 정한 실행·대기 순서를 유지하고, 종료 이력 앞에만 구분선을 둔다. blocked는 대기열도 종료 이력도 아니다.
   for (const t of view.tasks) (['done', 'failed', 'expired', 'stopped'].includes(t.status) && t.goal?.outcome !== 'review' ? ended : pending).push(t);
   const divider = pending.length ? ended[0]?.id : undefined;
-  return html`<${Pane} id=${`${pid}/tasks`}><${QueuePause} /><${LegacyReviews} pid=${pid} />${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${[...pending, ...ended].map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id} class=${t.id === divider ? 'task-divider' : undefined}><${Link} to=${`/p/${pid}/tasks/${t.id}`} class=${t.status === 'done' || t.status === 'stopped' ? 'task-muted' : undefined}><${Portrait} who=${who} /><div><b>${t.title}</b>
+  return html`<${Pane} id=${`${pid}/tasks`}><${QueuePause} />${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${[...pending, ...ended].map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id} class=${t.id === divider ? 'task-divider' : undefined}><${Link} to=${`/p/${pid}/tasks/${t.id}`} class=${t.status === 'done' || t.status === 'stopped' ? 'task-muted' : undefined}><${Portrait} who=${who} /><div><b>${t.title}</b>
     <small><i class=${dot(t)} />${who ? `${who.name}, ` : ''}${t.status === 'expired' ? '만료' : taskPhase(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 (실행 검토) · 작업 #${t.id}</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small>
     ${(t.queueWait || t.goal?.reason) && html`<small>${t.queueWait ?? t.goal.reason}</small>`}${t.retry && html`<small>${retryNote(t.retry)}</small>`}
     ${t.readOnly && html`<small>읽기 전용 조사${t.readOnlyWaiting ? ` · ${t.readOnlyWaiting}` : ''}</small>`}
@@ -84,7 +93,7 @@ function QueueDetails({ task: t, pid, tasks, reload }) {
   return html`<section class="stack" aria-label="작업 대기열 정보">
     ${t.queueWait && html`<p><b>대기 사유:</b> ${t.queueWait}</p>`}${t.held && t.status !== 'queued' && html`<p>다음 배정 보류: ${t.held.reason}</p>`}
     ${t.goal?.reason && html`<p><b>목표 결과:</b> ${t.goal.reason}</p>`}${t.retry && html`<p>${retryNote(t.retry)} · ${t.retry.reason}</p>`}
-    ${t.dependencies?.length > 0 && html`<div><b>선행 작업</b><ul>${t.dependencies.map((d) => html`<li key=${d.id}><${Link} to=${`/p/${pid}/tasks/${d.id}`}>#${d.id}<//> · ${outcome[d.status] ?? d.status}${d.ok ? '' : ' (아직 충족하지 않음)'}</li>`)}</ul></div>`}
+    ${t.dependencies?.length > 0 && html`<div><b>선행 작업</b><ul>${t.dependencies.map((d) => html`<li key=${d.id}><${Link} to=${`/p/${pid}/tasks/${d.id}`}>#${d.id}<//> · ${d.status === 'review' ? '검토 대기' : outcome[d.status] ?? d.status}${d.ok ? '' : ' (아직 충족하지 않음)'}</li>`)}</ul></div>`}
     ${t.goal?.review && html`<p>검토 담당: ${reviewer[t.goal.review]}${t.goal.delegated ? ' (사용자가 위임한 과거 결과)' : ''}</p>`}
     ${t.completion?.review && !t.goal?.legacy && html`<p>완료 조건: ${reviewer[t.completion.review]} 검토</p>`}
     ${t.goal?.decision && html`<p><b>판정 근거:</b> ${t.goal.decision.reason} <small>(${when(t.goal.decision.at)})</small></p>`}
@@ -191,7 +200,7 @@ function Settings({ view, state }) {
       <button type="button" class="quiet" onClick=${() => run(() => api('PATCH', `/projects/${pid}`, { archived: !p.archived }), p.archived ? '다시 꺼냈습니다' : '보관했습니다')}>${p.archived ? '보관 풀기' : '보관하기'}</button>
       <${Confirm} type="button" label=${p.solo ? '대화 지우기' : '프로젝트 지우기'} again="대화와 기억까지 모두 지우기" onConfirm=${async () => { if (await run(() => api('DELETE', `/projects/${pid}`), p.solo ? '대화를 지웠습니다' : '프로젝트를 지웠습니다')) go('/'); }} /></div></fieldset>
     ${dirty && html`<div class="savebar"><span>저장하지 않은 변경이 있습니다</span><button type="button" class="quiet" onClick=${() => setEdits({})}>되돌리기</button><button class="primary" disabled=${busy}>저장</button></div>`}
-  </form>`;
+  </form>${!p.solo && html`<${LegacyReviewMenu} pid=${pid} />`}`;
 }
 
 function Folders({ pid, linked, state }) {
