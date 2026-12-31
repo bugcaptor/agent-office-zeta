@@ -3,8 +3,11 @@ import type { WebSocket } from 'ws';
 import type { RunEvent, RunSpec } from '../cli/types.ts';
 import type { Device, DeviceInfo } from '../device/device.ts';
 import type { Load } from '../device/load.ts';
+import { publicUpdate } from '../update/daemon.ts';
 import { HttpError, log, sha256 } from '../util.ts';
 import type { Store } from './store.ts';
+
+const sanitizeInfo = (info: DeviceInfo): DeviceInfo => info.update ? { ...info, update: publicUpdate(info.update) ?? undefined } : info;
 
 /** 허브와 기기가 서로 다른 버전일 때 알아볼 수 있게 한다. */
 export const PROTOCOL = 1;
@@ -56,7 +59,7 @@ export class Devices {
 
   list(): DeviceView[] {
     const remote = this.store.all<{ id: string; info: DeviceInfo; last_seen: number }>('SELECT id,info,last_seen FROM devices ORDER BY id')
-      .map((d) => ({ ...d.info, id: d.id, online: this.online(d.id), self: false, lastSeen: d.last_seen }));
+      .map((d) => ({ ...sanitizeInfo(d.info), id: d.id, online: this.online(d.id), self: false, lastSeen: d.last_seen }));
     return [{ ...this.local.info(), online: true, self: true, lastSeen: Date.now() }, ...remote];
   }
   get(id: string): DeviceView | null { return this.list().find((d) => d.id === id) ?? null; }
@@ -107,7 +110,7 @@ export class Devices {
     if (!info?.id || info.id === this.local.id) throw new HttpError(400, '자기 자신과는 페어링할 수 없습니다');
     this.code.use(code);
     const token = randomBytes(32).toString('base64url');
-    this.store.insert('devices', { id: info.id, token_hash: sha256(token), info, last_seen: Date.now() }, 'INSERT OR REPLACE');
+    this.store.insert('devices', { id: info.id, token_hash: sha256(token), info: sanitizeInfo(info), last_seen: Date.now() }, 'INSERT OR REPLACE');
     this.onChange();
     return { token };
   }
@@ -134,16 +137,17 @@ export class Devices {
       for (const c of remote.calls.values()) c.reject(new HttpError(503, '기기 연결이 끊겼습니다'));
       if (this.remotes.get(id) !== remote) return;
       this.remotes.delete(id);
+      if (this.local.updates?.held) return;
       this.store.update('devices', { id }, { last_seen: Date.now() });
       this.onChange();
     });
     ws.on('message', (data) => {
       let m: any;
       try { m = JSON.parse(String(data)); } catch { return; }
-      if (this.remotes.get(id) !== remote) return;
+      if (this.remotes.get(id) !== remote || this.local.updates?.held) return;
       if (m.t === 'info') {
         const first = !remote.info;
-        remote.info = { ...m.info, id };
+        remote.info = { ...sanitizeInfo(m.info), id };
         this.store.update('devices', { id }, { info: remote.info, last_seen: Date.now() });
         this.onChange();
         if (first) this.onOnline(id);

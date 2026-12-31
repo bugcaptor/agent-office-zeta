@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +16,7 @@ import { install, keep, NAME, service, uninstall } from './server/service.ts';
 import { DaemonUpdates, gitInterval, gitMode, gitSha, MANAGED_MARKER, supervised, type UpdateView } from './update/daemon.ts';
 import { gitDaemonHandoff } from './update/git-runtime.ts';
 import { DATA_EPOCH } from './update/release.ts';
-import { dataDir, DEFAULT_PORT, errorText, log, VERSION } from './util.ts';
+import { dataDir, DEFAULT_PORT, errorText, log, VERSION, writeAtomic } from './util.ts';
 
 const HELP = `Agent Office Zeta ${VERSION}
 
@@ -187,7 +187,7 @@ async function serve(): Promise<void> {
   if (closing) return;
   await http.listen(managed);
   if (closing) return;
-  writeFileSync(lock, JSON.stringify({ pid: process.pid, port }));
+  writeAtomic(lock, JSON.stringify({ pid: process.pid, port }));
   if (git && !closing) {
     device.ensureIdentity();
     engine.start(true);

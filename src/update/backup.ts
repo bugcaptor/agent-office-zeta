@@ -157,7 +157,7 @@ function verified(snapshot: string): Manifest {
 
 export function verifySnapshot(snapshot: string): void { verified(canonicalLeaf(snapshot)); }
 
-function installData(snapshot: string, data: string, importMarker = false): void {
+function installData(snapshot: string, data: string, importMarker = false, skipLockCheck = false): void {
   const parent = dirname(data);
   requireDir(parent, true);
   if (contains(data, snapshot) || contains(snapshot, data)) throw new Error('백업과 복원 대상은 분리되어야 합니다');
@@ -165,7 +165,7 @@ function installData(snapshot: string, data: string, importMarker = false): void
   const id = createHash('sha256').update(JSON.stringify([snapshot, data])).digest('hex').slice(0, 32);
   const stage = join(parent, `.restore-stage-${id}`), removed = join(parent, `.restore-old-${id}`);
   const current = stat(data), displaced = stat(removed);
-  if (current) assertStoppedData(data);
+  if (current) { if (skipLockCheck) requireDir(data); else assertStoppedData(data); }
   if (displaced) requireDir(removed);
   const matches = (actual: Entry[]): boolean => JSON.stringify(actual) === JSON.stringify(expected);
   // If we crashed after installing the verified directory but before deleting the old one,
@@ -193,7 +193,9 @@ function installData(snapshot: string, data: string, importMarker = false): void
 }
 
 /** Restore while stopped. Keep the verified snapshot and replay after an interrupted rename. */
-export function restoreData(snapshot: string, data: string): void { installData(canonicalLeaf(snapshot), canonicalLeaf(data)); }
+export function restoreData(snapshot: string, data: string, options?: { skipLockCheck?: boolean }): void {
+  installData(canonicalLeaf(snapshot), canonicalLeaf(data), false, options?.skipLockCheck === true);
+}
 
 /** Copy a disabled, stopped, unmanaged service's data; never edit its data or service definition. */
 export function importStoppedData(snapshotPath: string, sourcePath: string, targetPath: string, serviceFile?: string): void {

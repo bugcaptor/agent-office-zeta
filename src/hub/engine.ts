@@ -571,7 +571,7 @@ export class Engine {
     switch (a.do) {
       case 'task.start': this.startTask(pid, a as any, chain.hops); return null;
       case 'task.send': this.sendTask(this.ownTask(pid, a.task), String(a.text ?? ''), chain.hops); return null;
-      case 'task.stop': this.stopTask(this.ownTask(pid, a.task)).catch((e) => log('작업 중단 실패:', errorText(e))); return null;
+      case 'task.stop': this.settle(this.stopTask(this.ownTask(pid, a.task)).catch((e) => log('작업 중단 실패:', errorText(e)))); return null;
       case 'task.read': { const t = this.ownTask(pid, a.task); return `[${t.status}] ${clip(t.result ?? '(no report yet)', 16_000, '… [cut]')}`; }
       case 'memory.save': case 'memory.forget': this.memoryAction(pid, a); return null;
       case 'memory.read': {

@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Device } from '../src/device/device.ts';
+import { Devices } from '../src/hub/devices.ts';
+import { Store } from '../src/hub/store.ts';
+import { DaemonUpdates, type UpdateView } from '../src/update/daemon.ts';
 import { GitRepository, resolveGitSource } from '../src/update/git.ts';
+import { issueGitCode, provisionGit } from '../src/update/git-supervisor.ts';
 import { PACKAGE, verifyTree } from '../src/update/release.ts';
 
 const version = '0.4.11';
@@ -161,4 +167,96 @@ test('실제 잠금 파일은 격리된 npm 호출에 맞으며 실행 파일 �
   verifyTree(target, paths, m);
   writeFileSync(join(target, 'web/index.html'), 'unexpected edit');
   assert.throws(() => verifyTree(target, paths, m), /검증한 묶음/);
+});
+
+test('Devices는 원격 Git 비공개 필드를 제거하고 held 상태에서는 WebSocket 저장/이벤트를 차단한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aoz-devices-git-'));
+  const prevHome = process.env.AOZ_HOME;
+  process.env.AOZ_HOME = dir;
+  try {
+    const store = new Store(':memory:');
+    const local = new Device();
+    const devices = new Devices(store, local);
+    const view: UpdateView = {
+      managed: true, current: version, latest: null, policy: 'manual', phase: 'unchecked', checkedAt: null, detail: null, scheduled: null,
+      git: {
+        source: '/private/checkout', remote: 'ssh://secret.invalid/org/repo.git', branch: 'main', tracking: 'main',
+        mode: 'notify', intervalMinutes: 15, currentSha: 'a'.repeat(40), latest: { sha: 'b'.repeat(40), version },
+        checkedAt: 1234, phase: 'available', detail: 'local diagnostic', scheduled: null, approvalRequired: false,
+        lastResult: { phase: 'error', detail: 'private error' },
+      },
+    };
+    const { code } = devices.newCode();
+    devices.pair(code, { ...local.info(), id: 'dev_remote_1', name: '원격', update: view });
+    const listed = devices.get('dev_remote_1');
+    assert.equal(listed?.update?.git?.source, null);
+    assert.equal(listed?.update?.git?.remote, null);
+    assert.equal(listed?.update?.git?.branch, null);
+    assert.equal(listed?.update?.git?.tracking, null);
+    assert.equal(listed?.update?.git?.detail, null);
+    assert.equal(listed?.update?.git?.lastResult, null);
+    assert.equal(listed?.update?.git?.latest?.sha, 'b'.repeat(40));
+
+    const ws = Object.assign(new EventEmitter(), { send: () => {}, close: () => {}, terminate: () => {}, ping: () => {} });
+    let events = 0, onlines = 0;
+    devices.onEvent = () => { events++; };
+    devices.onOnline = () => { onlines++; };
+    devices.attach('dev_remote_1', ws as any);
+    ws.emit('message', JSON.stringify({ t: 'info', info: { ...local.info(), id: 'dev_remote_1', name: '원격', update: view } }));
+    assert.equal(onlines, 1);
+    const stored = store.one<{ info: any; last_seen: number }>('SELECT info, last_seen FROM devices WHERE id=?', 'dev_remote_1')!;
+    assert.equal(stored.info.update.git.remote, null);
+    assert.equal(stored.info.update.git.source, null);
+
+    local.updates = new DaemonUpdates({ blocker: () => null, pause: () => {}, close: () => {}, activate: async () => {} });
+    local.updates.held = true;
+    ws.emit('message', JSON.stringify({ t: 'event', runId: 'r1', seq: 1, event: { t: 'text', delta: 'x' } }));
+    ws.emit('message', JSON.stringify({ t: 'info', info: { ...local.info(), id: 'dev_remote_1', name: '변경시도' } }));
+    ws.emit('close');
+    assert.equal(events, 0);
+    const afterHeld = store.one<{ info: any; last_seen: number }>('SELECT info, last_seen FROM devices WHERE id=?', 'dev_remote_1')!;
+    assert.equal(afterHeld.info.name, '원격');
+    assert.equal(afterHeld.last_seen, stored.last_seen);
+    store.close();
+  } finally {
+    if (prevHome === undefined) delete process.env.AOZ_HOME; else process.env.AOZ_HOME = prevHome;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('감독 미실행 시 issueGitCode는 명확한 오류를 내고 DaemonUpdates는 held 중 유휴 조회에 즉시 응답한다', nix, async (t) => {
+  const f = fixture(t), managed = join(f.root, 'managed');
+  await provisionGit(managed, f.local, null);
+  await assert.rejects(issueGitCode(managed, { action: 'git-cancel' }), /Git 관리형 데몬을 먼저 시작하세요/);
+
+  const sent: any[] = [];
+  const prevSend = process.send, prevEnv = process.env.AOZ_UPDATE_CHILD;
+  const listenersBefore = new Set(process.listeners('message'));
+  const discBefore = new Set(process.listeners('disconnect'));
+  let finishActivate!: () => void;
+  let closed = 0;
+  try {
+    process.env.AOZ_UPDATE_CHILD = '1';
+    (process as any).send = (v: any, cb?: () => void) => { sent.push(v); cb?.(); return true; };
+    Object.defineProperty(process, 'connected', { value: true, configurable: true });
+    const updates = new DaemonUpdates({
+      blocker: () => null, pause: () => {}, close: () => { closed++; },
+      activate: () => new Promise<void>((ok) => { finishActivate = ok; }),
+    });
+    assert.equal(updates.held, true);
+    process.emit('message' as any, { t: 'idle', n: 1 });
+    process.emit('message' as any, { t: 'drain', n: 2 });
+    assert.deepEqual(sent.map((m) => [m.t, m.n, Boolean(m.blocker)]), [['idle', 1, true], ['drain', 2, true]]);
+    process.emit('message' as any, { t: 'activate' });
+    process.emit('message' as any, { t: 'stop' });
+    finishActivate();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(updates.held, true);
+    assert.equal(closed, 1);
+  } finally {
+    for (const fn of process.listeners('message')) if (!listenersBefore.has(fn)) process.off('message', fn as any);
+    for (const fn of process.listeners('disconnect')) if (!discBefore.has(fn)) process.off('disconnect', fn as any);
+    if (prevSend === undefined) delete (process as any).send; else (process as any).send = prevSend;
+    if (prevEnv === undefined) delete process.env.AOZ_UPDATE_CHILD; else process.env.AOZ_UPDATE_CHILD = prevEnv;
+  }
 });

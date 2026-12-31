@@ -119,7 +119,9 @@ function binding(q: GitRequest): Binding {
 export async function issueGitCode(path: string, request: Binding): Promise<{ code: string; remote?: string; branch?: string }> {
   const { root } = configAt(path);
   if (!isGitRequest({ ...request, code: '_'.repeat(22) })) throw new Error('Git 승인 요청 형식이 올바르지 않습니다');
-  const s = stateAt(root), session = read<string>(sessionFile(root));
+  const s = stateAt(root);
+  let session: unknown;
+  try { session = read<string>(sessionFile(root)); } catch { /* not running */ }
   if (!id(session) || !s.active) throw new Error('Git 관리형 데몬을 먼저 시작하세요');
   const code = randomBytes(16).toString('base64url');
   const a: Approval = { binding: binding({ ...request, code }), digest: tokenDigest(code), session, revision: s.revision, expires: Date.now() + 120_000 };
@@ -150,6 +152,7 @@ class GitSupervisor {
   private nextCheck = 0;
   private nextApply = 0;
   private nextManual = 0;
+  private approvalTries = { digest: '', count: 0 };
   private overlay: Pick<GitUpdateView, 'phase' | 'detail'> | null = null;
 
   constructor(root: string, lease: number, port: number, serviceFile?: string) {
@@ -180,11 +183,20 @@ class GitSupervisor {
   }
   private approve(q: GitRequest): Approval {
     if (q.action === 'git-check') throw new Error('확인에는 승인 코드가 필요하지 않습니다');
+    const file = approvalFile(this.root);
     let a: Approval | undefined;
-    try { a = read<Approval>(approvalFile(this.root)); } catch { /* missing or invalid */ }
-    if (!a || a.expires < Date.now() || a.session !== this.session || a.revision !== this.state.revision || !digest(a.digest) ||
-      !timingSafeEqual(Buffer.from(a.digest, 'hex'), Buffer.from(tokenDigest(q.code), 'hex'))) throw new HttpError(403, '이 기기의 관리자 터미널에서 새 Git 승인 코드를 만드세요');
-    rmSync(approvalFile(this.root));
+    try { a = read<Approval>(file); } catch { /* missing or invalid */ }
+    if (!a || a.expires < Date.now() || a.session !== this.session || a.revision !== this.state.revision || !digest(a.digest)) {
+      if (a && a.expires < Date.now()) { rmSync(file, { force: true }); syncDirectory(this.root); }
+      throw new HttpError(403, '이 기기의 관리자 터미널에서 새 Git 승인 코드를 만드세요');
+    }
+    if (!timingSafeEqual(Buffer.from(a.digest, 'hex'), Buffer.from(tokenDigest(q.code), 'hex'))) {
+      if (this.approvalTries.digest !== a.digest) this.approvalTries = { digest: a.digest, count: 0 };
+      if (++this.approvalTries.count >= 5) { this.approvalTries = { digest: '', count: 0 }; rmSync(file, { force: true }); syncDirectory(this.root); }
+      throw new HttpError(403, '이 기기의 관리자 터미널에서 새 Git 승인 코드를 만드세요');
+    }
+    this.approvalTries = { digest: '', count: 0 };
+    rmSync(file);
     syncDirectory(this.root);
     if (JSON.stringify(a.binding) !== JSON.stringify(binding(q))) throw new HttpError(403, '관리자가 승인한 Git 대상 또는 설정과 요청이 다릅니다');
     return a;
@@ -309,7 +321,8 @@ class GitSupervisor {
   private backupPath(a: Attempt): string { return join(this.root, 'backups', a.backup); }
   private async restore(a: Attempt): Promise<void> {
     if (this.state.active) this.verify(this.state.active);
-    await this.exclusiveData(() => restoreData(this.backupPath(a), join(this.root, 'data')));
+    // The exclusive lease port guarantees no managed daemon is alive; do not trust a failed trial's daemon.json.
+    await this.exclusiveData(() => restoreData(this.backupPath(a), join(this.root, 'data'), { skipLockCheck: true }));
   }
   private failure(tip: string, reason: string, rolledBack: boolean): void {
     this.pending = null;
@@ -356,6 +369,11 @@ class GitSupervisor {
         if (this.stopping) throw new Error('관리 프로그램이 종료 중입니다');
       } catch (e) {
         if (trial) await trial.terminate();
+        if (this.stopping && !this.state.attempt) {
+          this.pending = null;
+          if (!old) throw e;
+          return;
+        }
         if (this.state.attempt) await this.restore(this.state.attempt); // fail closed if restoration cannot be verified
         this.failure(p.tip.sha, `Git 업데이트 적용 실패: ${diagnostic(e)}`, !!old && oldStopped && !!this.state.attempt);
         if (!old) throw e;

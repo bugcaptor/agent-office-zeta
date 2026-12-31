@@ -183,6 +183,9 @@ test('격리 Git 관리형 설치: 기존 데이터 복사, 같은 버전·SHA �
   await assert.rejects(api('POST', '/update', request, { 'x-aoz-run': 'fixture-task' }), /403/);
   await assert.rejects(configure('idle', auth), /403/); // mode is part of the local approval
   await assert.rejects(configure('notify', auth), /403/); // wrong binding consumed the valid token
+  const burnable = token('git-config', checkout, '-', 'notify', '1');
+  for (let i = 0; i < 5; i++) await assert.rejects(configure('notify', 'Z'.repeat(22)), /403/);
+  await assert.rejects(configure('notify', burnable), /403/); // 5 wrong guesses burn the approval code
   await configure('notify');
   const notified = await awaitGit('알림 전용 정책의 원격 확인', (g) => g.latest?.sha === second && (g.checkedAt ?? 0) > (checked.checkedAt ?? 0) && g.phase === 'available');
   assert.equal(notified.latest?.version, initial.version);
@@ -229,7 +232,7 @@ test('격리 Git 관리형 설치: 기존 데이터 복사, 같은 버전·SHA �
   const migrationAnchor = "  }\n\n  /** 1 → 2:";
   rewrite(store, migrationAnchor, `    if (user_version <= ${epoch}) this.tx(() => { this.db.exec(\"CREATE TABLE git_trial_sentinel(value TEXT); INSERT INTO git_trial_sentinel VALUES ('changed'); PRAGMA user_version=${epoch + 1}\"); });\n${migrationAnchor}`);
   const trialAnchor = '  const device = new Device(managed), link = new HubLink(device);';
-  rewrite(main, trialAnchor, `  if (git) {\n    writeFileSync(join(dataDir(), 'migration-side-effect.txt'), 'restore this');\n    writeFileSync(process.env.AOZ_GIT_TEST_MIGRATION!, JSON.stringify(store.one('SELECT value FROM git_trial_sentinel')));\n    store.db.exec('DROP TABLE projects');\n  }\n${trialAnchor}`);
+  rewrite(main, trialAnchor, `  if (git) {\n    writeAtomic(join(dataDir(), 'migration-side-effect.txt'), 'restore this');\n    writeAtomic(process.env.AOZ_GIT_TEST_MIGRATION!, JSON.stringify(store.one('SELECT value FROM git_trial_sentinel')));\n    store.db.exec('DROP TABLE projects');\n  }\n${trialAnchor}`);
   const bad = commit('실패하는 스키마 변경'); publish();
   await configure('idle'); // Arm the next regular poll immediately, without a fake clock or network.
   const failed = await awaitGit('마이그레이션이 초기화에 필요한 테이블을 삭제한 시험 버전 복구', (g) => g.phase === 'rolled-back' && g.currentSha === second);
@@ -253,7 +256,7 @@ test('격리 Git 관리형 설치: 기존 데이터 복사, 같은 버전·SHA �
   // HTTP listener. Restart must wait for the detached child to release its lease.
   const readyAnchor = '  if (managed && !closing) updates.ready();';
   rewrite(main, "    store.db.exec('DROP TABLE projects');\n", '');
-  rewrite(main, readyAnchor, `  if (git) {\n    writeFileSync(process.env.AOZ_GIT_TEST_MIGRATION! + '.holding', 'awaiting readiness');\n    await sleep(90_000);\n  }\n${readyAnchor}`);
+  rewrite(main, readyAnchor, `  if (git) {\n    writeAtomic(process.env.AOZ_GIT_TEST_MIGRATION! + '.holding', 'awaiting readiness');\n    await sleep(90_000);\n  }\n${readyAnchor}`);
   const interrupted = commit('시험 중 감독 중단'); publish();
   await configure('idle');
   await eventual('마이그레이션을 끝낸 시험 데몬이 준비 승인을 대기', () => existsSync(migration + '.holding'), logs);
@@ -261,6 +264,7 @@ test('격리 Git 관리형 설치: 기존 데이터 복사, 같은 버전·SHA �
   assert.equal(readFileSync(join(root, 'backups', info().attempt.backup, 'service-config'), 'utf8'), '새 관리형 테스트 서비스 설정');
   await assert.rejects(api('GET', '/state'), /503/);
   const killed = exit(supervisor); supervisor.kill('SIGKILL'); await killed;
+  writeFileSync(join(root, 'data', 'daemon.json'), '', { mode: 0o600 }); // simulate truncated lock file on crash
   supervisor = launch(['update', ...serve]);
   await awaitGit('감독 프로세스 중단 후에도 이전 SHA와 데이터 복구', (g) => g.phase === 'rolled-back' && g.currentSha === second);
   assert(!existsSync(join(root, 'data', 'migration-side-effect.txt')));

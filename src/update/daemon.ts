@@ -52,6 +52,7 @@ export class DaemonUpdates {
   held = this.managed;
   healthReady = false;
   private activating = false;
+  private closed = false;
   private seq = 0;
   private calls = new Map<number, { done: (v: any) => void; fail: (e: Error) => void }>();
   onChange = (): void => {};
@@ -65,19 +66,19 @@ export class DaemonUpdates {
         const call = this.calls.get(value.n);
         if (value.error) call?.fail(new HttpError(value.status ?? 409, value.error)); else call?.done(this.view);
       }
-      if (value?.t === 'activate' && this.held && !this.activating) {
+      if (value?.t === 'activate' && this.held && !this.activating && !this.closed) {
         this.activating = true;
-        void hooks.activate().then(() => { this.held = false; }, (e) => { console.error(e); hooks.close(); });
+        void hooks.activate().then(() => { if (!this.closed) this.held = false; }, (e) => { console.error(e); hooks.close(); });
       }
-      if (value?.t === 'idle' && !this.held) this.send({ t: 'idle', n: value.n, blocker: hooks.blocker() });
-      if (value?.t === 'drain' && !this.held) {
-        const blocker = hooks.blocker();
+      if (value?.t === 'idle') this.send({ t: 'idle', n: value.n, blocker: this.held ? '관리형 데몬이 시작 또는 재시작 중입니다.' : hooks.blocker() });
+      if (value?.t === 'drain') {
+        const blocker = this.held ? '관리형 데몬이 시작 또는 재시작 중입니다.' : hooks.blocker();
         if (!blocker) { this.held = true; hooks.pause(); } // same turn as the last busy check
         this.send({ t: 'drain', n: value.n, blocker }, () => { if (!blocker) hooks.close(); });
       }
-      if (value?.t === 'stop') hooks.close();
+      if (value?.t === 'stop') { this.closed = true; this.held = true; hooks.close(); }
     });
-    process.on('disconnect', hooks.close);
+    process.on('disconnect', () => { this.closed = true; this.held = true; hooks.close(); });
   }
 
   private send(value: unknown, done?: () => void): void {

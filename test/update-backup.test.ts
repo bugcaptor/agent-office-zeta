@@ -138,3 +138,23 @@ test('변환은 정지된 원본과 SQLite WAL을 보존하고 새 관리형 복
   expectOld(join(target, 'aoz.db'));
   assert.throws(() => importStoppedData(snapshot + '-again', data, target), /기존 데이터/);
 });
+
+test('감독 잠금을 확보한 복원은 손상되거나 재사용된 daemon.json이 남아 있어도 원복한다', opts, () => {
+  const { root, data, snapshot } = layout('corrupt-lock');
+  oldDB(data);
+  snapshotData(snapshot, data);
+  writeFileSync(join(data, 'daemon.json'), '', { mode: 0o600 });
+  assert.throws(() => restoreData(snapshot, data), /잠금 파일/);
+  restoreData(snapshot, data, { skipLockCheck: true });
+  assert(!existsSync(join(data, 'daemon.json')));
+  expectOld(join(data, 'aoz.db'));
+  writeFileSync(join(data, 'daemon.json'), JSON.stringify({ pid: process.pid, port: 9000 }), { mode: 0o600 });
+  assert.throws(() => restoreData(snapshot, data), /실행 중/);
+  restoreData(snapshot, data, { skipLockCheck: true });
+  assert(!existsSync(join(data, 'daemon.json')));
+  const decoy = join(root, 'decoy');
+  mkdirSync(decoy, { mode: 0o700 });
+  renameSync(data, join(root, 'moved-data'));
+  symlinkSync(decoy, data);
+  assert.throws(() => restoreData(snapshot, data, { skipLockCheck: true }), /안전한 디렉터리/);
+});
