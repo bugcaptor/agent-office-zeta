@@ -97,14 +97,14 @@ function RunningTasks({ tasks, devices, url }) {
   const now = useNow(30_000);
   return html`<ul>${tasks.map((t) => {
     const meta = [taskDeviceName(t, devices), t.startedAt != null && `${duration(now - t.startedAt)} 경과`].filter(Boolean).join(' · ');
-    return html`<li key=${t.id}><${Link} class="task-summary-item" to=${`${url}/${t.id}`}><i class="dot running" aria-hidden="true" /><span title=${t.title}>${t.title}</span>${meta && html`<small>${meta}</small>`}<//></li>`;
+    return html`<li key=${t.id}><${Link} class="task-summary-item" to=${`${url}#task-${t.id}`} aria-description="작업 목록에서 보기"><i class="dot running" aria-hidden="true" /><span class="task-number">#${t.id}</span><span title=${t.title}>${t.title}</span>${meta && html`<small>${meta}</small>`}<//></li>`;
   })}</ul>`;
 }
 
 /** 대기열 맨 앞의 회복 대기 작업 하나만 보인다. 나머지는 수로 알 수 있다. */
 function HeldTask({ task: t, url }) {
   const now = useNow(30_000), text = t.hold.windows.map((w) => holdLimit(w, now)).join(', ') + canSwitch(t);
-  return html`<${Link} class="task-summary-item held" to=${`${url}/${t.id}`} title=${`${t.title}\n${text}`}><i class="dot held" aria-hidden="true" /><span>${t.title}</span><small>${text}</small><//>`;
+  return html`<${Link} class="task-summary-item held" to=${`${url}/${t.id}`} title=${`${t.title}\n${text}`}><i class="dot held" aria-hidden="true" /><span class="task-number">#${t.id}</span><span>${t.title}</span><small>${text}</small><//>`;
 }
 
 export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {

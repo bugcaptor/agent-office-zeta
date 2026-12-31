@@ -69,14 +69,19 @@ export function useData(path, match = () => false, delay = 120, request = (p) =>
 
 // ── 주소
 const routers = new Set();
-export function go(path) { if (path !== location.pathname) history.pushState(null, '', path); for (const f of routers) f(); }
+const here = () => location.pathname + location.hash;
+export function go(path) { if (path !== here()) history.pushState(null, '', path); for (const f of routers) f(); }
 addEventListener('popstate', () => { for (const f of routers) f(); });
 export function useRoute() {
   const [, tick] = useState(0);
   useEffect(() => { const f = () => tick((n) => n + 1); routers.add(f); return () => routers.delete(f); }, []);
   return location.pathname.split('/').filter(Boolean).map(decodeURIComponent);
 }
-export const Link = ({ to, children, ...rest }) => html`<a href=${to} ...${rest} onClick=${(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); go(to); }}>${children}</a>`;
+export const Link = ({ to, children, ...rest }) => html`<a href=${to} ...${rest} onClick=${(e) => {
+  // 같은 앵커를 다시 누르면 브라우저가 그 위치에 다시 스크롤하고 초점을 준다.
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (location.hash && to === here())) return;
+  e.preventDefault(); go(to);
+}}>${children}</a>`;
 
 // ── 알림
 let showToast = () => {};

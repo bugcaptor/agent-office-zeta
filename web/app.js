@@ -59,7 +59,7 @@ function ProjectView({ pid, tab, sub, state }) {
   useEffect(() => { document.title = view ? `${view.project.name} - Zeta` : 'Agent Office Zeta'; return () => { document.title = 'Agent Office Zeta'; }; }, [view?.project.name]);
   if (!view) return html`<main class="page"><div class="empty"><p>${error ?? '불러오는 중'}</p></div></main>`;
   return html`<div class=${'project' + (tab ? ' open' : '')}><${Chat} pid=${pid} view=${view} state=${state} historyRequest=${history} refresh=${refresh} onPanel=${() => go(`/p/${pid}/${view.project.solo ? 'memory' : 'tasks'}`)} />
-    <${Panel} pid=${pid} tab=${tab ?? (view.project.solo ? 'memory' : 'tasks')} taskId=${tab === 'tasks' ? sub : undefined} view=${view} state=${state} onClose=${() => go(`/p/${pid}`)} /></div>`;
+    <${Panel} pid=${pid} tab=${tab ?? (view.project.solo ? 'memory' : 'tasks')} taskId=${tab === 'tasks' ? sub : undefined} taskAnchor=${tab === 'tasks' && !sub ? location.hash.slice(1) : undefined} view=${view} state=${state} onClose=${() => go(`/p/${pid}`)} /></div>`;
 }
 
 fitMobileViewport();

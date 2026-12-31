@@ -77,6 +77,73 @@ test('첫 접속·프로젝트 생성·스트리밍·재접속 후 대화와 첨
   });
 });
 
+test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해당 작업에 이동', { timeout }, async (t) => {
+  const f = fixture(t), hub = await f.daemon('hub');
+  await hub.api('POST', '/setup', { done: true });
+  const { devices } = await hub.api('GET', '/state'), repo = join(f.home, 'repo');
+  mkdirSync(repo);
+  const { id } = await project(hub, devices[0].id, repo, '작업 이동');
+  const title = '제목이 같은 작업', start = (job: string) => hub.api<{ id: number }>('POST', `/projects/${id}/tasks`, {
+    folder: 'repo', title, instructions: `Fixture job: ${job}`,
+  });
+  const { id: ended } = await start('finished');
+  await waitTask(hub, ended, (task) => task.status === 'done', '종료 이력');
+  const { id: running } = await start('hold');
+  await eventually(() => existsSync(join(f.gates, 'hold.started')), '진행 작업 시작');
+  await hub.api('PUT', '/task-queue', { paused: true });
+  const { id: queued } = await start('queued');
+  for (let i = 0; i < 9; i++) await start('queued');
+
+  await browser(f.home, hub.origin, async (b) => {
+    const path = `/p/${id}/tasks`, source = `.task-summary a[href="${path}#task-${running}"]`;
+    const target = `${row(running)} a`, pane = '.panel .scroll';
+    const box = (selector: string) => `${el(selector)}.getBoundingClientRect()`;
+    const visible = `${box(target)}.top >= ${box(pane)}.top - 1 && ${box(target)}.bottom <= ${box(pane)}.bottom + 1`;
+    const focused = () => b.wait(`location.pathname === ${JSON.stringify(path)} && location.hash === '#task-${running}' &&
+      ${el(target)} === document.activeElement && ${el(target)}.classList.contains('task-target') &&
+      getComputedStyle(${el(target)}).outlineStyle === 'solid' && (${visible})`, '작업 목록의 정확한 행이 보이고 강조되며 초점을 받음');
+    const scrollAway = async () => {
+      await b.js(`${el(pane)}.scrollTop = ${el(pane)}.scrollHeight`);
+      await b.wait(`${box(target)}.bottom < ${box(pane)}.top`, '목록을 끝까지 내려 진행 작업을 화면 밖으로 보냄');
+    };
+    const point = () => b.js<{ x: number; y: number }>(`(() => {
+      const { x, y, width, height } = ${box(source)};
+      return { x: x + width / 2, y: y + height / 2 };
+    })()`);
+    const enter = async () => {
+      for (const type of ['keyDown', 'keyUp']) await b.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    };
+
+    await b.open(`${path}/${queued}`);
+    await b.text('.panel h2 .task-number', `#${queued}`);
+    await b.text(`${source} .task-number`, `#${running}`);
+    await b.js(`${el(source)}.focus()`);
+    await enter(); // 작업 상세를 열어 둔 상태에서 키보드로 목록으로 이동
+    await focused();
+    for (const task of [running, queued, ended]) assert.equal(await b.js(`${el(`${row(task)} .task-number`)}.textContent`), `#${task}`);
+    await b.text(row(queued), '기기·폴더 대기열 1번 (실행 검토)');
+    assert.equal(await b.js(`${el(`${row(ended)} a`)}.classList.contains('task-muted')`), true);
+
+    await scrollAway();
+    const mouse = { ...await point(), button: 'left', clickCount: 1 };
+    await b.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse });
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
+    await focused(); // 같은 링크를 다시 눌러도 목록을 원위치로 이동
+
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 720, deviceScaleFactor: 2, mobile: true });
+    await b.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    await b.wait(`matchMedia('(max-width: 640px)').matches`, '모바일 레이아웃');
+    await scrollAway();
+    await b.click('.panel button[aria-label="닫기"]');
+    await b.wait(`getComputedStyle(${el('.panel')}).display === 'none'`, '모바일에서 작업 패널 닫힘');
+    await b.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await point()] });
+    await b.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await focused();
+    await b.click(target);
+    await b.text('.panel h2 .task-number', `#${running}`); // 목록 행은 계속 상세 링크로 동작
+  });
+});
+
 test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경합·목표 의존성', { timeout }, async (t) => {
   const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device'), pin = 'e2e-ordinary-not-user-review';
   await hub.api('POST', '/setup', { done: true });
