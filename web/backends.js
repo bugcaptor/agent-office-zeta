@@ -1,6 +1,6 @@
 /** 백엔드마다 고를 수 있는 생각 깊이. 화면과 허브가 함께 쓴다. */
 export const EFFORTS = {
-  claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['minimal', 'low', 'medium', 'high', 'xhigh'], pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh', 'max'], pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   agy: ['low', 'medium', 'high'], openrouter: ['minimal', 'low', 'medium', 'high'],
 };
 // Antigravity CLI 1.6.6의 모델 ID ↔ Effort 변형. 별도 --effort 선택지와는 다르다.

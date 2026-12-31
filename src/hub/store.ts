@@ -18,9 +18,7 @@ export interface Project {
 export interface Character { id: string; name: string; role: string; look: string; avatar: string | null; created_at: number }
 export interface ProjectFolder { project_id: string; device_id: string; folder_id: string; label: string; note: string }
 export type Role = 'user' | 'assistant' | 'event' | 'notice';
-// Legacy hubs only dispatch state=0; do not hand them an unattended review input.
-export const REVIEW_PENDING = 4;
-/** state 0: 아직 모델에 주지 않음, 1: 처리함, 2: 실패, 3: 답을 재촉하지 않는 소식, 4: 총괄 전용 자동 검토 대기 */
+/** state 0: 아직 모델에 주지 않음, 1: 처리함, 2: 실패, 3: 답을 재촉하지 않는 소식 */
 export interface Message { id: number; project_id: string; role: Role; body: string; meta: any; state: number; created_at: number }
 export interface Session {
   project_id: string; native_id: string; backend: BackendId; model: string | null; device_id: string;
@@ -165,9 +163,6 @@ export class Store {
   task(id: number): Task | null { return this.one('SELECT * FROM tasks WHERE id=?', id); }
   taskReadOnly(id: number): boolean {
     return !!this.one(`SELECT 1 FROM task_log WHERE task_id=? AND kind='read-only' LIMIT 1`, id);
-  }
-  taskSkill(id: number): string | undefined {
-    return this.one<{ body: string }>(`SELECT body FROM task_log WHERE task_id=? AND kind='skill' ORDER BY id LIMIT 1`, id)?.body;
   }
   taskConfig(id: number): { id: number; body: string } | null {
     return this.one(`SELECT id,body FROM task_log WHERE task_id=? AND kind='execution' ORDER BY id DESC LIMIT 1`, id);

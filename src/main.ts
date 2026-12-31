@@ -236,7 +236,7 @@ const UPDATE_HELP = `AOZ 관리형 업데이트 (docs/UPDATE.md, docs/GIT-UPDATE
   aoz update once-serve <경로>    기존 서비스 관리자에서 실행할 고정 시작 명령
   aoz update once-install <경로> | once-uninstall <경로>    로그인할 때 once-serve를 켜고 지키게 등록하거나 푼다 (macOS, Windows)
   aoz update once-info <경로> | once-recover <경로>
-  aoz daemon update [--device <연결된 기기>] [--sha <전체 SHA>] --confirmed    사용자가 요청한 일회성 예약
+  aoz daemon update [--device <연결된 기기>] [--sha <전체 SHA>]    일회성 업데이트 예약
   aoz daemon update-status [--device <연결된 기기>]    현재 SHA와 실행 결과
 
 관리형 Git 설정·예약·취소 코드는 해당 기기의 로컬 터미널에서 만들고, localhost 화면 또는 CLI 표준 입력에 넣습니다.

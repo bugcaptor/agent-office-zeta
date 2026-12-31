@@ -11,8 +11,8 @@ export const READ_ONLY_UNSUPPORTED = '이 백엔드는 강제 읽기 전용 실�
 
 export function validateReadOnlyRun(spec: RunSpec): void {
   if (spec.readOnly === undefined || spec.readOnly === false) return;
-  if (spec.readOnly !== true || spec.mode !== 'work' || typeof spec.folderId !== 'string' || !spec.folderId || spec.worktree !== undefined || spec.skill !== undefined)
-    throw new HttpError(400, '읽기 전용 실행에는 등록된 작업 폴더가 필요하며 Worktree·스킬을 함께 사용할 수 없습니다');
+  if (spec.readOnly !== true || spec.mode !== 'work' || typeof spec.folderId !== 'string' || !spec.folderId || spec.worktree !== undefined)
+    throw new HttpError(400, '읽기 전용 실행에는 등록된 작업 폴더가 필요하며 Worktree를 함께 사용할 수 없습니다');
   if (spec.backend !== READ_ONLY_BACKEND) throw new HttpError(409, READ_ONLY_UNSUPPORTED);
   if (typeof spec.model !== 'string' || !spec.model.trim()) throw new HttpError(409, '읽기 전용 OpenRouter 작업에는 모델이 필요합니다');
 }

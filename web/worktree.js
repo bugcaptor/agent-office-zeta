@@ -26,7 +26,7 @@ export function WorktreePolicy({ pid }) {
     setEdits({});
   }, '정책을 저장했습니다');
   return wrap(html`
-    <p class="dim">독립 작업을 요청하면 조건을 만족할 때만 별도 Git worktree에서 실행합니다. 원래 브랜치에는 자동으로 통합하지 않습니다.</p>
+    <p class="dim">독립 작업을 요청하면 조건을 만족할 때만 별도 Git worktree에서 실행합니다. 끝난 작업은 총괄이 확인하고 원래 브랜치에 통합합니다.</p>
     <div class="two">
       <${Field} label="worktree 사용"><select disabled=${busy} value=${form.enabled === null ? 'inherit' : form.enabled ? 'on' : 'off'} onChange=${(e) => change('enabled', e.target.value === 'inherit' ? null : e.target.value === 'on')}>
         ${pid && html`<option value="inherit">전역 설정 따르기 (${onOff(data.global.enabled)})</option>`}

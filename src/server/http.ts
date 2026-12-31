@@ -539,7 +539,7 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id), lastExecution = lastTaskExecution(run);
-      return { task: { ...t, ...c.taskMode(t), canConfirmGoal: engine.canConfirmGoal(t), queuePosition: t.status === 'queued' ? engine.taskQueue.list(t.project_id).find((entry) => entry.id === t.id)?.queuePosition : undefined, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only','dispatch-chain','goal','completion','queue-state','queue-inbox') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
+      return { task: { ...t, ...c.taskMode(t), queuePosition: t.status === 'queued' ? engine.taskQueue.list(t.project_id).find((entry) => entry.id === t.id)?.queuePosition : undefined, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only','skill','dispatch-chain','goal','completion','queue-state','queue-inbox') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });
@@ -558,13 +558,7 @@ export class HttpHub {
     on('POST', '/tasks/:id/move', async (req, [tid]) => { person(req); return engine.moveTask(undefined, task(tid).id, await json(req, 1024)); });
     on('POST', '/tasks/:id/hold', async (req, [tid]) => { person(req); engine.holdTask(task(tid), (await json(req, 4096))?.reason, 'browser'); });
     on('POST', '/tasks/:id/resume', async (req, [tid]) => { person(req); engine.resumeTask(task(tid), (await json(req))?.text, 'browser'); });
-    on('POST', '/tasks/:id/confirm', async (req, [tid]) => {
-      person(req);
-      const b = await json(req, 4096), t = task(tid);
-      engine.fallback.verify(b?.pin);
-      engine.confirmTask(t, b?.run, 'browser');
-      return c.taskView(task(tid));
-    });
+    on('POST', '/tasks/:id/done', async (req, [tid]) => { person(req); engine.settleTask(task(tid), (await json(req, 4096))?.reason, 'browser'); return c.taskView(task(tid)); });
     on('GET', '/worktree', () => engine.worktrees.globalView());
     on('PUT', '/worktree', async (req) => { person(req); return engine.setWorktreePolicy(undefined, await json(req, 4096)); });
     on('GET', '/projects/:id/worktree', (_r, [pid]) => { this.project(pid); return engine.worktrees.projectView(pid); });
@@ -593,8 +587,8 @@ export class HttpHub {
       person(req);
       if (this.viaLan(req)) throw new HttpError(403, '이 컴퓨터나 tailnet의 화면에서만 바꿀 수 있습니다');
       const b = await json(req, 4096);
-      // 이 허브가 시킨 작업과, 이 컴퓨터를 기기로 쓰는 다른 허브의 실행. 대화에는 도구가 없다.
-      engine.fallback.setPin(b.old, b.pin, !!store.one(`SELECT 1 FROM runs WHERE status='running' AND kind IN ('task','image')`) || device.active().some((r) => !store.runRow(r)));
+      // 도구가 있는 실행이 도는 동안에는 바꾸지 않는다. 이 컴퓨터를 기기로 쓰는 다른 허브의 실행도 센다.
+      engine.fallback.setPin(b.old, b.pin, !!store.one(`SELECT 1 FROM runs WHERE status='running'`) || device.active().some((r) => !store.runRow(r)));
     });
     on('GET', '/projects/:id/fallback', (_r, [pid]) => { this.project(pid); return engine.fallback.projectView(pid); });
     on('PUT', '/projects/:id/fallback', async (req, [pid]) => { person(req); this.project(pid); const v = engine.fallback.setProject(pid, await json(req, 4096)); engine.recheck(); c.changed(pid); return v; });
@@ -616,7 +610,7 @@ export class HttpHub {
     on('POST', '/control', async (req) => {
       const b = await json(req), op = String(b.op);
       if (/^(?:aoz\s+)?daemon\s+update(?:-status)?$/.test(op.trim()) && !isLoopback(req.socket.remoteAddress ?? ''))
-        throw new HttpError(403, '이 명령은 해당 허브 localhost 또는 사용자가 요청한 허브 대화에서만 실행할 수 있습니다');
+        throw new HttpError(403, '이 명령은 해당 허브 localhost나 허브의 프로젝트 대화에서만 실행할 수 있습니다');
       return c.run(op, b.params ?? {}, c.caller(b.run || req.headers['x-aoz-run']));
     });
 

@@ -1,11 +1,10 @@
 import { access } from 'node:fs/promises';
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir, platform } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { EFFORTS } from '../../web/backends.js';
 import { ADAPTERS } from '../cli/adapters.ts';
-import { SKILL_ID, SKILL_QUERY_LIMIT } from '../cli/skills.ts';
 import { track } from '../cli/orphans.ts';
 import { READ_ONLY_PROTOCOL, validateReadOnlyRun } from '../cli/read-only.ts';
 import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } from '../cli/process.ts';
@@ -13,8 +12,6 @@ import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermiss
 import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { LoadMeter } from './load.ts';
-import { piSkillRun } from './pi-skill-run.ts';
-import { listPiSkills, skillUnavailable, verifyPiSkill } from './skills.ts';
 import { checkScopedEdit, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { sameWorkspace } from '../cli/workspace.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
@@ -26,7 +23,7 @@ export interface Folder extends FolderPermissions { id: string; name: string; pa
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null; image?: true }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
-export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1; readOnlyTasks?: typeof READ_ONLY_PROTOCOL; skillCatalog?: 1; update?: UpdateView;
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1; readOnlyTasks?: typeof READ_ONLY_PROTOCOL; update?: UpdateView;
   /** 업데이트하려고 새 일을 받지 않는 중. 허브는 알아들었다고 같은 값으로 답한다 */
   holding?: number }
 
@@ -77,7 +74,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, readOnlyTasks: READ_ONLY_PROTOCOL, skillCatalog: 1, update: publicUpdate(this.updates?.currentView) ?? undefined, holding: this.updates?.refusing };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, readOnlyTasks: READ_ONLY_PROTOCOL, update: publicUpdate(this.updates?.currentView) ?? undefined, holding: this.updates?.refusing };
   }
 
   async detect(): Promise<void> {
@@ -116,7 +113,7 @@ export class Device {
         if (p?.readOnly !== true || p.scopedEdit !== undefined || p.workspace !== undefined) throw new HttpError(400, '읽기 전용 실행 사양이 올바르지 않습니다');
         return this.start(p);
       case 'run.startScopedEdit': {
-        if (!p?.scopedEdit?.workspace || p.mode !== 'work' || p.backend !== 'openrouter' || p.readOnly !== undefined || p.worktree !== undefined || p.workspace !== undefined || p.skill !== undefined)
+        if (!p?.scopedEdit?.workspace || p.mode !== 'work' || p.backend !== 'openrouter' || p.readOnly !== undefined || p.worktree !== undefined || p.workspace !== undefined)
           throw new HttpError(400, '범위 제한 실행 사양이 올바르지 않습니다');
         return this.start(p);
       }
@@ -138,7 +135,6 @@ export class Device {
       case 'folders.remove': return this.removeFolder(p.id);
       case 'dirs.list': return p.start ? this.startDirs() : this.listDirs(p.path, !!p.hidden);
       case 'limits.get': return { ...(await this.limits.get(backendId(p.backend), !!p.force)), now: Date.now() }; // 허브가 값의 나이를 알 수 있게 이 기기의 시각을 붙인다
-      case 'skills.list': return this.skills(p);
       case 'load.get': return this.meter.get();
       case 'models.list': return p.efforts === true ? this.workModels(backendId(p.backend)) : this.listModels(backendId(p.backend));
       case 'image.models': return listImageModels();
@@ -147,19 +143,6 @@ export class Device {
       case 'device.refresh': await this.detect(); return this.info();
       default: throw new HttpError(400, `모르는 요청: ${method}`);
     }
-  }
-
-  private skillTarget(folderId: string): string { return JSON.stringify([this.id, folderId]); }
-
-  private skills(p: { folderId?: string; backend?: unknown; query?: unknown; offset?: unknown }) {
-    const folder = this.folder(p?.folderId), backend = backendId(p.backend), query = p.query ?? '', offset = p.offset ?? 0;
-    if (typeof query !== 'string' || query.length > SKILL_QUERY_LIMIT || typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > 1000)
-      throw new HttpError(400, '스킬 조회 인자가 올바르지 않습니다');
-    if (effectiveAccess(folder.access) === 'read') return { status: 'permission-required' };
-    if (backend !== 'pi') return { status: 'unsupported' };
-    // A filesystem presence check only, with the same PATH as a worker. Never launch a CLI here.
-    if (!which('pi')) return { status: 'not-installed' };
-    return listPiSkills(this.skillTarget(folder.id), folder.path, query, offset);
   }
 
   private integrateWorktree(p: { folderId: string; worktree: WorktreeSpec; head: string }): Promise<WorktreeResult> {
@@ -269,11 +252,11 @@ export class Device {
     return list;
   }
 
-  /** codex는 쓰는 모델을 출력하지 않는다. 비용을 셀 수 있도록 기본 모델을 알아내 지정한다. */
-  private async codexModel(mode: RunSpec['mode']): Promise<string | undefined> {
+  /** codex는 쓰는 모델을 출력하지 않는다. 비용을 셀 수 있도록 사용자가 설정한 기본 모델을 알아내 지정한다. */
+  private async codexModel(cwd?: string): Promise<string | undefined> {
     try {
-      if (mode === 'work') { const c = await codexRpc('config/read', { includeLayers: false }); if (c.config?.model) return c.config.model; }
-      return ((await codexRpc('model/list')).data ?? []).find((m: any) => m.isDefault)?.id;
+      const c = await codexRpc('config/read', { includeLayers: false, cwd });
+      return c.config?.model ?? ((await codexRpc('model/list')).data ?? []).find((m: any) => m.isDefault)?.id;
     } catch { return undefined; }
   }
 
@@ -282,11 +265,7 @@ export class Device {
     if (this.runs.has(spec.runId)) return null; // 재접속으로 두 번 온 요청
     if (spec.mode === 'image' && !this.backends.some((b) => b.id === spec.backend && b.image)) throw new HttpError(409, '이 기기에 선택한 이미지 생성 기능이 없습니다');
     const run: Run = { abort: new AbortController(), events: [], stopped: false, ended: false };
-    const folder = spec.mode === 'work' ? this.folder(spec.folderId) : null;
-    if (spec.skill !== undefined) {
-      if (!folder || spec.backend !== 'pi' || typeof spec.skill !== 'string' || !SKILL_ID.test(spec.skill)) throw skillUnavailable();
-      if (effectiveAccess(folder.access) === 'read') throw new HttpError(403, '스킬을 지정한 작업에는 work 또는 full 폴더가 필요합니다');
-    }
+    const folder = spec.mode === 'work' || (spec.mode === 'chat' && spec.folderId) ? this.folder(spec.folderId) : null;
     if (spec.scopedEdit && folder?.access !== 'work') throw new HttpError(403, '범위 제한 실행에는 원래 work 폴더가 필요합니다');
     if (spec.worktree !== undefined) {
       validateWorktreeSpec(spec.worktree);
@@ -312,7 +291,8 @@ export class Device {
     let release: (() => void) | undefined, checkout: WorktreeCheckout | undefined, result: WorktreeResult | undefined;
     let end: Extract<RunEvent, { t: 'end' }>;
     try {
-      if (folder) {
+      // 대화는 폴더를 잠그지 않는다. 작업이 도는 동안에도 총괄은 답해야 한다.
+      if (folder && spec.mode === 'work') {
         if (worktree) {
           const repo = await worktreeRepo(folder.path);
           if (repo !== worktree.repo) throw new Error('The registered Git repository has changed');
@@ -380,10 +360,10 @@ export class Device {
         if (registered.access !== 'work' || registered.path !== spec.scopedEdit.workspace.folderPath) throw new Error('수정 범위의 등록 폴더·권한이 바뀌었습니다');
         return registered;
       }
-      if ((!spec.worktree && !spec.skill) || !folder) return folder;
+      if (!spec.worktree || !folder) return folder;
       const registered = this.folder(folder.id);
-      if (effectiveAccess(registered.access) === 'read') throw new Error(spec.worktree ? 'Read-only folders cannot use worktrees' : '스킬을 지정한 작업에는 work 또는 full 폴더가 필요합니다');
-      return { ...registered, path: spec.worktree ? folder.path : registered.path };
+      if (effectiveAccess(registered.access) === 'read') throw new Error('Read-only folders cannot use worktrees');
+      return { ...registered, path: folder.path };
     };
     if (spec.backend === 'openrouter' && spec.mode === 'image') {
       try {
@@ -400,7 +380,7 @@ export class Device {
     const file = which(cli);
     if (!file) throw new Error(`이 기기에 ${adapter.label}(${cli})가 설치되어 있지 않습니다`);
     const drawing = spec.mode === 'image';
-    if (cli === 'codex' && !spec.model && !drawing) spec = { ...spec, model: await this.codexModel(spec.mode) };
+    if (cli === 'codex' && !spec.model && !drawing) spec = { ...spec, model: await this.codexModel(folder?.path) };
     if (run.stopped) throw new Error('중단됨');
     folder = current();
     if (drawing) {
@@ -419,24 +399,11 @@ export class Device {
   private async executeCli(spec: RunSpec, run: Run, folder: Folder | null, cli: Exclude<BackendId, 'openrouter'>, file: string, cwd: string): Promise<Extract<RunEvent, { t: 'end' }>> {
     const adapter = ADAPTERS[cli], drawing = spec.mode === 'image', newSession = randomUUID();
     const env = childEnv({ AOZ_RUN: spec.runId }, drawing || !!spec.worktree);
-    const verify = spec.skill && folder ? () => {
-      const registered = this.folder(folder.id);
-      if (effectiveAccess(registered.access) === 'read' || registered.access !== folder.access) throw skillUnavailable();
-      return verifyPiSkill(this.skillTarget(folder.id), registered.path, cwd, spec.skill!, env);
-    } : undefined;
-    verify?.(); // Before starting Pi (and its local extensions), check the actual worktree/cwd.
-    let systemFile: string | null = null;
-    if (spec.system && !drawing) {
-      systemFile = join(dataDir(), 'tmp', `${safeName(spec.runId)}.md`);
-      mkdirSync(dirname(systemFile), { recursive: true });
-      writeFileSync(systemFile, spec.system, { mode: 0o600 });
-    }
     // 기기의 등록값이 권한의 기준이다. 세션을 재개할 때도 그 시점의 값을 새로 적용한다.
-    const access = drawing ? 'work' : effectiveAccess(folder?.access);
-    const { args, stdin, permissionMode } = adapter.launch(spec, { access, claudePermissionMode: folder?.claudePermissionMode, systemFile, newSession });
+    const access = folder ? effectiveAccess(folder.access) : 'work';
+    const { args, stdin, permissionMode } = adapter.launch(spec, { access, claudePermissionMode: folder?.claudePermissionMode, newSession, version: this.backends.find((b) => b.id === cli)?.detail });
     const parser = adapter.parser(spec, newSession, access);
     const before = Date.now(), child = launch(file, args, cwd, env);
-    const skillRun = verify ? piSkillRun(child, stdin, spec.model, verify, () => run.stopped) : undefined;
     if (permissionMode !== undefined && spec.mode === 'work') this.emit(spec.runId, run, { t: 'permission', folderAccess: access, requestedPermissionMode: permissionMode,
       executable: file, launcher: usesCmdLauncher(file) ? 'cmd' : 'direct', launchCwd: cwd });
     track(child, spec.runId, before);
@@ -444,30 +411,25 @@ export class Device {
     let stderr = '';
     child.stderr!.setEncoding('utf8').on('data', (d: string) => { stderr = (stderr + d).slice(-4000); });
     child.stdin!.on('error', () => {});
-    if (skillRun) skillRun.start(); else child.stdin!.end(stdin);
+    child.stdin!.end(stdin);
     let unread = 0;
     const linesClosed = eachLine(child.stdout!, (line) => {
       if (!line.startsWith('{')) return;
       let json: unknown;
       try { json = JSON.parse(line); } catch { unread++; return; }
-      if (skillRun && !skillRun.line(json)) return;
       for (const e of parser.line(json)) {
         if (e.t === 'usage' && cli === 'pi') e.window = this.piWindows.get(e.model ?? '') || undefined;
         if (e.t === 'limits') this.limits.observe(cli, e.windows);
         else if (!drawing || ['usage', 'usage-part', 'session'].includes(e.t)) this.emit(spec.runId, run, e);
       }
     });
-    if (cli === 'pi' && !skillRun) void this.listModels('pi').catch(() => {}); // 문맥 한도를 알려 줄 수 있게 받아 둔다
-    let timedOut = false, code: number | null, skillError: string | undefined;
+    if (cli === 'pi') void this.listModels('pi').catch(() => {}); // 문맥 한도를 알려 줄 수 있게 받아 둔다
+    let timedOut = false, code: number | null;
     const timer = drawing ? setTimeout(() => { timedOut = true; run.abort.abort(); }, 300_000).unref() : undefined;
     try {
       code = await new Promise<number | null>((res, rej) => { child.on('error', rej); child.on('close', res); });
       await linesClosed;
-    } finally {
-      clearTimeout(timer);
-      skillError = skillRun?.finish();
-      if (systemFile) try { unlinkSync(systemFile); } catch { /* 이미 없음 */ }
-    }
+    } finally { clearTimeout(timer); }
     const r = parser.result();
     // 읽지 못한 줄에 답이 있었을 수 있다. 빈 답을 성공으로 넘기지 않는다.
     if (unread) log(`run ${spec.runId} ${cli}: 읽지 못한 출력 ${unread}줄`);
@@ -483,13 +445,13 @@ export class Device {
       // The CLI can echo an upstream response containing credentials; never return or log raw output here.
       return { t: 'end', ok: !error, text: '', error };
     }
-    const failure = skillError ?? r.error ?? (r.failure === 'subscription' ? '공급자 구독 한도에 도달했습니다' : undefined) ??
-      (r.done && code === 0 ? undefined : clip((skillRun ? '' : stderr.trim()) || `CLI가 코드 ${code}로 끝났습니다`, 1000));
+    const failure = r.error ?? (r.failure === 'subscription' ? '공급자 구독 한도에 도달했습니다' : undefined) ??
+      (r.done && code === 0 ? undefined : clip(stderr.trim() || `CLI가 코드 ${code}로 끝났습니다`, 1000));
     const denied = r.permissionDenials ?? [];
-    // 실패 결과에 거부가 같이 왔을 때도 세션 오류로 간주해 같은 지시를 자동 재실행하지 않는다.
-    const blocked = !run.stopped && denied.length > 0;
+    // 거부되고도 답을 마쳤으면 끝난 실행이다. 거부 때문에 멈춘 실행만 실패로 보고, 세션 오류로 여겨 자동 재실행하지 않게 한다.
+    const blocked = !run.stopped && denied.length > 0 && !!failure;
     const error = run.stopped ? '중단됨' : blocked
-      ? `도구 권한 거부 (복구 확인 안 됨): ${[...new Set(denied.map((d) => d.tool))].join(', ')}${failure ? ` — ${failure}` : ''}` : failure;
+      ? `도구 권한 거부 (복구 확인 안 됨): ${[...new Set(denied.map((d) => d.tool))].join(', ')} — ${failure}` : failure;
     if (error && !run.stopped) log(`run ${spec.runId} ${cli} 실패:`, error);
     return { t: 'end', ok: !error, text: r.text, terminalText: true, error, failure: blocked ? 'permission' : r.failure, ...(blocked ? { blocked } : {}), ...(r.permissionDenials ? { permissionDenials: r.permissionDenials } : {}) };
   }

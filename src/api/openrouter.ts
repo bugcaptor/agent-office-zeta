@@ -222,7 +222,7 @@ async function request(body: any, signal: AbortSignal, onText: (d: string) => vo
   return { message, usage, finish };
 }
 
-/** API 직접 호출. 대화는 요청 한 번, 작업은 도구를 다 쓸 때까지 반복한다. */
+/** API 직접 호출. 폴더가 있으면 도구를 다 쓸 때까지 반복한다. */
 export async function runApi(spec: RunSpec, folder: { path: string; access: Access } | null, signal: AbortSignal, emit: (e: RunEvent) => void, authorizeEdit?: () => unknown): Promise<{ text: string; error?: string; failure?: RunFailure }> {
   validateReadOnlyRun(spec);
   const readOnly = spec.readOnly === true, scoped = spec.scopedEdit;
@@ -235,7 +235,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
   if (spec.session) {
     try { messages = (JSON.parse(readFileSync(file(session, readOnly), 'utf8')) as Saved).messages; } catch { return { text: '', error: 'session not found: 저장된 API 대화가 없습니다' }; }
   } else if (spec.system || folder) {
-    messages.push({ role: 'system', content: [spec.system, folder && `You are a coding agent working in the folder ${folder.path} on ${process.platform}. Use the tools; paths are relative to that folder. When finished, reply with a short report of what you did and what you verified.`].filter(Boolean).join('\n\n') });
+    messages.push({ role: 'system', content: [spec.system, folder && `You are a coding agent working in the folder ${folder.path} on ${process.platform}. Use the tools; paths are relative to that folder.${spec.mode === 'work' ? ' When finished, reply with a short report of what you did and what you verified.' : ''}`].filter(Boolean).join('\n\n') });
   }
   emit({ t: 'session', id: session, model: spec.model });
   messages.push({ role: 'user', content: spec.prompt });
@@ -243,7 +243,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
   const tokens = noTokens();
   let cost = 0, priced = false, measured = false, context = 0, text = '', error: string | undefined;
   let failure: RunFailure | undefined;
-  const ttl = folder ? '5m' : '1h';
+  const ttl = spec.mode === 'work' ? '5m' : '1h';
   const anthropic = /^~?anthropic\//.test(spec.model);
   try {
     for (let step = 0; ; step++) {

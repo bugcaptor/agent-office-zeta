@@ -17,7 +17,7 @@ export function DaemonUpdate({ state }) {
   const { current, latest, job } = v, registered = v.state === 'registered', open = v.state === 'ready' || registered;
   const newer = latest?.status === 'newer';
   const check = () => run(async () => { await api('POST', '/daemon-update/check', {}); await reload(); });
-  const update = () => run(async () => { await api('POST', '/control', { op: 'daemon update', params: { sha: latest.sha, confirmed: true } }); await reload(); });
+  const update = () => run(async () => { await api('POST', '/control', { op: 'daemon update', params: { sha: latest.sha } }); await reload(); });
   return html`<div class="stack">
     <p class="dim">${registered ? '프로젝트 대화에서 "데몬 업데이트해 줘"라고 말하면 아래 기준의 최신 커밋으로 업데이트합니다. 하던 일은 끝까지 마치고, 새 데몬이 켜지지 않으면 이전 상태로 되돌립니다.'
       : '업데이트를 받을 저장소를 등록하면, 다음부터 프로젝트 대화에서 "데몬 업데이트해 줘"라고 말해 업데이트할 수 있습니다.'}</p>

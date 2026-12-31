@@ -92,9 +92,6 @@ export class Devices {
       throw new HttpError(409, '작업 범위를 확인하려면 실행 기기의 AOZ를 업데이트하세요');
     if (method === 'run.start' && (params as RunSpec)?.worktree !== undefined && remote.info.worktrees !== true)
       throw new HttpError(409, 'Worktree를 사용하려면 실행 기기의 AOZ를 업데이트하세요');
-    // An older daemon would ignore RunSpec.skill and run the task without checking the selection.
-    if (remote.info.skillCatalog !== 1 && (method === 'skills.list' || (method === 'run.start' && (params as RunSpec)?.skill !== undefined)))
-      throw new HttpError(409, '스킬을 확인하려면 실행 기기의 AOZ를 업데이트하세요');
     // 옛 기기는 설정을 무시하고 Claude full을 항상 bypass로 연다.
     if (remote.info.claudeFolderPermissions !== true) {
       if ((method === 'folders.add' || method === 'folders.update') && (params as { claudePermissionMode?: unknown } | null)?.claudePermissionMode !== undefined)

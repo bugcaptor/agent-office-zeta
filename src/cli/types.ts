@@ -48,9 +48,9 @@ export interface RunSpec {
   backend: BackendId;
   model?: string;
   effort?: string;
-  /** chat: 도구 없는 오케스트레이터. work: 폴더에서 일하는 작업. image: 빈 폴더에서 그림 한 장. */
+  /** chat: 총괄의 대화. work: 폴더에서 일하는 작업. 둘은 같은 환경에서 돈다. image: 빈 폴더에서 그림 한 장. */
   mode: 'chat' | 'work' | 'image';
-  /** work에서만 쓴다. 등록된 폴더의 id. */
+  /** 등록된 폴더의 id. chat은 없으면 projectId의 빈 디렉터리에서 돈다. */
   folderId?: string;
   worktree?: WorktreeSpec;
   /** Device-inspected original checkout; checked again before launch. */
@@ -59,9 +59,7 @@ export interface RunSpec {
   scopedEdit?: ScopedEdit;
   /** Per-task enforced read-only mode, never inferred from prompt text or folder access. */
   readOnly?: boolean;
-  /** Opaque device-local selection for a Pi worker; rechecked on every launch. */
-  skill?: string;
-  /** chat에서만 쓴다. CLI가 돌 빈 디렉터리의 이름. */
+  /** chat에서만 쓴다. 폴더가 없을 때 CLI가 돌 디렉터리의 이름. */
   projectId?: string;
   /** 이어 갈 세션. 없으면 새로 연다. */
   session?: string;
@@ -128,6 +126,6 @@ export interface Parser {
 export interface Adapter {
   id: CliId;
   label: string;
-  launch(spec: RunSpec, ctx: { access: Access; claudePermissionMode?: ClaudeFullPermissionMode; systemFile: string | null; newSession: string }): Launch;
+  launch(spec: RunSpec, ctx: { access: Access; claudePermissionMode?: ClaudeFullPermissionMode; newSession: string; version?: string | null }): Launch;
   parser(spec: RunSpec, newSession: string, access: Access): Parser;
 }

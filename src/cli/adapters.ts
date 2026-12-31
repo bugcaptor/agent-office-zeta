@@ -8,11 +8,9 @@ function rejectReadOnlyCli(spec: RunSpec): void {
   if (spec.readOnly !== undefined && spec.readOnly !== false) throw new HttpError(409, READ_ONLY_UNSUPPORTED);
 }
 
-const CHAT_ONLY = '이 대화에서는 도구를 쓰지 않는다. 답은 글과 aoz 블록으로만 한다.';
-
-/** 시스템 프롬프트 통로가 없는 CLI는 새 세션의 첫 메시지 앞에 싣는다. */
+/** 총괄과 작업자 모두 CLI의 원래 시스템 프롬프트를 그대로 쓰고, AOZ의 안내는 새 세션의 첫 메시지 앞에 싣는다. */
 const inline = (spec: RunSpec): string =>
-  spec.system && !spec.session ? `<system>\n${spec.system}\n${spec.mode === 'chat' ? CHAT_ONLY : ''}\n</system>\n\n${spec.prompt}` : spec.prompt;
+  spec.system && !spec.session ? `<system>\n${spec.system}\n</system>\n\n${spec.prompt}` : spec.prompt;
 
 function toolDetail(input: any): string {
   if (!input || typeof input !== 'object') return clip(String(input ?? ''), 200);
@@ -24,25 +22,20 @@ const WINDOW_NAMES: Record<string, string> = { five_hour: '5시간', seven_day: 
 
 const claude: Adapter = {
   id: 'claude', label: 'Claude Code',
-  launch(spec, { access, claudePermissionMode, systemFile, newSession }) {
+  launch(spec, { access, claudePermissionMode, newSession }) {
     rejectReadOnlyCli(spec);
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     args.push(...(spec.session ? ['--resume', spec.session] : ['--session-id', newSession]));
     if (spec.model) args.push('--model', spec.model);
     if (spec.effort) args.push('--effort', spec.effort);
-    if (spec.mode === 'chat') {
-      args.push('--setting-sources', '', '--strict-mcp-config', '--tools', '');
-      if (systemFile) args.push('--system-prompt-file', systemFile);
-      return { args, stdin: spec.prompt };
-    }
-    const permissions = claudePermissions(effectiveAccess(access), spec.mode === 'work' ? claudePermissionMode : undefined);
+    const permissions = claudePermissions(effectiveAccess(access), spec.mode === 'image' ? undefined : claudePermissionMode);
     args.push(...permissions.args);
     return { args, stdin: inline(spec), permissionMode: permissions.permissionMode };
   },
   parser(spec, _newSession, access) {
     let text = '', final: string | null = null, error: string | undefined, done = false, context = 0, model: string | undefined, chatModel: string | undefined;
     let permissionDenials: PermissionDenial[] = [], quotaRejected = false;
-    const denials = spec.mode === 'work' ? new ClaudeDenials(effectiveAccess(access) === 'read') : null;
+    const denials = spec.mode === 'image' ? null : new ClaudeDenials(effectiveAccess(access) === 'read');
     return {
       line(m) {
         const out: RunEvent[] = [];
@@ -94,20 +87,25 @@ const claude: Adapter = {
   },
 };
 
+/** `codex exec --effort`는 0.180부터 있다. 그 전 버전은 모르는 옵션이라며 끝나고, 그 뒤는 `-c`를 옛 방식이라고 알린다. */
+const codexEffortFlag = (version?: string | null): boolean => {
+  const [major, minor] = (version ?? '').split('.').map(Number);
+  return major > 0 || minor >= 180;
+};
+
 const codex: Adapter = {
   id: 'codex', label: 'Codex',
-  launch(spec, { access }) {
+  launch(spec, { access, version }) {
     rejectReadOnlyCli(spec);
     const args = ['exec'];
     // No interactive approval or sandbox escalation for a portrait.
     if (spec.mode === 'image') { args.unshift('-a', 'never'); args.push('-s', 'workspace-write', '--ephemeral'); }
-    else if (spec.mode === 'chat' || access === 'read') args.push('-s', 'read-only');
+    else if (access === 'read') args.push('-s', 'read-only');
     else if (access === 'full') args.push('--dangerously-bypass-approvals-and-sandbox');
     else args.push('--approve-for-me');
     args.push('--json', '--skip-git-repo-check');
-    if (spec.mode === 'chat') args.push('--ignore-user-config', '--ignore-rules');
     if (spec.model) args.push('-m', spec.model);
-    if (spec.effort) args.push('--effort', spec.effort);
+    if (spec.effort) args.push(...(codexEffortFlag(version) ? ['--effort', spec.effort] : ['-c', `model_reasoning_effort=${spec.effort}`]));
     args.push(...(spec.session ? ['resume', spec.session, '-'] : ['-']));
     return { args, stdin: inline(spec) };
   },
@@ -145,16 +143,13 @@ const codex: Adapter = {
 
 const pi: Adapter = {
   id: 'pi', label: 'Pi',
-  launch(spec, { access, systemFile, newSession }) {
+  launch(spec, { access, newSession }) {
     rejectReadOnlyCli(spec);
-    const args = spec.mode === 'work' && spec.skill ? ['--mode', 'rpc', '--offline', '--session-id', spec.session ?? newSession] : ['-p', '--mode', 'json', '--session-id', spec.session ?? newSession];
+    const args = ['-p', '--mode', 'json', '--session-id', spec.session ?? newSession];
     if (spec.model) args.push('--model', spec.model);
     if (spec.effort) args.push('--thinking', spec.effort);
-    if (spec.mode === 'chat') {
-      args.push('--no-tools', '--no-extensions', '--no-skills', '--no-context-files', '--no-prompt-templates', '--no-mcp');
-      if (systemFile) args.push('--system-prompt', systemFile);
-    } else if (access === 'read') args.push('--tools', 'read,grep,find,ls', '--no-mcp');
-    return { args, stdin: spec.mode === 'work' ? inline(spec) : spec.prompt };
+    if (access === 'read') args.push('--tools', 'read,grep,find,ls', '--no-mcp');
+    return { args, stdin: inline(spec) };
   },
   parser(spec, newSession) {
     let text = '', last = '', error: string | undefined, done = false, context = 0, cost = 0, model: string | undefined, chatModel: string | undefined, named = false, measured = false;
@@ -209,7 +204,6 @@ const agy: Adapter = {
     if (spec.model) args.push('--model', spec.model);
     if (spec.effort) args.push('--effort', spec.effort);
     if (spec.mode === 'image') args.push('--mode', 'accept-edits', '--sandbox', '--disable-slash-commands', '--no-server');
-    else if (spec.mode === 'chat') args.push('--sandbox', '--disable-slash-commands');
     else if (access === 'read') args.push('--mode', 'plan', '--sandbox');
     else if (access === 'full') args.push('--dangerously-skip-permissions');
     else args.push('--mode', 'auto');

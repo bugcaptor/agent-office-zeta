@@ -3,27 +3,19 @@ import type { WorktreeResult, WorktreeSpec } from '../cli/types.ts';
 import { disjointEdits, foldPath, pathSetsOverlap, validEditPath, workspaceOverlap, type ScopedEdit, type Workspace } from '../cli/workspace.ts';
 import { isWorktreeMax, readConfig, saveConfig, WORKTREE_MAX, type WorktreeOverride } from '../config.ts';
 import { errorText, HttpError } from '../util.ts';
-import type { Action } from './actions.ts';
 import type { Devices, DeviceView } from './devices.ts';
 import type { RunRow, Store, Task } from './store.ts';
 
 export interface WorktreeInput { worktree?: unknown; paths?: unknown; dependsOn?: unknown }
 type State = 'requested' | 'serial' | 'waiting' | 'preparing' | 'running' | 'ready' | 'dirty' | 'failed' | 'stopped' | 'integrating' | 'conflict' | 'integrated';
-interface Check {
-  runId: string;
-  report: 'reported-pass' | 'reported-fail' | 'missing' | 'invalid' | 'head-changed' | 'unmatched';
-  gitStatus?: WorktreeResult['status'];
-  reportedHead?: string;
-  deviceHead?: string;
-}
 interface Record {
   requested: boolean; paths: string[]; dependsOn: number[]; status: State; reason?: string;
-  spec?: WorktreeSpec; workspace?: Workspace; result?: WorktreeResult; resultRun?: string; check?: Check; retryIntegration?: boolean; integratedHead?: string;
+  spec?: WorktreeSpec; workspace?: Workspace; result?: WorktreeResult; resultRun?: string; retryIntegration?: boolean; integratedHead?: string;
 }
 interface Inspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace; fileIds?: string[] }
 interface Probe { seen: number; result?: Inspection; error?: string }
 interface Claim { folderPath?: string; repo?: string; workspace?: Workspace; scopedEdit?: ScopedEdit }
-export interface WorktreePlan extends Claim { spec?: WorktreeSpec; waiting?: string; checking?: true; readOnly?: true }
+export interface WorktreePlan extends Claim { spec?: WorktreeSpec; waiting?: string; checking?: true; /** 설정이나 요청을 바꾸기 전에는 풀리지 않는 대기 */ stuck?: true; readOnly?: true }
 const INHERIT = { enabled: null, max: null } satisfies WorktreeOverride;
 
 function resourceOverlap(a: Claim, b: Claim) {
@@ -94,7 +86,12 @@ export class Worktrees {
     const { status, reason, paths, dependsOn, requested } = r;
     const { branch, path, base, baseBranch, head, changedPaths } = r.result ?? {};
     return { status, reason: reason ?? r.result?.reason, paths, dependsOn, requested, branch, path, base, baseBranch, head, changedPaths, integratedHead: r.integratedHead,
-      repo: r.spec?.repo, check: r.check, retainedScratch: r.result?.retainedScratch, canIntegrate: !!r.spec && this.store.task(id)?.status === 'blocked' && (status === 'ready' || status === 'integrating' || !!r.retryIntegration) };
+      repo: r.spec?.repo, retainedScratch: r.result?.retainedScratch, canIntegrate: this.integrable(this.store.task(id), r) };
+  }
+  /** 기기가 커밋과 깨끗한 상태를 확인했으면 합칠 수 있다. 작업자의 말로 막지 않는다. */
+  private integrable(t: Task | null, r: Record | null): boolean {
+    return !!t && !!r?.spec && !t.next_prompt && (t.status === 'blocked' || t.status === 'failed') &&
+      (r.result?.status === 'ready' || r.status === 'integrating' || !!r.retryIntegration);
   }
   preventDelete(pid: string) {
     if (this.store.all<{ id: number }>('SELECT id FROM tasks WHERE project_id=?', pid).some(({ id }) => {
@@ -133,7 +130,7 @@ export class Worktrees {
     const base: WorktreePlan = { folderPath };
     if (readOnly) return { ...base, readOnly: true };
     if (r?.spec) {
-      if (!mayWrite || device?.worktrees !== true) return { ...base, waiting: '보존된 Worktree를 실행하려면 원래 쓰기 폴더와 지원 기기가 필요합니다' };
+      if (!mayWrite || device?.worktrees !== true) return { ...base, waiting: '보존된 Worktree를 실행하려면 원래 쓰기 폴더와 지원 기기가 필요합니다', stuck: true };
       return { ...base, spec: r.spec, repo: r.spec.repo, workspace: r.workspace };
     }
     // Old tasks that already ran in the original checkout keep their execution mode and context.
@@ -141,13 +138,13 @@ export class Worktrees {
     if (want) {
       const policy = this.projectView(t.project_id).effective;
       const waiting = !policy.enabled ? 'Worktree 정책이 꺼져 있습니다' : !f ? '등록된 폴더를 확인할 수 없습니다' : !mayWrite ? '읽기 권한에는 Worktree를 만들지 않습니다' : device?.worktrees !== true ? '실행 기기가 Worktree를 지원하지 않습니다' : !r.paths.length ? '구체적인 수정 경로가 필요합니다' : undefined;
-      if (waiting) return { ...base, waiting };
+      if (waiting) return { ...base, waiting, stuck: true };
     }
     if (want) {
       const p = this.probe(t, 'worktree.inspect');
       if (!p.result) return { ...base, ...(p.error ? { waiting: `Git 저장소 확인 실패: ${p.error}` } : { waiting: '실행 기기에서 Git 저장소 확인 중', checking: true }) };
       const { repo } = p.result;
-      if (!repo || p.result.reason || p.result.unsupported) return { ...base, waiting: p.result.reason ?? '지원하는 Git 저장소가 아닙니다' };
+      if (!repo || p.result.reason || p.result.unsupported) return { ...base, waiting: p.result.reason ?? '지원하는 Git 저장소가 아닙니다', stuck: true };
       // The device pins the then-current checked-out HEAD when opening this new allocation.
       return { ...base, repo, workspace: p.result.workspace, spec: { key: `wt-${randomUUID()}`, repo, paths: r.paths } };
     }
@@ -198,36 +195,20 @@ export class Worktrees {
     const r = this.record(t.id);
     if (!r) return;
     if (p.spec) this.save(t.id, { ...r, spec: p.spec, workspace: p.workspace, status: 'preparing', reason: undefined, retryIntegration: false,
-      result: undefined, resultRun: undefined, check: undefined });
+      result: undefined, resultRun: undefined });
     else this.save(t.id, { ...r, status: 'serial', reason: r.status === 'serial' ? r.reason : undefined });
   }
   event(tid: number, runId: string, result: WorktreeResult) {
     const r = this.record(tid);
     if (!r?.spec) return;
-    // Device verification is only one precondition; the worker's final sign-off arrives in the end event.
     this.save(tid, { ...r, resultRun: runId, result, status: 'running', reason: result.reason });
   }
-  finish(id: number, run: RunRow, ok: boolean, stopped: boolean, successfulClaim: boolean, verification: Action[], error?: string): State | null {
+  finish(id: number, run: RunRow, ok: boolean, stopped: boolean, error?: string): State | null {
     const r = this.record(id);
     if (!r?.spec) return null;
-    const result = r.resultRun === run.id ? r.result : undefined;
-    const action = verification[0], head = typeof action?.head === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(action.head) ? action.head : undefined;
-    const valid = verification.length === 1 && Object.keys(action).every((k) => k === 'do' || k === 'passed' || k === 'head') &&
-      (action.head === undefined || !!head) && (action.passed === false || (action.passed === true && (!!head || !run.meta.worktreeHeadCheck)));
-    const report: Check['report'] = !action ? 'missing' : !valid ? 'invalid' : action.passed === false ? 'reported-fail' : !result?.head ? 'unmatched' :
-      head && head !== result.head ? 'head-changed' : 'reported-pass';
-    const gitStatus = result?.status;
-    const check: Check = { runId: run.id, report, gitStatus, reportedHead: head, deviceHead: result?.head };
-    const ready = gitStatus === 'ready' && report === 'reported-pass' && successfulClaim;
-    const status = stopped ? 'stopped' : !ok ? 'failed' : ready ? 'ready' : gitStatus === 'dirty' ? 'dirty' : 'failed';
-    const detail: Partial<{ [K in Check['report']]: string }> = { 'reported-fail': '작업자가 테스트 실패 또는 실행 불가를 보고했습니다', missing: '이번 실행의 테스트 보고가 없습니다',
-      invalid: '이번 실행의 테스트 보고 형식 또는 검증 커밋이 올바르지 않습니다', 'head-changed': '테스트 보고의 커밋과 기기에서 확인한 HEAD가 다릅니다',
-      unmatched: '이번 실행에서 기기가 확인한 커밋이 없습니다' };
-    const reason = [...new Set([error, result?.reason, !stopped && detail[report],
-      status === 'failed' && !result?.reason && !error && report === 'reported-pass' && '이번 실행의 완료 조건을 확인하지 못했습니다'])].filter(Boolean).join(' — ') || undefined;
-    this.save(id, { ...r, result, status, check, reason });
-    this.store.insert('task_log', { task_id: id, kind: 'worktree-check', body: JSON.stringify({ ...check, status, reason,
-      retainedScratch: result?.retainedScratch }), created_at: Date.now() });
+    const result = r.resultRun === run.id ? r.result : undefined, git = result?.status;
+    const status: State = stopped ? 'stopped' : ok && git === 'ready' ? 'ready' : ok && git === 'dirty' ? 'dirty' : 'failed';
+    this.save(id, { ...r, result, status, reason: error ?? result?.reason });
     return status;
   }
   beforeFeed(t: Task) {
@@ -250,10 +231,9 @@ export class Worktrees {
     }
   }
   async integrate(t: Task, changed: () => void, expectedHead: unknown, integrated: () => void) {
-    const now = this.store.task(t.id), r = this.record(t.id);
-    if (!now || !r?.spec || (r.status !== 'ready' && r.status !== 'integrating' && !r.retryIntegration) || now.next_prompt || ['running', 'queued'].includes(now.status) || this.merging.has(t.id)) throw new HttpError(409, '검증을 마치고 통합을 기다리는 Worktree만 통합할 수 있습니다');
-    if (typeof expectedHead !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(expectedHead)) throw new HttpError(400, '검토한 작업 커밋의 전체 해시(head)를 입력하세요');
-    if (expectedHead !== r.result?.head) throw new HttpError(409, '검토한 커밋이 바뀌었습니다. 새 작업 결과를 확인하세요');
+    const r = this.record(t.id);
+    if (!r?.spec || !this.integrable(this.store.task(t.id), r) || this.merging.has(t.id)) throw new HttpError(409, r?.status === 'integrated' ? '이미 통합했습니다' : `통합할 수 있는 상태가 아닙니다${r?.reason ? `: ${r.reason}` : ''}`);
+    if (expectedHead !== undefined && expectedHead !== r.result?.head) throw new HttpError(409, `작업 커밋이 지정한 것과 다릅니다. 지금 커밋: ${r.result?.head}`);
     if (!this.devices.online(t.device_id) || !this.devices.get(t.device_id)?.worktrees) throw new HttpError(503, 'Worktree를 만든 기기의 연결과 버전을 확인하세요');
     const folderPath = this.devices.get(t.device_id)?.folders.find((f) => f.id === t.folder_id)?.path;
     const target = { repo: r.spec.repo, folderPath, workspace: r.workspace };

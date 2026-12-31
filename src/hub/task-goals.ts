@@ -1,59 +1,29 @@
-import { HttpError } from '../util.ts';
 import type { Action } from './actions.ts';
 import type { RunRow, Store, Task } from './store.ts';
 
 export type Actor = 'browser' | 'cli' | `lead:${string}` | 'scheduler' | 'worker-host';
+/** integration: 작업 브랜치에 커밋했고 원래 브랜치에 합치는 일만 남았다. review: 총괄이 정할 차례다. */
 export type Outcome = 'success' | 'review' | 'partial' | 'failed' | 'stopped' | 'integration';
-export interface Completion {
-  /** Paths must appear in the device-verified committed Worktree changes, not the report. */
-  changedPaths?: string[];
-  review?: 'lead' | 'user';
-}
-export interface GoalDecision {
-  action: 'success' | 'needs-work' | 'follow-up';
-  actor: Actor;
-  at: number;
-  reason: string;
-  leadRunId?: string;
-  evidenceMessage?: number;
-}
 export interface Goal {
   outcome: Outcome;
   runId?: string;
   reason?: string;
-  review?: 'lead' | 'user';
-  legacy?: true;
-  /** Authorization recorded by an earlier hub; current flows never create it. */
-  delegated?: { actor: 'browser' | 'cli'; at: number };
-  report?: 'structured' | 'plain';
-  repair?: 'missing-final';
-  claim?: Exclude<Outcome, 'integration'>;
-  decision?: GoalDecision;
+  /** 총괄이 직접 정한 것. 작업자의 보고로 끝났으면 없다. */
+  decision?: { actor: Actor; at: number; reason: string };
 }
 export interface Retry { count: number; nextAt?: number; reason: string; exhausted?: true }
 interface QueueState {
   held?: { actor: Actor; reason: string; at: number };
   retry?: Retry;
-  followup?: Actor;
   hostRun?: string;
-  leadFollowup?: 'read-only' | 'scoped';
+  /** 저절로 풀리지 않는 대기를 총괄에게 알린 까닭. 같은 까닭으로 다시 알리지 않는다. */
+  told?: string;
 }
 export const RETRY_DELAYS = [2_000, 8_000];
 
-export function completion(input: unknown, paths: string[] | undefined): Completion {
-  if (input === undefined) return { review: 'lead' };
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some((k) => k !== 'review' && k !== 'changedPaths')) throw new HttpError(400, 'completion에는 review 또는 changedPaths를 지정하세요');
-  const { review, changedPaths } = input as Completion;
-  if (review !== undefined && review !== 'lead' && review !== 'user') throw new HttpError(400, 'completion.review는 lead 또는 user입니다');
-  if (changedPaths !== undefined && (!Array.isArray(changedPaths) || !changedPaths.length || changedPaths.length > 40 || changedPaths.some((p) => typeof p !== 'string' || !paths?.includes(p)))) throw new HttpError(400, 'completion.changedPaths에는 Worktree 수정 범위에 등록한 정확한 파일 경로를 지정하세요');
-  // Required committed paths add a machine check; they do not replace the lead's judgment.
-  return { review: review ?? 'lead', ...(changedPaths ? { changedPaths: [...new Set(changedPaths)] } : {}) };
-}
-
-/** A claim, never an authorization. Other keys (including approvals/evidence) are rejected. */
+/** 작업자가 보고한 결과. 여러 번 적었으면 마지막 것을 쓴다. */
 export function workerOutcome(results: Action[]): Exclude<Outcome, 'integration'> | undefined {
-  if (results.length !== 1 || Object.keys(results[0]).some((k) => k !== 'do' && k !== 'status')) return;
-  const status = results[0].status;
+  const status = results.at(-1)?.status;
   if (status === 'success' || status === 'review' || status === 'partial' || status === 'failed' || status === 'stopped') return status;
 }
 
@@ -70,46 +40,24 @@ export class TaskGoals {
   private add(id: number, kind: string, value: unknown) {
     this.store.insert('task_log', { task_id: id, kind, body: JSON.stringify(value), created_at: Date.now() });
   }
-  private replace(id: number, kind: string, value: object) {
-    const row = this.row(id, kind);
-    if (row) this.store.update('task_log', { id: row.id }, { body: JSON.stringify(value) }); else this.add(id, kind, value);
-  }
-  policy(id: number): Completion {
-    const saved = this.read<Completion>(id, 'completion');
-    return saved?.review || saved?.changedPaths?.length ? saved : { review: 'lead' };
-  }
-  revision(id: number): number { return this.row(id, 'goal')?.id ?? 0; }
-  leadFollowedUp(id: number): boolean {
-    return !!this.store.one(`SELECT 1 FROM task_log WHERE task_id=? AND CASE WHEN kind='goal' AND json_valid(body)
-      THEN json_extract(body,'$.decision.action')='follow-up' END LIMIT 1`, id);
-  }
-  setPolicy(id: number, value: Completion) {
-    this.add(id, 'completion', value);
-    // Separate from the policy: an older writer can finish a run without writing a goal.
-    this.add(id, 'goal-protocol', 1);
-  }
-  private managed(id: number) { return !!this.row(id, 'goal-protocol'); }
   state(id: number): QueueState { return this.read(id, 'queue-state') ?? {}; }
-  save(id: number, value: QueueState) { this.replace(id, 'queue-state', value); }
+  save(id: number, value: QueueState) {
+    const row = this.row(id, 'queue-state');
+    if (row) this.store.update('task_log', { id: row.id }, { body: JSON.stringify(value) }); else this.add(id, 'queue-state', value);
+  }
   audit(id: number, actor: Actor, reason: string, runId?: string) { this.add(id, 'queue-event', { actor, reason, runId, at: Date.now() }); }
   // Insertion order, not the wall clock, identifies the current execution after a clock change.
   lastRun(id: number): RunRow | null { return this.store.one('SELECT * FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1', id); }
+  /** 끝난 작업의 결과. 작업의 상태가 기준이고, 기록은 최신 실행의 것일 때만 까닭을 보탠다. */
   goal(t: Pick<Task, 'id' | 'status'>): Goal | null {
     if (t.status === 'queued' || t.status === 'running') return null;
-    const saved = this.read<Goal>(t.id, 'goal');
-    const runId = this.lastRun(t.id)?.id;
-    if (t.status === 'stopped' && saved?.outcome !== 'stopped') return { outcome: 'stopped', runId, reason: '중단된 작업의 이전 목표 기록은 재사용하지 않습니다' };
-    if (saved && (!saved.runId || saved.runId === runId)) return saved;
-    // A downgraded hub can record another run without a goal. Neither an older
-    // decision nor an older authorization applies to that run.
-    if (saved || this.managed(t.id)) return { outcome: t.status === 'stopped' ? 'stopped' : t.status === 'failed' ? 'failed' : 'review', runId,
-      reason: '최신 실행의 호스트 목표 기록이 없습니다. 이전 실행의 결과는 재사용하지 않습니다' };
-    // A historical done only records the CLI exit. Its existing user-review boundary stays intact.
-    if (t.status === 'done') return { outcome: 'review', runId, reason: '이전 버전은 목표 달성을 기록하지 않았습니다', review: 'user', legacy: true };
-    return { outcome: t.status === 'stopped' ? 'stopped' : t.status === 'failed' ? 'failed' : 'review', runId, legacy: true };
+    const saved = this.read<Goal>(t.id, 'goal'), runId = this.lastRun(t.id)?.id;
+    const mine = saved && (!saved.runId || saved.runId === runId) ? { outcome: saved.outcome, runId: saved.runId, reason: saved.reason, decision: saved.decision } : undefined;
+    if (t.status === 'blocked') return mine && mine.outcome !== 'success' ? mine : { outcome: 'review', runId };
+    const outcome = t.status === 'done' ? 'success' : t.status;
+    return mine?.outcome === outcome ? mine : { outcome, runId };
   }
   setGoal(id: number, value: Goal) { this.add(id, 'goal', value); }
-  succeeded(t: Task): boolean { return t.status === 'done' && this.goal(t)?.outcome === 'success'; }
 
   // Task ids are positive SQLite row ids. Zero is reserved for this hub-wide control.
   pause() { return this.read<{ paused: boolean; actor: Actor; at: number }>(0, 'queue-pause') ?? { paused: false }; }
