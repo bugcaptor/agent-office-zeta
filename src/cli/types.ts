@@ -38,6 +38,8 @@ export interface WorktreeResult {
   base?: string;
   head?: string;
   changedPaths?: string[];
+  /** Device-owned verification directory left intact because its contents are not known to the daemon. */
+  retainedScratch?: string;
   reason?: string;
 }
 

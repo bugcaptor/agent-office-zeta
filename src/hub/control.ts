@@ -12,7 +12,7 @@ import { IMAGE_BACKENDS, type Caller, type Engine } from './engine.ts';
 import type { Brain } from './fallback.ts';
 import type { Hold } from './quota.ts';
 import { projectSkills } from './skills.ts';
-import type { Character, Message, Project, RunRow, Store, Task } from './store.ts';
+import { REVIEW_PENDING, type Character, type Message, type Project, type RunRow, type Store, type Task } from './store.ts';
 import { lastTaskExecution, RUN_DISPLAY, taskDisplay, type RunDisplay } from './task-display.ts';
 
 export interface Parts { store: Store; device: Device; devices: Devices; engine: Engine; link: HubLink }
@@ -175,7 +175,7 @@ export class Control {
     while (!done()) { if (Date.now() > end) return false; await new Promise((r) => setTimeout(r, 250)); }
     return true;
   }
-  private pending(pid: string): boolean { return !!this.p.engine.conversationRun(pid) || !!this.p.store.one('SELECT 1 FROM messages WHERE project_id=? AND state=0', pid); }
+  private pending(pid: string): boolean { return !!this.p.engine.conversationRun(pid) || !!this.p.store.one('SELECT 1 FROM messages WHERE project_id=? AND state IN (0,?)', pid, REVIEW_PENDING); }
   sessionView(p: Project): object {
     const s = this.p.engine.status(p) as any, st = s.session, now = Date.now();
     return { project: p.name, id: p.id, chat: p.solo ? true : undefined, state: s.running ? (s.running.kind === 'compact' ? 'compacting' : 'answering') : s.waitingForDevice ? 'device_offline' : this.pending(p.id) ? 'pending' : 'idle',
@@ -222,7 +222,7 @@ export class Control {
     const goal = engine.goals.goal(t), { held, retry } = engine.goals.state(t.id);
     const scope = engine.worktrees.record(t.id), editPaths = !scope?.requested && scope?.paths.length ? scope.paths : undefined;
     return { goal, ...(editPaths ? { editPaths, scopedEdit: t.status !== 'queued' && !!engine.goals.lastRun(t.id)?.meta.scopedEdit } : {}), completion: engine.goals.policy(t.id), dependencies: engine.dependencies(t), queueWait: engine.taskWait(t), held, retry,
-      ...(worktree ? { worktree: { ...worktree, canIntegrate: worktree.canIntegrate && (goal?.outcome === 'integration' || !!goal?.legacy) } } : {}),
+      ...(worktree ? { worktree: { ...worktree, canIntegrate: worktree.canIntegrate && !held && (goal?.outcome === 'integration' || !!goal?.legacy) } } : {}),
       ...(readOnly ? { readOnly, ...(t.status === 'queued' && !devices.online(t.device_id) ? { readOnlyWaiting: '읽기 전용 작업의 실행 기기가 오프라인입니다' } : {}) } : {}) };
   }
   queueView(pid: string) {

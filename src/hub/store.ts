@@ -18,7 +18,9 @@ export interface Project {
 export interface Character { id: string; name: string; role: string; look: string; avatar: string | null; created_at: number }
 export interface ProjectFolder { project_id: string; device_id: string; folder_id: string; label: string; note: string }
 export type Role = 'user' | 'assistant' | 'event' | 'notice';
-/** state 0: 아직 모델에 주지 않음, 1: 처리함, 2: 실패해서 다음 턴에 다시 싣거나 사람이 다시 시도함, 3: 답을 재촉하지 않고 다음 턴에 실음 */
+// Legacy hubs only dispatch state=0; do not hand them an unattended review input.
+export const REVIEW_PENDING = 4;
+/** state 0: 아직 모델에 주지 않음, 1: 처리함, 2: 실패, 3: 답을 재촉하지 않는 소식, 4: 총괄 전용 자동 검토 대기 */
 export interface Message { id: number; project_id: string; role: Role; body: string; meta: any; state: number; created_at: number }
 export interface Session {
   project_id: string; native_id: string; backend: BackendId; model: string | null; device_id: string;

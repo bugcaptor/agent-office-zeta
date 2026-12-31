@@ -25,6 +25,7 @@ export interface Goal {
   legacy?: true;
   delegated?: { actor: 'browser' | 'cli'; at: number };
   report?: 'structured' | 'plain';
+  repair?: 'missing-final';
   claim?: Exclude<Outcome, 'integration'>;
   decision?: GoalDecision;
 }
@@ -78,9 +79,15 @@ export class TaskGoals {
   }
   revision(id: number): number { return this.row(id, 'goal')?.id ?? 0; }
   leadFollowedUp(id: number): boolean {
-    return !!this.store.one(`SELECT 1 FROM task_log WHERE task_id=? AND kind='goal' AND json_extract(body,'$.decision.action')='follow-up' LIMIT 1`, id);
+    return !!this.store.one(`SELECT 1 FROM task_log WHERE task_id=? AND CASE WHEN kind='goal' AND json_valid(body)
+      THEN json_extract(body,'$.decision.action')='follow-up' END LIMIT 1`, id);
   }
-  setPolicy(id: number, value: Completion) { this.add(id, 'completion', value); }
+  setPolicy(id: number, value: Completion) {
+    this.add(id, 'completion', value);
+    // Separate from the policy: an older writer can finish a run without writing a goal.
+    this.add(id, 'goal-protocol', 1);
+  }
+  private managed(id: number) { return !!this.row(id, 'goal-protocol'); }
   state(id: number): QueueState { return this.read(id, 'queue-state') ?? {}; }
   save(id: number, value: QueueState) { this.replace(id, 'queue-state', value); }
   audit(id: number, actor: Actor, reason: string, runId?: string) { this.add(id, 'queue-event', { actor, reason, runId, at: Date.now() }); }
@@ -89,9 +96,15 @@ export class TaskGoals {
   goal(t: Pick<Task, 'id' | 'status'>): Goal | null {
     if (t.status === 'queued' || t.status === 'running') return null;
     const saved = this.read<Goal>(t.id, 'goal');
-    if (saved) return saved;
-    // A legacy done only records the CLI exit; keep it in history but never release a dependency with it.
+    if (saved && !this.managed(t.id)) return saved;
     const runId = this.lastRun(t.id)?.id;
+    if (t.status === 'stopped' && saved?.outcome !== 'stopped') return { outcome: 'stopped', runId, reason: '중단된 작업의 이전 목표 기록은 재사용하지 않습니다' };
+    if (saved && (!saved.runId || saved.runId === runId)) return saved;
+    // Do not turn a new task written by a downgraded hub into a legacy user approval.
+    // No latest goal evidence means no success, delegation, or dependency release.
+    if (this.managed(t.id)) return { outcome: t.status === 'stopped' ? 'stopped' : t.status === 'failed' ? 'failed' : 'review', runId,
+      reason: '최신 실행의 호스트 목표 기록이 없습니다. 이전 실행의 결과는 재사용하지 않습니다' };
+    // A historical done only records the CLI exit. Its existing user-review boundary stays intact.
     if (t.status === 'done') return { outcome: 'review', runId, reason: '이전 버전은 목표 달성을 기록하지 않았습니다', review: 'user', legacy: true };
     return { outcome: t.status === 'stopped' ? 'stopped' : t.status === 'failed' ? 'failed' : 'review', runId, legacy: true };
   }

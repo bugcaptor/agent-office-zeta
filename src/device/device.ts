@@ -308,7 +308,7 @@ export class Device {
   private end(runId: string, run: Run, event: RunEvent): void { this.emit(runId, run, event); }
 
   private async execute(spec: RunSpec, run: Run, folder: Folder | null): Promise<void> {
-    const worktree = spec.worktree;
+    const worktree = spec.worktree, initialFolder = folder;
     let release: (() => void) | undefined, checkout: WorktreeCheckout | undefined, result: WorktreeResult | undefined;
     let end: Extract<RunEvent, { t: 'end' }>;
     try {
@@ -321,7 +321,7 @@ export class Device {
           const authorize = () => {
             if (run.stopped) throw new Error('중단됨');
             const current = this.folder(folderId);
-            if (effectiveAccess(current.access) === 'read') throw new Error('Read-only folders cannot use worktrees');
+            if (current.path !== initialFolder?.path || effectiveAccess(current.access) === 'read') throw new Error('Worktree folder authorization changed');
             return current;
           };
           authorize();
@@ -346,10 +346,15 @@ export class Device {
         }
       }
       if (run.stopped) throw new Error('중단됨');
+      if (checkout) spec = { ...spec, prompt: `This execution has its own disposable verification directory OUTSIDE the task checkout: ${JSON.stringify(checkout.scratch)}. Use it for authorized tests and generated files. The device removes it only if empty; never put user data there.\n\n${spec.prompt}` };
       end = await this.executeBackend(spec, run, folder);
       if (checkout) {
         if (end.ok && !run.stopped) {
-          try { result = await checkout.finish(() => { if (run.stopped) throw new Error('중단됨'); }); }
+          try { result = await checkout.finish(() => {
+            if (run.stopped) throw new Error('중단됨');
+            const current = this.folder(spec.folderId);
+            if (current.path !== initialFolder?.path || effectiveAccess(current.access) === 'read') throw new Error('Worktree folder authorization changed');
+          }); }
           catch (e) { result = checkout.fail(errorText(e)); }
         } else result = checkout.fail(end.error ?? 'The worker did not finish successfully');
         if (run.stopped) end = { ...end, ok: false, error: '중단됨' };
@@ -358,7 +363,11 @@ export class Device {
       const error = errorText(e);
       if (worktree) result = checkout?.fail(error) ?? { key: worktree.key, repo: worktree.repo, status: 'error', reason: error };
       end = { t: 'end', ok: false, text: '', error };
-    } finally { release?.(); }
+    } finally {
+      const retainedScratch = checkout?.releaseScratch();
+      if (result && retainedScratch) result = { ...result, retainedScratch };
+      release?.();
+    }
     if (result) this.emit(spec.runId, run, { t: 'worktree', worktree: result });
     this.end(spec.runId, run, run.stopped ? { ...end, ok: false, error: '중단됨', failure: 'interrupted' } : end);
   }

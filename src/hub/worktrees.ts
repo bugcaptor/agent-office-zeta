@@ -3,14 +3,22 @@ import type { WorktreeResult, WorktreeSpec } from '../cli/types.ts';
 import { disjointEdits, foldPath, pathSetsOverlap, validEditPath, workspaceOverlap, type ScopedEdit, type Workspace } from '../cli/workspace.ts';
 import { isWorktreeMax, readConfig, saveConfig, WORKTREE_MAX, type WorktreeOverride } from '../config.ts';
 import { errorText, HttpError } from '../util.ts';
+import type { Action } from './actions.ts';
 import type { Devices, DeviceView } from './devices.ts';
 import type { RunRow, Store, Task } from './store.ts';
 
 export interface WorktreeInput { worktree?: unknown; paths?: unknown; dependsOn?: unknown }
 type State = 'requested' | 'serial' | 'waiting' | 'preparing' | 'running' | 'ready' | 'dirty' | 'failed' | 'stopped' | 'integrating' | 'conflict' | 'integrated';
+interface Check {
+  runId: string;
+  report: 'reported-pass' | 'reported-fail' | 'missing' | 'invalid' | 'head-changed' | 'unmatched';
+  gitStatus?: WorktreeResult['status'];
+  reportedHead?: string;
+  deviceHead?: string;
+}
 interface Record {
   requested: boolean; paths: string[]; dependsOn: number[]; status: State; reason?: string;
-  spec?: WorktreeSpec; workspace?: Workspace; result?: WorktreeResult; retryIntegration?: boolean; integratedHead?: string;
+  spec?: WorktreeSpec; workspace?: Workspace; result?: WorktreeResult; resultRun?: string; check?: Check; retryIntegration?: boolean; integratedHead?: string;
 }
 interface Inspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace; fileIds?: string[] }
 interface Probe { seen: number; result?: Inspection; error?: string }
@@ -86,7 +94,7 @@ export class Worktrees {
     const { status, reason, paths, dependsOn, requested } = r;
     const { branch, path, base, baseBranch, head, changedPaths } = r.result ?? {};
     return { status, reason: reason ?? r.result?.reason, paths, dependsOn, requested, branch, path, base, baseBranch, head, changedPaths, integratedHead: r.integratedHead,
-      repo: r.spec?.repo, canIntegrate: !!r.spec && this.store.task(id)?.status === 'blocked' && (status === 'ready' || status === 'integrating' || !!r.retryIntegration) };
+      repo: r.spec?.repo, check: r.check, retainedScratch: r.result?.retainedScratch, canIntegrate: !!r.spec && this.store.task(id)?.status === 'blocked' && (status === 'ready' || status === 'integrating' || !!r.retryIntegration) };
   }
   preventDelete(pid: string) {
     if (this.store.all<{ id: number }>('SELECT id FROM tasks WHERE project_id=?', pid).some(({ id }) => {
@@ -190,22 +198,36 @@ export class Worktrees {
     const r = this.record(t.id);
     if (!r) return;
     if (p.spec) this.save(t.id, { ...r, spec: p.spec, workspace: p.workspace, status: 'preparing', reason: undefined, retryIntegration: false,
-      result: r.result ? { ...r.result, status: 'running', head: undefined, changedPaths: undefined, reason: undefined } : undefined });
+      result: undefined, resultRun: undefined, check: undefined });
     else this.save(t.id, { ...r, status: 'serial', reason: r.status === 'serial' ? r.reason : undefined });
   }
-  event(tid: number, result: WorktreeResult) {
+  event(tid: number, runId: string, result: WorktreeResult) {
     const r = this.record(tid);
     if (!r?.spec) return;
     // Device verification is only one precondition; the worker's final sign-off arrives in the end event.
-    this.save(tid, { ...r, result: { ...r.result, ...result, reason: result.reason }, status: 'running', reason: result.reason });
+    this.save(tid, { ...r, resultRun: runId, result, status: 'running', reason: result.reason });
   }
-  finish(id: number, ok: boolean, stopped: boolean, verified: boolean, error?: string): State | null {
+  finish(id: number, run: RunRow, ok: boolean, stopped: boolean, successfulClaim: boolean, verification: Action[], error?: string): State | null {
     const r = this.record(id);
     if (!r?.spec) return null;
-    const gitStatus = r.result?.status, ready = gitStatus === 'ready' && !!r.result?.head && verified;
+    const result = r.resultRun === run.id ? r.result : undefined;
+    const action = verification[0], head = typeof action?.head === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(action.head) ? action.head : undefined;
+    const valid = verification.length === 1 && Object.keys(action).every((k) => k === 'do' || k === 'passed' || k === 'head') &&
+      (action.head === undefined || !!head) && (action.passed === false || (action.passed === true && (!!head || !run.meta.worktreeHeadCheck)));
+    const report: Check['report'] = !action ? 'missing' : !valid ? 'invalid' : action.passed === false ? 'reported-fail' : !result?.head ? 'unmatched' :
+      head && head !== result.head ? 'head-changed' : 'reported-pass';
+    const gitStatus = result?.status;
+    const check: Check = { runId: run.id, report, gitStatus, reportedHead: head, deviceHead: result?.head };
+    const ready = gitStatus === 'ready' && report === 'reported-pass' && successfulClaim;
     const status = stopped ? 'stopped' : !ok ? 'failed' : ready ? 'ready' : gitStatus === 'dirty' ? 'dirty' : 'failed';
-    const reason = error ?? r.reason ?? (status === 'failed' ? (gitStatus === 'ready' ? '작업자의 테스트 통과 확인이 없거나 실패했습니다. 변경을 보존했습니다.' : 'Worktree 검증을 마치지 못했습니다. 변경을 보존했습니다.') : undefined);
-    this.save(id, { ...r, status, reason });
+    const detail: Partial<{ [K in Check['report']]: string }> = { 'reported-fail': '작업자가 테스트 실패 또는 실행 불가를 보고했습니다', missing: '이번 실행의 테스트 보고가 없습니다',
+      invalid: '이번 실행의 테스트 보고 형식 또는 검증 커밋이 올바르지 않습니다', 'head-changed': '테스트 보고의 커밋과 기기에서 확인한 HEAD가 다릅니다',
+      unmatched: '이번 실행에서 기기가 확인한 커밋이 없습니다' };
+    const reason = [...new Set([error, result?.reason, !stopped && detail[report],
+      status === 'failed' && !result?.reason && !error && report === 'reported-pass' && '이번 실행의 완료 조건을 확인하지 못했습니다'])].filter(Boolean).join(' — ') || undefined;
+    this.save(id, { ...r, result, status, check, reason });
+    this.store.insert('task_log', { task_id: id, kind: 'worktree-check', body: JSON.stringify({ ...check, status, reason,
+      retainedScratch: result?.retainedScratch }), created_at: Date.now() });
     return status;
   }
   beforeFeed(t: Task) {

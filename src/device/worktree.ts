@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inheritedGitRedirect, which } from '../cli/process.ts';
@@ -24,6 +24,8 @@ export interface WorktreeInspection { repo?: string; reason?: string; unsupporte
 export interface WorktreeCheckout {
   path: string;
   resumed: boolean;
+  scratch: string;
+  releaseScratch(): string | undefined;
   running: WorktreeResult;
   finish(accept?: () => void): Promise<WorktreeResult>;
   fail(reason: string): WorktreeResult;
@@ -462,9 +464,15 @@ export class DeviceWorktrees {
     if (line(await git(checkout.root, 'symbolic-ref', '--quiet', 'HEAD')) !== taskRef(journal.key)) throw new Error('The task worktree is no longer on its dedicated branch');
     const head = oid(line(await git(checkout.root, 'rev-parse', '--verify', 'HEAD^{commit}')));
     const metadata = { key: journal.key, repo: journal.repo, path, branch: taskBranch(journal.key), base: journal.base, baseBranch: journal.branch.slice('refs/heads/'.length), head };
+    let changedPaths: string[];
+    try {
+      changedPaths = await taskChanges(checkout, journal, head);
+      await git(checkout.root, 'diff', '--check', '--no-ext-diff', '--no-textconv', journal.base, head, '--');
+    } catch (e) { return { ...metadata, status: 'error', reason: errorText(e) }; }
     if (!await clean(checkout, true)) return { ...metadata, status: 'dirty', reason: 'The task worktree has staged, unstaged, untracked or ignored files' };
-    const changedPaths = await taskChanges(checkout, journal, head);
-    await git(checkout.root, 'diff', '--check', '--no-ext-diff', '--no-textconv', journal.base, head, '--');
+    const finalHead = oid(line(await git(checkout.root, 'rev-parse', '--verify', 'HEAD^{commit}')));
+    if (finalHead !== head || line(await git(checkout.root, 'symbolic-ref', '--quiet', 'HEAD')) !== taskRef(journal.key))
+      return { ...metadata, head: finalHead, status: 'error', reason: 'The task branch or HEAD changed during device verification' };
     return { ...metadata, status: changedPaths.length ? 'ready' : 'empty', changedPaths: changedPaths.slice(0, 100), ...(!changedPaths.length ? { reason: 'The worker produced no committed changes' } : {}) };
   }
 
@@ -508,8 +516,20 @@ export class DeviceWorktrees {
     delete journal.verified;
     writeAtomic(file, JSON.stringify(journal));
     const metadata = { key: spec.key, repo: spec.repo, path, branch: taskBranch(spec.key), base: journal.base, baseBranch: journal.branch.slice('refs/heads/'.length) };
+    authorize?.();
+    const scratch = mkdtempSync(join(dirname(this.journals(repo)), 'verify-'));
+    const scratchId = physicalId(lstatSync(scratch, { bigint: true }));
     return {
-      path, resumed, running: { ...metadata, status: 'running' },
+      path, resumed, scratch, running: { ...metadata, status: 'running' },
+      releaseScratch: () => {
+        try {
+          if (realpathSync(scratch) === scratch && physicalId(lstatSync(scratch, { bigint: true })) === scratchId) {
+            rmdirSync(scratch); // Never recurse or touch files, even inside this allocation.
+            return;
+          }
+        } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; }
+        return scratch;
+      },
       finish: async (accept) => {
         const result = await this.verify(repo, journal, path);
         accept?.();

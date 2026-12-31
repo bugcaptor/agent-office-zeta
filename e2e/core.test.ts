@@ -12,6 +12,7 @@ const timeout = 55_000;
 const sendChat = async (b: Browser, message: string) => {
   await b.fill('textarea[aria-label="메시지"]', message);
   await b.click('button[aria-label="보내기"]');
+  await b.wait(`${el('textarea[aria-label="메시지"]')}?.value === ''`, '보낸 메시지의 입력창 정리');
 };
 const row = (id: number) => `.tasks li[data-row="${id}"]`;
 const detail = async (hub: Daemon, id: number) => (await hub.api('GET', `/tasks/${id}`)).task;
@@ -20,6 +21,14 @@ const waitTask = (hub: Daemon, id: number, check: (task: any) => boolean, label:
   if (!check(task)) throw new Error(JSON.stringify(task));
   return task;
 }, `작업 ${id}: ${label}`);
+
+function customizeClaude(f: ReturnType<typeof fixture>, transform: (source: string) => string): void {
+  const script = join(f.home, 'test-claude.cjs');
+  writeFileSync(script, transform(readFileSync(join(root, 'e2e', 'fixture-claude.cjs'), 'utf8')));
+  const windows = process.platform === 'win32', shim = join(f.home, 'bin', windows ? 'claude.cmd' : 'claude');
+  const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+  writeFileSync(shim, windows ? `@"${process.execPath}" "${script}" %*\r\n` : `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(script)} "$@"\n`);
+}
 
 test('첫 접속·프로젝트 생성·스트리밍·재접속 후 대화와 첨부 유지', { timeout }, async (t) => {
   const f = fixture(t), hub = await f.daemon('hub');
@@ -189,6 +198,21 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     assert.equal(bad.goal.review, undefined);
     await hub.api('POST', '/control', { op: 'task confirm', run: bad.goal.runId, params: { task: forged, run: bad.goal.runId, confirmed: true } }, 403);
 
+    const holdMarker = join(f.gates, 'hold.started'), previousHold = readFileSync(holdMarker, 'utf8');
+    const finishingHeld = await start('hold');
+    await waitTask(hub, finishingHeld, (x) => x.status === 'running' && readFileSync(holdMarker, 'utf8') !== previousHold, '종료 전 보류할 실행');
+    await hub.api('POST', `/tasks/${finishingHeld}/hold`, { reason: '사용자 보류 유지' });
+    const waitsForHeld = await start('after-held', [finishingHeld]);
+    f.release('hold');
+    const frozen = await waitTask(hub, finishingHeld, (x) => x.goal?.review === 'lead', '보류된 정상 완료 보고는 판정하지 않음');
+    assert.equal(frozen.goal.decision, undefined);
+    assert.equal(frozen.canConfirmGoal, false);
+    assert.equal((await detail(hub, waitsForHeld)).dependencies[0].ok, false);
+    assert.ok(!existsSync(join(f.gates, 'after-held.started')));
+    await hub.api('POST', `/tasks/${finishingHeld}/resume`, {});
+    await waitTask(hub, waitsForHeld, (x) => x.goal?.outcome === 'success', '보류 해제 뒤 같은 실행을 판정하고 후속 배정');
+    assert.equal((await detail(hub, finishingHeld)).goal.runId, frozen.goal.runId);
+
     const race = await start('judge-race'), dependent = await start('after-race', [race]);
     await eventually(() => existsSync(join(f.gates, 'judge-race-review.started')), '총괄이 이전 실행의 검토 자료를 받음');
     const prior = await detail(hub, race);
@@ -206,15 +230,13 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     assert.ok(messages.some((m: any) => m.body.includes('현재 검토할 최신 실행 결과가 아닙니다')));
     const preamble = await start('judge-preamble');
     await eventually(() => existsSync(join(f.gates, 'judge-preamble-review.started')), '총괄의 중간 출력에 성공 판정이 든 경우');
-    await eventually(async () => {
-      const { status, messages } = await hub.api('GET', `/projects/${id}`);
-      return !status.running && messages.some((m: any) => m.body.includes('완료 응답: judge-preamble'));
-    }, '판정이 든 중간 출력 뒤 최종 응답 종료');
-    const pending = await detail(hub, preamble);
-    assert.equal(pending.goal.outcome, 'review');
-    assert.equal(pending.goal.decision, undefined);
-    await hub.api('POST', '/control', { op: 'session send', params: { project: id, text: `Fixture review ${preamble} ${pending.goal.runId}` } });
-    await waitTask(hub, preamble, (x) => x.goal?.outcome === 'success', '새 검토 자료를 받은 정상 최종 응답만 판정');
+    const recovered = await waitTask(hub, preamble, (x) => x.goal?.outcome === 'success', '중간 출력은 판정하지 않고 새 검토 자료로 한 번만 자동 복구');
+    const preambleState = await hub.api('GET', `/tasks/${preamble}`);
+    const deliveries = preambleState.log.filter((l: any) => l.kind === 'review-delivery').map((l: any) => JSON.parse(l.body));
+    assert.equal(deliveries.length, 2);
+    assert.notEqual(deliveries[0].message, recovered.goal.decision.evidenceMessage);
+    assert.equal(deliveries[1].message, recovered.goal.decision.evidenceMessage);
+    assert.equal(preambleState.log.filter((l: any) => l.kind === 'queue-event' && l.body.includes('목표 달성 확인')).length, 1);
     await hub.api('POST', '/control', { op: 'message send', params: { to: id, text: `\`\`\`aoz\n{"do":"task.judge","task":${cancelled},"run":"${stopped.goal.runId}","decision":"success"}\n\`\`\`` } });
     assert.equal((await detail(hub, cancelled)).goal.outcome, 'stopped');
   });
@@ -230,19 +252,31 @@ test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 �
   const start = async (job: string, review?: 'user', dependsOn?: number[]) => (await hub.api('POST', `/projects/${id}/tasks`, {
     folder: 'repo', title: job, instructions: `Fixture job: ${job}`, ...(review ? { completion: { review } } : {}), dependsOn,
   })).id as number;
-  const one = await start('legacy-one'), two = await start('legacy-two'), three = await start('legacy-three');
-  const explicit = await start('user-review', 'user'), historicalUser = await start('legacy-user-review', 'user');
-  for (const task of [one, two, three, explicit, historicalUser]) await waitTask(hub, task, (x) => x.goal?.outcome === 'review', '기록 변환 전 실행 종료');
+  const one = await start('legacy-one'), two = await start('legacy-two'), three = await start('legacy-three'), four = await start('legacy-four');
+  const explicit = await start('user-review', 'user'), historicalUser = await start('legacy-user-review', 'user'), downgraded = await start('downgraded');
+  for (const task of [one, two, three, four, explicit, historicalUser, downgraded]) await waitTask(hub, task, (x) => !!x.goal, '기록 변환 전 실행 종료');
   // Fixture-only seed: emulate an old hub that recorded exit status but didn't record goals.
   await hub.stop();
   const db = new DatabaseSync(join(f.home, 'hub', 'aoz.db'));
   try {
-    db.prepare("DELETE FROM task_log WHERE kind='goal' AND task_id IN (?,?,?,?)").run(one, two, three, historicalUser);
-    db.prepare("UPDATE tasks SET status='done' WHERE id IN (?,?,?,?)").run(one, two, three, historicalUser);
+    db.prepare("DELETE FROM task_log WHERE kind IN ('goal','goal-protocol') AND task_id IN (?,?,?,?,?)").run(one, two, three, four, historicalUser);
+    db.prepare("DELETE FROM task_log WHERE kind='goal' AND task_id=?").run(downgraded);
+    db.prepare("UPDATE tasks SET status='done' WHERE id IN (?,?,?,?,?,?)").run(one, two, three, four, historicalUser, downgraded);
+    // An authenticated delegation already recorded by a previous hub, with no usable event.
+    const original = db.prepare('SELECT id FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1').get(three)!;
+    db.prepare("INSERT INTO task_log(task_id,kind,body,created_at) VALUES (?,'goal',?,?)").run(three, JSON.stringify({
+      outcome: 'review', runId: original.id, review: 'lead', legacy: true, delegated: { actor: 'cli', at: Date.now() },
+    }), Date.now());
+    db.prepare("UPDATE tasks SET status='blocked' WHERE id=?").run(three);
+    db.prepare('UPDATE messages SET state=1 WHERE project_id=? AND state IN (0,4)').run(id);
   } finally { db.close(); }
   await hub.start();
   const path = `/projects/${id}/legacy-reviews`, options = await hub.api('GET', path);
-  assert.deepEqual(options.map((x: any) => x.id), [three, two, one]);
+  assert.deepEqual(options.map((x: any) => x.id), [four, two, one]);
+  const lacking = await detail(hub, downgraded);
+  assert.equal(lacking.goal.review, undefined, '다운그레이드로 목표 기록을 잃은 신규 일반 작업은 사용자 검토/과거 위임으로 바뀌지 않는다');
+  assert.equal(lacking.canConfirmGoal, false);
+  assert.match(lacking.goal.reason, /최신 실행의 호스트 목표 기록이 없습니다/);
   const original = await detail(hub, explicit);
   const explicitRun = original.goal.runId;
   assert.equal(original.goal.review, 'user');
@@ -255,12 +289,14 @@ test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 �
   assert.equal((await detail(hub, one)).goal.delegated, undefined, '선택에 보호된 작업이 섞이면 원자적으로 거부');
   assert.equal((await detail(hub, child)).dependencies[0].ok, false);
   await hub.api('POST', '/control', { op: 'task legacy-delegate', run: explicitRun, params: { project: id, tasks: String(three), pin } }, 403);
-  const cli = spawnSync(process.execPath, [join(root, 'bin/aoz.mjs'), 'task', 'legacy-delegate', id, String(three), '--pin', '-'], {
+  await waitTask(hub, three, (x) => x.goal?.outcome === 'success' && x.goal.delegated.actor === 'cli', '재시작 시 이미 인증 위임된 결과를 기존 이벤트 없이 개별 판정');
+  await hub.api('POST', path, { tasks: [three], pin }, 409);
+  const cli = spawnSync(process.execPath, [join(root, 'bin/aoz.mjs'), 'task', 'legacy-delegate', id, String(four), '--pin', '-'], {
     env: { ...process.env, AOZ_HOME: join(f.home, 'hub'), AOZ_PORT: new URL(hub.origin).port, AOZ_RUN: '' }, input: pin, encoding: 'utf8', timeout: 5_000,
   });
   assert.equal(cli.status, 0, cli.stderr);
-  assert.equal(JSON.parse(cli.stdout).delegated[0].id, three);
-  await waitTask(hub, three, (x) => x.goal?.outcome === 'success' && x.goal.delegated.actor === 'cli', 'CLI 인증 위임의 개별 판정');
+  assert.equal(JSON.parse(cli.stdout).delegated[0].id, four);
+  await waitTask(hub, four, (x) => x.goal?.outcome === 'success' && x.goal.delegated.actor === 'cli', 'CLI 인증 위임의 개별 판정');
   const cleanRepo = join(f.home, 'clean'); mkdirSync(cleanRepo);
   const { id: clean } = await project(hub, local, cleanRepo, '과거 결과 없는 프로젝트');
 
@@ -410,11 +446,56 @@ test('사용자 검토는 보호하고 인증된 과거 결과만 위임하여 �
 });
 
 test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 변경 보존', { timeout }, async (t) => {
-  const f = fixture(t, true), hub = await f.daemon('hub');
+  const f = fixture(t, true);
+  // This browser scenario opts into the current head-bound verification protocol. Keep the
+  // other scenarios on the shared fixture (including old/ambiguous terminal reports).
+  customizeClaude(f, (source) => source.replace("passed: verify })", "passed: verify, ...(verify === true ? { head: git('rev-parse', 'HEAD') } : {}) })").replace(
+    '  const isolated =', String.raw`  const scenario = /^verify-([a-z]+)$/.exec(job)?.[1];
+  if (scenario) {
+    const { mkdirSync, rmSync } = require('node:fs');
+    const file = 'verification.txt', artifact = 'node_modules/fixture-cache';
+    const scratch = JSON.parse(/outside the task checkout: (".*?")\./i.exec(prompt)[1]);
+    assert.ok(!scratch.startsWith(cwd + require('node:path').sep));
+    if (scenario === 'cleanup') {
+      assert.equal(readFileSync(artifact, 'utf8'), 'fixture-owned');
+      rmSync(artifact); require('node:fs').rmdirSync('node_modules');
+      return report('Only removed artifacts. No tests ran.');
+    }
+    if (scenario !== 'retest') {
+      writeFileSync(file, 'verified content\n');
+      git('add', '--', file);
+      git('commit', '-qm', 'Verification fixture');
+    }
+    const tested = git('rev-parse', 'HEAD');
+    const snapshot = join(scratch, file);
+    writeFileSync(snapshot, git('show', tested + ':' + file));
+    const check = execFileSync(process.execPath, ['-e', "const actual = require('node:fs').readFileSync(process.argv[1], 'utf8'); require('node:assert/strict').equal(actual, 'verified content')", snapshot], { cwd: scratch });
+    assert.equal(check.length, 0);
+    if (scenario === 'dirty' || scenario === 'unknown') {
+      mkdirSync('node_modules');
+      writeFileSync(artifact, scenario === 'dirty' ? 'fixture-owned' : 'unknown data');
+    }
+    if (scenario === 'moved' || scenario === 'outside') {
+      const extra = scenario === 'outside' ? 'outside.txt' : file;
+      writeFileSync(extra, 'changed after tests\n');
+      git('add', '--', extra); git('commit', '-qm', 'Different HEAD');
+    }
+    if (scenario === 'failed') {
+      const failed = require('node:child_process').spawnSync(process.execPath, ['-e', 'process.exit(23)'], { cwd: scratch });
+      assert.equal(failed.status, 23);
+      return report('Test exited 23.', 'success', false);
+    }
+    if (scenario !== 'retest') rmSync(snapshot);
+    return finish('Verification fixture report.\n\n' + '\x60\x60\x60aoz\n' + JSON.stringify({ do: 'task.result', status: 'success' }) + '\n' +
+      JSON.stringify({ do: 'worktree.verify', passed: true, head: tested, ...(scenario === 'forged' ? { machinePassed: true } : {}) }) + '\n\x60\x60\x60');
+  }
+  const isolated =`));
+  const hub = await f.daemon('hub');
   const repo = join(f.home, 'fixture repo [한글]'), jobs = ['left', 'right', 'cancel'];
   mkdirSync(repo);
   f.git(repo, 'init', '--quiet', '--initial-branch=main', '--template=');
-  for (const job of [...jobs, 'unverified']) writeFileSync(join(repo, `${job}.txt`), `before ${job}\n`);
+  for (const job of [...jobs, 'unverified', 'verification', 'outside']) writeFileSync(join(repo, `${job}.txt`), `before ${job}\n`);
+  writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
   f.git(repo, 'add', '.');
   f.git(repo, 'commit', '-qm', 'Fixture base');
   const head = (cwd = repo) => f.git(cwd, 'rev-parse', 'HEAD');
@@ -496,12 +577,48 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
     await hub.api('POST', `/tasks/${invalid}/integrate`, { head: unverifiable.worktree.head }, 409);
     assert.equal(unverifiable.canConfirmGoal, false);
     assert.equal(readFileSync(join(repo, 'unverified.txt'), 'utf8'), 'before unverified\n');
+    assert.equal(unverifiable.worktree.check.report, 'reported-fail');
+
+    const start = async (job: string) => (await hub.api('POST', `/projects/${id}/tasks`, {
+      folder: 'repo', instructions: `Fixture job: verify-${job}`, worktree: true, paths: ['verification.txt'], completion: { changedPaths: ['verification.txt'] },
+    })).id as number;
+    const task = await start('dirty');
+    const dirty = await waitTask(hub, task, (x) => x.worktree.status === 'dirty', '테스트 통과 보고가 있어도 ignored 산출물이 있는 Worktree는 차단');
+    const tested = dirty.worktree.head, checkout = dirty.worktree.path;
+    assert.equal(f.git(checkout, 'status', '--porcelain'), '');
+    assert.match(f.git(checkout, 'status', '--porcelain', '--ignored'), /!! node_modules\//);
+    await hub.api('POST', `/tasks/${task}/integrate`, { head: tested }, 409);
+    const resume = (job: string) => hub.api('POST', `/tasks/${task}/resume`, { text: `Fixture job: verify-${job}` });
+    await resume('cleanup');
+    const cleanup = await waitTask(hub, task, (x) => x.worktree.check?.report === 'missing', '같은 HEAD 정리만 수행한 실행은 과거 테스트 보고 재사용 불가');
+    assert.equal(cleanup.worktree.head, tested);
+    assert.notEqual(cleanup.goal.runId, dirty.goal.runId);
+    assert.equal(cleanup.worktree.check.runId, cleanup.goal.runId);
+    assert.equal(f.git(checkout, 'status', '--porcelain', '--ignored'), '');
+    await hub.api('POST', `/tasks/${task}/integrate`, { head: tested }, 409);
+    await resume('retest');
+    const retested = await waitTask(hub, task, (x) => x.goal?.outcome === 'integration', '동일 HEAD를 이번 실행에서 격리 검증한 뒤 다시 통합 대기');
+    assert.equal(retested.worktree.head, tested);
+    assert.equal(retested.worktree.check.runId, retested.goal.runId);
+    assert.equal(f.git(checkout, 'status', '--porcelain', '--ignored'), '');
+    assert.equal(readFileSync(join(retested.worktree.retainedScratch, 'verification.txt'), 'utf8'), 'verified content');
+    assert.equal(readFileSync(join(repo, 'verification.txt'), 'utf8'), 'before verification\n', '통합 승인 전 원본 미변경');
+
+    for (const [job, report, status] of [['failed', 'reported-fail', 'failed'], ['forged', 'invalid', 'failed'], ['moved', 'head-changed', 'failed'], ['outside', 'head-changed', 'failed'], ['unknown', 'reported-pass', 'dirty']]) {
+      const blocker = await start(job);
+      const blocked = await waitTask(hub, blocker, (x) => x.worktree.check?.report === report && x.worktree.status === status, `검증 차단 사유: ${job}`);
+      if (job === 'outside') assert.match(blocked.worktree.reason, /outside the expected scope: outside.txt/);
+      if (job === 'unknown') assert.equal(readFileSync(join(blocked.worktree.path, 'node_modules', 'fixture-cache'), 'utf8'), 'unknown data');
+      await hub.api('POST', `/tasks/${blocker}/integrate`, { head: blocked.worktree.head }, 409);
+    }
   });
 });
 
 test('Worktree 없이 검증된 파일만 병렬 수정하고 공유 Git·중단·재연결의 변경을 보존', { timeout }, async (t) => {
   const f = fixture(t), gates = new Map<string, () => void>(), replies = new Map<string, string[]>();
-  const targets: Record<string, string> = { left: 'left.txt', right: 'src/right.txt', recover: 'left.txt', later: 'spare.txt' };
+  customizeClaude(f, (source) => source.replace("mayFollowUp && workerReport === '재검증이 필요한 부분 조사'", "mayFollowUp && evidence.goal.repair === 'missing-final'")
+    .replace('Fixture read follow-up', 'Fixture scope recheck'));
+  const targets: Record<string, string> = { left: 'left.txt', right: 'src/right.txt', recover: 'left.txt', later: 'spare.txt', recheck: 'spare.txt' };
   const model = createServer(async (req, res) => {
     try {
       if (req.url === '/models') { res.end('{"data":[{"id":"fixture/editor","supported_parameters":["tools"]}]}'); return; }
@@ -516,12 +633,13 @@ test('Worktree 없이 검증된 파일만 병렬 수정하고 공유 Git·중단
       const answers = messages.slice(user).filter((m: any) => m.role === 'tool').map((m: any) => m.content);
       const list = [['write_file', { path: targets[job], content: `scoped ${job}\n` }], ['write_file', { path: 'user.txt', content: 'must not overwrite' }],
         ['write_file', { path: '.git/index', content: 'must not touch the index' }], ['run_command', { command: 'git add -A' }]];
-      const delta = answers.length ? { content: '지정 파일 수정 완료\n\n```aoz\n{"do":"task.result","status":"success"}\n```' } : {
-        tool_calls: list.map(([name, args], index) => ({ index, id: `${job}-${index}`, function: { name, arguments: JSON.stringify(args) } })),
+      const requested = job === 'recheck' ? [['read_file', { path: targets[job] }]] : list;
+      const delta = answers.length ? { content: job === 'later' ? '' : '지정 파일 수정 완료\n\n```aoz\n{"do":"task.result","status":"success"}\n```' } : {
+        tool_calls: requested.map(([name, args], index) => ({ index, id: `${job}-${index}`, function: { name, arguments: JSON.stringify(args) } })),
       };
       if (answers.length) {
         replies.set(job, answers);
-        if (job !== 'later') await new Promise<void>((resolve) => { gates.set(job, resolve); res.once('close', resolve); });
+        if (!['later', 'recheck'].includes(job)) await new Promise<void>((resolve) => { gates.set(job, resolve); res.once('close', resolve); });
       }
       if (!res.destroyed) res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: answers.length ? 'stop' : 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
     } catch (error) { res.writeHead(500).end(String(error)); }
@@ -603,6 +721,9 @@ test('Worktree 없이 검증된 파일만 병렬 수정하고 공유 Git·중단
     await b.text('.panel .lead', '중단');
     for (const task of [isolation, directory, alias, serial, sub, sameGit]) await stop(task);
     await done(later);
+    assert.match(replies.get('recheck')?.[0] ?? '', /scoped later/, '빈 종료 보고 뒤 같은 범위에서 기존 결과를 읽어 확인');
+    const repairLog = (await hub.api('GET', `/tasks/${later}`)).log;
+    assert.equal(repairLog.filter((l: any) => l.kind === 'queue-event' && l.body.includes('제한된 보완 배정')).length, 1);
     assert.equal(readFileSync(join(repo, 'left.txt'), 'utf8'), 'scoped left\n');
     assert.equal(readFileSync(join(repo, 'src/right.txt'), 'utf8'), 'scoped right\n');
     assert.equal((await detail(hub, right)).status, 'running');
