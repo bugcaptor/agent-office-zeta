@@ -209,6 +209,10 @@ test('서비스 파일: 세 운영체제', () => {
   assert.match(mac.launcher!.text, /^#!\/bin\/sh\nexec '[^']+' "\$@"\n$/);
   assert.match(service('/x/aoz.mjs', 7790, 'linux').text, /ExecStart=".*" "\/x\/aoz\.mjs" "serve" "--port" "7790"/);
   assert.match(service('C:\\a b\\aoz.mjs', 7790, 'win32').text, /""C:\\a b\\aoz\.mjs"" ""serve"" ""--port"" ""7790"" ""--keep"" >>/);
+  const once = service('/x/aoz.mjs', 7790, 'darwin', '/srv/once');
+  assert.match(once.text, /<array><string>[^<]*once[\\/]Agent Office Zeta<\/string><string>\/x\/aoz\.mjs<\/string><string>update<\/string><string>once-serve<\/string><string>\/srv\/once<\/string><\/array>/);
+  assert.match(once.text, /<string>[^<]*once[\\/]daemon\.log<\/string>/, '복원하면서 바뀌는 데이터 폴더에 로그를 두지 않는다');
+  assert.equal(once.file, mac.file);
 });
 
 const openssl = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', '-', '-out', '-', '-days', '2', '-subj', '/CN=localhost'], { encoding: 'utf8' });

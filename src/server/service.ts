@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -37,16 +37,25 @@ export async function keep(entry: string, port: number): Promise<void> {
   }
 }
 
-interface Service { file: string; text: string; launcher?: { file: string; text: string }; start(): void; stop(): void }
+export interface Service {
+  file: string; text: string; launcher?: { file: string; text: string };
+  /** 지금 켠다. */
+  start(): void;
+  /** 서비스 관리자가 데몬을 다시 켜지 않게 한다. */
+  stop(): void;
+  /** 이 프로세스가 이 서비스로 켜져 있어 시작 명령을 바꿔도 되면 null, 아니면 그 이유 */
+  blocked(): string | null;
+}
 
-/** 로그인할 때 켜지는 사용자 서비스. 관리자 권한을 쓰지 않는다. */
-export function service(entry: string, port: number, plat: string = process.platform): Service {
-  const command = [nodePath(), entry, 'serve', '--port', String(port)];
-  const logFile = join(dataDir(), 'daemon.log');
+/** 로그인할 때 켜지는 사용자 서비스. 관리자 권한을 쓰지 않는다.
+ * onceRoot를 주면 그 경로에 등록한 실행본을 켠다. 복원할 때 데이터 폴더를 통째로 바꾸므로 열어 두는 파일은 onceRoot에 둔다. */
+export function service(entry: string, port: number, plat: string = process.platform, onceRoot?: string): Service {
+  const command = [nodePath(), entry, ...(onceRoot ? ['update', 'once-serve', onceRoot] : ['serve', '--port', String(port)])];
+  const home = onceRoot ?? dataDir(), logFile = join(home, 'daemon.log');
   if (plat === 'darwin') {
     const file = join(homedir(), 'Library/LaunchAgents', `${LABEL}.plist`), domain = `gui/${process.getuid?.() ?? 501}`;
     // 로그인 항목은 첫 인자의 파일 이름으로 보인다. node를 바로 부르면 "node"로 나와 무엇인지 알 수 없다.
-    const launcher = { file: join(dataDir(), NAME), text: `#!/bin/sh\nexec '${command[0].replace(/'/g, `'\\''`)}' "$@"\n` };
+    const launcher = { file: join(home, NAME), text: `#!/bin/sh\nexec '${command[0].replace(/'/g, `'\\''`)}' "$@"\n` };
     return {
       file, launcher,
       text: `<?xml version="1.0" encoding="UTF-8"?>
@@ -61,8 +70,18 @@ export function service(entry: string, port: number, plat: string = process.plat
   <key>StandardErrorPath</key><string>${xml(logFile)}</string>
 </dict></plist>
 `,
-      start() { try { run('launchctl', ['bootout', domain, file], true); } catch { /* 떠 있지 않았다 */ } run('launchctl', ['bootstrap', domain, file]); },
+      start() { try { run('launchctl', ['bootout', domain, file], true); } catch { /* 떠 있지 않았다 */ }
+        // 앞선 데몬이 끝나는 중이면 bootstrap이 거절된다.
+        for (let n = 0; ; n++) {
+          try { run('launchctl', ['bootstrap', domain, file], n < 20); return; }
+          catch (e) { if (n >= 20) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); }
+        }
+      },
       stop() { try { run('launchctl', ['bootout', domain, file], true); } catch { /* 떠 있지 않았다 */ } },
+      blocked() {
+        const job = existsSync(file) ? spawnSync('launchctl', ['print', `${domain}/${LABEL}`], { encoding: 'utf8', timeout: 5000 }).stdout ?? '' : '';
+        return Number(/^\s*pid = (\d+)$/m.exec(job)?.[1]) === process.pid ? null : '로그인할 때 켜지는 서비스로 실행한 데몬에서만 등록할 수 있습니다. aoz install로 등록한 뒤 다시 여세요.';
+      },
     };
   }
   if (plat === 'win32') {
@@ -75,6 +94,7 @@ export function service(entry: string, port: number, plat: string = process.plat
       start() { run('wscript.exe', [file]); },
       // 지키는 쪽만 그만두게 한다. 데몬은 main.ts가 끈다.
       stop() { rmSync(keeper(), { force: true }); },
+      blocked: () => 'Windows에서는 아직 등록할 수 없습니다.',
     };
   }
   const file = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'systemd/user/agent-office-zeta.service');
@@ -97,6 +117,8 @@ WantedBy=default.target
 `,
     start() { run('systemctl', ['--user', 'daemon-reload']); run('systemctl', ['--user', 'enable', 'agent-office-zeta']); run('systemctl', ['--user', 'restart', 'agent-office-zeta']); },
     stop() { try { run('systemctl', ['--user', 'disable', '--now', 'agent-office-zeta'], true); } catch { /* 떠 있지 않았다 */ } },
+    // 서비스를 멈추면 systemd가 등록 프로세스까지 끈다.
+    blocked: () => 'Linux에서는 등록할 수 없습니다.',
   };
 }
 
