@@ -145,7 +145,8 @@ const pi: Adapter = {
   id: 'pi', label: 'Pi',
   launch(spec, { access, newSession }) {
     rejectReadOnlyCli(spec);
-    const args = ['-p', '--mode', 'json', '--session-id', spec.session ?? newSession];
+    // --session-id는 이어 갈 세션이 없으면 말없이 빈 세션을 만든다.
+    const args = ['-p', '--mode', 'json', ...(spec.session ? ['--session', spec.session] : ['--session-id', newSession])];
     if (spec.model) args.push('--model', spec.model);
     if (spec.effort) args.push('--thinking', spec.effort);
     if (access === 'read') args.push('--tools', 'read,grep,find,ls', '--no-mcp');

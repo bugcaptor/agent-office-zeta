@@ -44,6 +44,12 @@ async function main() {
     if (decisions.length) return actions('결과를 보고 다음 일을 정했습니다.', decisions);
     const action = /^Delegate fixture: ([a-z-]+)$/.exec(message ?? '');
     if (action) return actions('작업을 맡겼습니다.', [{ do: 'task.start', folder: 'repo', title: '대화로 맡긴 작업', instructions: `Fixture job: ${action[1]}` }]);
+    if (message === '이어지는 작업 맡기기') return actions('두 작업을 맡겼습니다.', [
+      { do: 'task.start', as: 'first', folder: 'repo', title: '앞 작업', instructions: 'Fixture job: hold' },
+      { do: 'task.start', folder: 'repo', title: '뒤 작업', instructions: 'Fixture job: after', dependsOn: ['first'] },
+      { do: 'task.send', task: 'first', text: '덧붙인 지시' },
+    ]);
+    if (message === '빈 답') return finish('');
     if (message === '브라우저 첫 메시지') {
       emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '스트리밍 중' } } });
       await gate('chat');

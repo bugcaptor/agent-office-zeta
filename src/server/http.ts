@@ -646,7 +646,7 @@ export class HttpHub {
       if (!DEVICE_CALLS.has(b.method)) throw new HttpError(400, '부를 수 없는 요청입니다');
       return devices.call(did, b.method, b.params ?? {});
     });
-    on('DELETE', '/devices/:id', (_r, [did]) => devices.remove(did));
+    on('DELETE', '/devices/:id', (_r, [did]) => engine.removeDevice(did));
     // 접속과 처음 설정
     on('GET', '/access', (_r, _p, q) => this.accessView(q.get('retry') === '1'));
     on('PUT', '/access', async (req) => {

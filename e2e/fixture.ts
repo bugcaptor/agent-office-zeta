@@ -98,10 +98,11 @@ export function fixture(t: TestContext, instrumentGit = false) {
       } catch (e) { throw new Error(`${e}\n${log}`); }
     };
     await start();
-    return { origin, api, request, start, stop };
+    const signal = (name: NodeJS.Signals) => { proc!.kill(name); return name === 'SIGKILL' ? exited : undefined; };
+    return { origin, data, api, request, start, stop, signal };
   }
 
-  return { home, gates, daemon, gitWatch,
+  return { home, gates, daemon, gitWatch, shim,
     git: (cwd: string, ...args: string[]) => execFileSync(git, args, { cwd, env, encoding: 'utf8', timeout: 5000 }).trim(),
     release: (gate: string) => writeFileSync(join(gates, `${gate}.release`), ''),
   };

@@ -575,7 +575,7 @@ export const OPS: Record<string, Op> = {
       return c.p.devices.call(did, Object.values(set).some((v) => v !== undefined) ? 'health.set' : 'health.check', set);
     } },
   'device rename': { doc: '기기 이름을 바꾼다', args: { name: { doc: '새 이름', required: true }, device }, run: (c, a) => c.p.devices.call(c.device(a.device).id, 'device.rename', { name: a.name }).then(() => null) },
-  'device remove': { person: true, doc: '연결한 기기를 뺀다', args: { device: { ...device, doc: '기기 이름이나 id', required: true } }, confirm: () => '이 기기를 빼면 다시 페어링해야 합니다.', run: (c, a) => { const d = c.device(a.device); if (d.self) throw new HttpError(400, '이 컴퓨터는 뺄 수 없습니다'); c.p.devices.remove(d.id); } },
+  'device remove': { person: true, doc: '연결한 기기를 뺀다', args: { device: { ...device, doc: '기기 이름이나 id', required: true } }, confirm: () => '이 기기를 빼면 다시 페어링해야 합니다.', run: (c, a) => { const d = c.device(a.device); if (d.self) throw new HttpError(400, '이 컴퓨터는 뺄 수 없습니다'); c.p.engine.removeDevice(d.id); } },
   'models': { open: true, doc: '고를 수 있는 모델', args: { backend: { doc: BACKENDS, required: true }, device }, run: (c, a) => c.p.devices.call(c.device(a.device).id, 'models.list', { backend: backendId(a.backend) }) },
 
   'usage': { open: true, doc: '토큰과 API 단가 기준 추정 비용', args: { project: { ...project, required: false }, days: { doc: '최근 며칠 (기본 7)', type: 'number' } }, run: (c, a) => { const { recent: _, ...u } = c.usage(a.project ? c.project(a.project).id : null, a.days); return u; } },

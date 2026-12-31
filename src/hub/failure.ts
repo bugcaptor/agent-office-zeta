@@ -1,6 +1,6 @@
 /** CLI와 API가 돌려준 오류 문구에서 세션을 더 쓸 수 없는 경우를 가려낸다. */
 
-const LOST = /no conversation found|session.{0,40}not found|not found.{0,40}(session|thread|conversation)|no rollout found|(thread|conversation).{0,80}not found/i;
+const LOST = /no (conversation|session) found|session found in different project|session.{0,40}not found|not found.{0,40}(session|thread|conversation)|no rollout found|(thread|conversation).{0,80}not found/i;
 const OVERFLOW = [
   /prompt is too long|input (is|was) too long|input length and .{0,20}max_tokens.{0,20} exceed/i, // Anthropic, claude
   /maximum context length|context.length.exceeded|exceeds? (the|your|this model'?s?)?.{0,30}context (window|length|limit|size)/i, // OpenAI, OpenRouter

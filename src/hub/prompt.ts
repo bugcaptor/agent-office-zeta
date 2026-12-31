@@ -16,7 +16,7 @@ export interface FolderView { label: string; device: string; platform: string; p
 interface WorktreeSettings { effective: { enabled: boolean; max: number } }
 
 /** 세션을 여는 방식의 판. 아래의 고정된 안내나 실행 환경을 바꾸면 올린다. 다르면 요약과 최근 대화를 들고 새로 연다. */
-export const SESSION_ENV = 2;
+export const SESSION_ENV = 3;
 
 const BLOCK = `To use the daemon, put a fenced block in the final message of your turn, one JSON object per line. The host runs it after your turn ends. Text outside the block is shown to the person; the block is not. Blocks in earlier messages of the same turn do not run. To show one only as an example, wrap it in a fence of four backticks.`;
 
@@ -44,7 +44,7 @@ ${BLOCK}
 \`\`\`
 
 Actions:
-- task.start {folder,title,instructions,backend?,model?,effort?,dependsOn?,worktree?,paths?,readOnly?}: start a worker in a linked folder. It sees only your instructions and the folder, not this conversation, so include everything it needs. If the work calls for a skill, name the skill in the instructions. Leave backend, model and effort out unless the person asked for specific ones.
+- task.start {folder,title,instructions,as?,backend?,model?,effort?,dependsOn?,worktree?,paths?,readOnly?}: start a worker in a linked folder. It sees only your instructions and the folder, not this conversation, so include everything it needs. If the work calls for a skill, name the skill in the instructions. Leave backend, model and effort out unless the person asked for specific ones.
 - task.send {task,text}: further instructions. A running task gets them after its current turn; an ended one continues in the same session. Continue a task the person stopped only when they ask.
 - task.done {task,reason?}: settle a task as done when its result is good enough.
 - task.stop {task}
@@ -56,6 +56,7 @@ Tasks:
 - When a worker reports success the task is done and the tasks that depend on it start. Every other ending (partial, failed, unclear, interrupted) is yours to settle when its <event> arrives: look into it, then task.send, task.done or task.stop. You also get an <event> when a queued task waits for something that will not resolve by itself.
 - You decide about results, follow-up work, order and integration. Do not ask the person to approve them; ask only what only they can answer.
 - Tasks in one folder run one after another. dependsOn:[numbers] makes a task wait until those are done.
+- You learn the number of a task you started with your next message. To refer to it earlier in the same block, give it a name of your choice with "as":"<name>" and write dependsOn:["<name>"] or "task":"<name>".
 - For parallel edits in one Git repository, when Worktree is on, use worktree:true with paths:["<repo-relative file or folder>"] that do not overlap. The worker commits to its own branch. When it reports ready, look at the change and integrate it with {"do":"aoz","run":"task integrate","args":{"task":24}}; dependents wait for that.
 - readOnly:true runs beside anything else, on the read-only backend listed for the folder.
 - aoz "task queue", "task move", "task hold", "task resume", "task queue-pause" and "task queue-resume" show and control the queue.
@@ -225,7 +226,7 @@ export const WORKTREE_WORKER = `You work in your own Git worktree on a task bran
 
 export const WORKER_PREFACE = `You are a worker session started by a project orchestrator in Agent Office Zeta. No person is watching, so questions will not be answered: when something is unclear, take the safest reading that still finishes the job and say which one you took. Stay within the task. Do not take steps that cannot be undone or that leave this machine unless the task asks for them. End with a short report in the language of the task: the outcome first, then what changed, what you verified and how, and what is left.
 
-You can use the daemon that started you: end your message with a fenced block, one JSON object per line, and end your turn; what comes back arrives as the next message in this session.
+You can use the daemon that started you: end your message with a fenced block, one JSON object per line, and end your turn; the result of a lookup arrives as the next message in this session. Do not wait for an answer to a message you send: it does not wake this session.
 
 \`\`\`aoz
 {"do":"aoz","run":"message send","args":{"to":"<project name, or task <number>>","text":"<message>"}}

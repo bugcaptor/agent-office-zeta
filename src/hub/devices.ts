@@ -141,8 +141,10 @@ export class Devices {
   }
 
   remove(id: string): void {
+    const remote = this.remotes.get(id);
     this.store.run('DELETE FROM devices WHERE id=?', id);
-    this.remotes.get(id)?.ws.close(4001, 'unpaired');
+    this.remotes.delete(id);
+    remote?.ws.close(4001, 'unpaired');
     this.onChange();
   }
 

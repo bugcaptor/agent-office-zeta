@@ -65,6 +65,7 @@ export class TaskGoals {
   inbox(id: number, text: string, hops: number) { this.add(id, 'queue-inbox', { text, hops }); }
   takeInbox(id: number, after: number) {
     const rows = this.store.all<{ id: number; body: string }>("SELECT id,body FROM task_log WHERE task_id=? AND kind='queue-inbox' AND id>? ORDER BY id DESC LIMIT 12", id, after).reverse();
-    return rows.map((r) => ({ id: r.id, ...JSON.parse(r.body) } as { id: number; text: string; hops: number }));
+    const all = this.store.one<{ n: number }>("SELECT count(*) n FROM task_log WHERE task_id=? AND kind='queue-inbox' AND id>?", id, after)!.n;
+    return { rows: rows.map((r) => ({ id: r.id, ...JSON.parse(r.body) } as { id: number; text: string; hops: number })), missed: all - rows.length };
   }
 }

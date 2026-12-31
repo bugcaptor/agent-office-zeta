@@ -82,6 +82,8 @@ export class Engine {
   private timer: NodeJS.Timeout | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
   private waitReasons = new Map<number, string>();
+  /** 기기가 없는 사이에 끝난 것으로 적은 실행. 다시 붙은 기기에서 정말 멈출 때까지 그 기기에 새 일을 주지 않는다. */
+  private leftovers = new Map<string, string>();
   /** CLI를 쓸 수 없어 기다리는 작업이 있는 프로젝트. 고쳐졌는지 주기적으로 다시 본다. */
   private ill = new Set<string>();
   private paused = false;
@@ -162,9 +164,10 @@ export class Engine {
   suspendAssignments(): void { this.paused = true; }
   resumeAssignments(): void {
     this.paused = false;
-    for (const { id } of this.store.all<{ id: string }>('SELECT id FROM projects WHERE archived=0')) { this.tick(id); this.pump(id); }
+    this.assignAll();
     this.scheduleRetries();
   }
+  private assignAll(): void { for (const { id } of this.store.all<{ id: string }>('SELECT id FROM projects WHERE archived=0')) { this.tick(id); this.pump(id); } }
 
   private emit(e: BusEvent): void { this.bus.emit('event', e); }
   memory(projectId: string): Memory { return new Memory(join(dataDir(), 'projects', projectId, 'memory')); }
@@ -173,10 +176,16 @@ export class Engine {
   private resume(deviceId: string): void { this.planResume(deviceId)(); }
   private planResume(deviceId: string): () => void {
     const runs = this.store.all<RunRow>(`SELECT * FROM runs WHERE status='running' AND device_id=?`, deviceId);
+    const left = this.store.all<RunRow>(`SELECT * FROM runs WHERE device_id=? AND json_extract(meta,'$.abandoned')=1`, deviceId);
     const projects = this.store.all<{ id: string }>('SELECT id FROM projects WHERE archived=0');
     return () => {
       this.quota.reconnect(deviceId);
       this.worktrees.reset(deviceId);
+      for (const r of left) {
+        this.leftovers.set(r.id, deviceId);
+        void this.devices.call(deviceId, 'run.stop', { runId: r.id }).catch(() => {});
+        this.devices.replay(deviceId, r.id, Math.max(0, r.seq - 1)); // 우리가 적은 끝의 번호가 기기의 진짜 끝과 겹칠 수 있다
+      }
       for (const r of runs) {
         if (r.meta.stopRequested || (r.kind === 'image' && r.meta.dropped)) void this.devices.call(deviceId, 'run.stop', { runId: r.id }).catch(() => {});
         this.devices.replay(deviceId, r.id, this.live.get(r.id)?.seq ?? r.seq);
@@ -184,6 +193,24 @@ export class Engine {
       for (const { id } of projects) { this.tick(id); this.pump(id); }
     };
   }
+
+  /** 기기가 없어 멈췄다는 답을 받을 수 없는 실행을 끝난 것으로 적는다. */
+  private abandon(run: RunRow, error: string): void {
+    this.store.update('runs', { id: run.id }, { meta: { ...run.meta, abandoned: true } });
+    this.onEvent(run.id, (this.live.get(run.id)?.seq ?? run.seq) + 1, { t: 'end', ok: false, text: '', failure: 'interrupted', error });
+  }
+  private async stopRun(run: RunRow): Promise<void> {
+    if (this.devices.online(run.device_id)) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
+    else this.abandon(this.store.runRow(run.id)!, '중단됨');
+  }
+  removeDevice(id: string): void {
+    const runs = this.store.all<RunRow>(`SELECT * FROM runs WHERE status='running' AND device_id=?`, id);
+    if (this.devices.online(id)) for (const r of runs) void this.devices.call(id, 'run.stop', { runId: r.id }).catch(() => {});
+    this.devices.remove(id);
+    for (const r of runs) this.abandon(r, '실행하던 기기를 허브에서 뺐습니다');
+  }
+  /** 지금 이 기기에 새 일을 맡길 수 있는지 */
+  private accepts(deviceId: string): boolean { return this.devices.accepts(deviceId) && ![...this.leftovers.values()].includes(deviceId); }
 
   folderViews(projectId: string): FolderView[] {
     const project = this.store.project(projectId), here = project && this.chatFolder(project);
@@ -229,7 +256,7 @@ export class Engine {
     const run = this.conversationRun(projectId);
     if (run) {
       this.store.update('runs', { id: run.id }, { meta: { ...run.meta, stopRequested: true } });
-      await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
+      await this.stopRun(run);
     }
   }
 
@@ -285,7 +312,7 @@ export class Engine {
     if (this.paused) return;
     const project = this.store.project(projectId);
     if (!project || project.archived || this.conversationRun(projectId)) return;
-    if (!this.devices.accepts(project.device_id)) return;
+    if (!this.accepts(project.device_id)) return;
     const inputs = this.store.all<Message>('SELECT * FROM messages WHERE project_id=? AND state=0 ORDER BY id', projectId);
     if (!inputs.length) return;
     // 답을 받지 못한 입력과 재촉하지 않는 소식은 다음 턴에 함께 싣는다. 0.4.0까지 실패한 말은 멈춘 것인지 알 수 없고 이미 지난 일이라 싣지 않는다.
@@ -302,6 +329,7 @@ export class Engine {
     const spoke = inputs.some((m) => m.role === 'user'), given = [...late, ...inputs];
     const most = (k: 'depth' | 'hops'): number => (spoke ? 0 : Math.max(0, ...given.map((m) => m.meta[k] ?? 0)));
     const chain: Chain = { depth: most('depth'), hops: most('hops'), person: spoke || given.every((m) => m.meta.person === true) };
+    const started = this.store.all<Message>(`SELECT * FROM messages WHERE project_id=? AND role='assistant' AND json_extract(meta,'$.started') IS NOT NULL ORDER BY id`, projectId);
     const small = this.smaller.delete(projectId);
     let prompt: string, system: string | undefined, past = { text: '', gap: false };
     if (choice.fresh) {
@@ -311,10 +339,11 @@ export class Engine {
     } else {
       const notes = memory.changes(session!.seen.memory ?? {}).map((c) => `memory ${c}`);
       if (settings !== session!.seen.settings) notes.push(`project settings are now:\n${settings}`);
+      notes.push(...started.flatMap((m) => (m.meta.started as { id: number; title: string }[]).map((t) => `you started task ${t.id} ${JSON.stringify(t.title)}`)));
       prompt = turn(inputs, notes, late);
     }
     this.launch(project, choice.fresh ? null : session!, spoke ? 'chat' : 'event', prompt, system,
-      { inputs: ids, chain, late: late.map((m) => m.id), fresh: choice.fresh, small, opening: bytes(past.text), gap: past.gap, reason: choice.reason, seen });
+      { inputs: ids, chain, late: late.map((m) => m.id), started: started.map((m) => m.id), fresh: choice.fresh, small, opening: bytes(past.text), gap: past.gap, reason: choice.reason, seen });
   }
 
   private launch(p: Project, session: Session | null, kind: RunKind, prompt: string, system: string | undefined, meta: any): void {
@@ -351,7 +380,7 @@ export class Engine {
 
   private onEvent(runId: string, seq: number, e: RunEvent): void {
     const run = this.store.runRow(runId);
-    if (!run || run.status !== 'running') { if (e.t === 'end' && run) void this.ack(run); return; }
+    if (!run || run.status !== 'running') { if (e.t === 'end' && run) { void this.ack(run); this.settled(run); } return; }
     let live = this.live.get(runId);
     if (!live) this.live.set(runId, (live = { seq: run.seq, text: '' }));
     if (seq <= live.seq) return;
@@ -425,6 +454,13 @@ export class Engine {
     }
   }
 
+  /** 끝난 것으로 적어 둔 실행이 기기에서도 멈췄다. 미뤄 둔 일을 시작한다. */
+  private settled(run: RunRow): void {
+    if (!this.leftovers.delete(run.id)) return;
+    this.store.update('runs', { id: run.id }, { meta: { ...run.meta, abandoned: undefined } });
+    this.assignAll();
+  }
+
   private reportChatModel(run: RunRow, seq: number, value: unknown, explicit: boolean): void {
     if (run.task_id !== null || run.kind === 'task' || run.kind === 'image' || typeof value !== 'string' || !value.trim()) return;
     const id = value.trim(), previous = run.meta.chatModel as ReportedModel | undefined;
@@ -487,6 +523,10 @@ export class Engine {
       if (e.ok && !existsSync(file)) e = { ...e, ok: false, error: '사용할 수 있는 이미지 시안을 받지 못했습니다' };
       if (!e.ok) rmSync(file, { force: true });
     }
+    if (e.ok && (run.kind === 'chat' || run.kind === 'event')) {
+      const { body, actions, errors, summary } = parseReply(e.text);
+      if (!body && !actions.length && !errors.length && !summary) e = { ...e, ok: false, error: '빈 답을 받았습니다' };
+    }
     // A writer may have changed the checkout or index. Don't dispatch against probes from before its exit.
     if (run.kind === 'task' && run.meta.readOnlyEnforced !== true && !run.meta.scopedEdit) this.worktrees.reset(run.device_id);
     const endRun = (current: RunRow) => this.store.update('runs', { id: current.id }, { status: e.ok ? 'done' : 'failed', ended_at: Date.now(), error: e.error, seq: live.seq,
@@ -506,6 +546,7 @@ export class Engine {
       if (run.kind === 'compact') this.finishCompact(run, e);
       else if (run.kind !== 'image') this.finishTurn(run, live, e);
     }
+    this.dropSeen(run.id);
     this.live.delete(run.id);
     void this.ack(run);
     this.emit({ type: 'project', id: run.project_id });
@@ -514,6 +555,11 @@ export class Engine {
     this.pump(run.project_id);
     if (run.kind === 'task' || run.kind === 'image') { this.quota.ended(this.store.runRow(run.id)!); this.wake(); }
     if (run.kind === 'task') { this.scheduleRetries(); queueMicrotask(() => this.pumpAll()); }
+  }
+
+  /** 실행에 실어 둔 설정과 기억의 표시. 끝난 뒤에는 세션이 들고 있어 실행에는 필요 없다. */
+  private dropSeen(runId?: string): void {
+    this.store.run(`UPDATE runs SET meta=json_remove(meta,'$.seen') WHERE ${runId ? 'id=?' : "status<>'running' AND json_extract(meta,'$.seen') IS NOT NULL"}`, ...(runId ? [runId] : []));
   }
 
   private finishTurn(run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): void {
@@ -533,6 +579,7 @@ export class Engine {
     mark(1);
     // 한도를 넘어 줄여 실은 말은 전해진 것이 아니다. 다시 싣지는 않되, 모델을 바꾼 뒤 다시 시도할 수 있게 둔다.
     for (const m of given) if (m.meta.tooLong && (run.meta.late ?? []).includes(m.id)) this.store.update('messages', { id: m.id }, { state: 2, meta: { ...m.meta, unanswered: undefined } });
+    for (const i of (run.meta.started ?? []) as number[]) this.store.run("UPDATE messages SET meta=json_remove(meta,'$.started') WHERE id=?", i);
     const reply = parseReply(e.text);
     if (run.meta.fresh) this.failedCompacts.delete(pid);
     if (run.meta.gap) this.store.addMessage({ project_id: pid, role: 'notice', body: '앞 대화의 오래된 부분을 요약하지 못한 채 새 세션으로 이어 갑니다. 기록은 그대로 남아 있어, 필요하면 찾아 읽습니다.' });
@@ -541,7 +588,7 @@ export class Engine {
     // 블록은 마지막 말에 있는 것만 실행한다. 도구를 쓰다가 앞서 적은 것은 실행하지 않았다고 알린다.
     const at = live.text.lastIndexOf(e.text.trim()), missed = at > 0 ? parseReply(live.text.slice(0, at)).actions.map(brief) : [];
     if (missed.length) reply.errors.push(`these actions were in an earlier message of your turn and did not run: ${missed.join('; ')}. Put the ones you still want in your final message`);
-    this.settle(this.act(pid, reply.actions, reply.errors, run.meta.chain ?? START).catch((err) => log('명령 처리 실패:', err)), () => this.pump(pid));
+    this.settle(this.act(pid, messageId, reply.actions, reply.errors, run.meta.chain ?? START).catch((err) => log('명령 처리 실패:', err)), () => this.pump(pid));
   }
 
   private remember(run: RunRow, lastMessage: number): void {
@@ -607,11 +654,21 @@ export class Engine {
   // ── 명령
 
   /** 데몬 명령이 없으면 기다리는 일 없이 끝나, 바로 다음 tick이 결과를 본다. */
-  private async act(pid: string, actions: Action[], errors: string[], chain: Chain): Promise<void> {
+  private async act(pid: string, mid: number, actions: Action[], errors: string[], chain: Chain): Promise<void> {
     const results: string[] = errors.map((e) => `action error: ${e}`), { depth } = chain;
     let reads = false, late = false;
-    for (const a of actions) {
+    // 같은 블록의 뒤 명령은 앞에서 붙인 이름으로 새 작업을 가리킨다. 번호는 다음 턴에 알린다.
+    const named = new Map<unknown, number>(), started: { id: number; title: string }[] = [], ref = (v: unknown): unknown => named.get(v) ?? v;
+    for (const [i, raw] of actions.entries()) {
+      const a = raw.do === 'aoz' ? raw : { ...raw, ...(raw.task === undefined ? {} : { task: ref(raw.task) }), ...(Array.isArray(raw.dependsOn) ? { dependsOn: raw.dependsOn.map(ref) } : {}) };
       try {
+        if (a.do === 'task.start') {
+          const id = this.startTask(pid, a as any, chain.hops + (chain.person ? 0 : 1), `lead:${pid}`), m = this.store.one<Message>('SELECT * FROM messages WHERE id=?', mid);
+          if (typeof a.as === 'string') named.set(a.as, id);
+          started.push({ id, title: this.store.task(id)!.title });
+          if (m) this.store.update('messages', { id: mid }, { meta: { ...m.meta, actions: m.meta.actions.map((x: string, n: number) => (n === i ? `${x} (task ${id})` : x)), started } });
+          continue;
+        }
         let r: string | null;
         if (a.do === 'aoz') { late = true; r = await this.command(a, { kind: 'project', project: this.store.project(pid)!, chain }); } else r = this.action(pid, a, chain);
         if (r !== null) { results.push(`${brief(a)} →\n${r}`); reads = true; }
@@ -656,7 +713,6 @@ export class Engine {
   private action(pid: string, a: Action, chain: Chain): string | null {
     const hops = chain.hops + (chain.person ? 0 : 1), lead = `lead:${pid}` as const;
     switch (a.do) {
-      case 'task.start': this.startTask(pid, a as any, hops, lead); return null;
       case 'task.send': this.sendTask(this.ownTask(pid, a.task), a.text, hops, lead); return null;
       case 'task.done': this.settleTask(this.ownTask(pid, a.task), a.reason, lead); return null;
       case 'task.stop': this.settle(this.stopTask(this.ownTask(pid, a.task), lead).catch((e) => log('작업 중단 실패:', errorText(e)))); return null;
@@ -671,8 +727,8 @@ export class Engine {
       }
       case 'log.search': return this.search(pid, String(a.query ?? ''), Math.min(Number(a.limit) || 10, 30));
       case 'log.read': {
-        const rows = this.store.all<Message>(`SELECT * FROM messages WHERE project_id=? AND id BETWEEN ? AND ? AND role<>'notice' ORDER BY id LIMIT 100`, pid, Number(a.from) || 0, Number(a.to) || Number.MAX_SAFE_INTEGER);
-        return readMessages(rows, Math.max(0, Math.floor(Number(a.offset) || 0)), READ_BYTES);
+        const rows = this.store.all<Message>(`SELECT * FROM messages WHERE project_id=? AND id BETWEEN ? AND ? AND role<>'notice' ORDER BY id LIMIT 101`, pid, Number(a.from) || 0, Number(a.to) || Number.MAX_SAFE_INTEGER), next = rows[100];
+        return readMessages(rows.slice(0, 100), Math.max(0, Math.floor(Number(a.offset) || 0)), READ_BYTES) + (next ? `\n(100 messages at most; go on with log.read {"from":${next.id}${a.to ? `,"to":${Number(a.to)}` : ''}})` : '');
       }
       default: throw new Error(`unknown action "${a.do}"`);
     }
@@ -850,7 +906,7 @@ export class Engine {
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
     this.pumpAll();
     this.scheduleRetries();
-    if (run && this.devices.online(run.device_id)) await this.devices.call(run.device_id, 'run.stop', { runId: run.id });
+    if (run) await this.stopRun(run);
   }
 
   async changeTaskExecution(id: number, args: Parameters<TaskExecution['prepare']>[1]): Promise<Task> {
@@ -931,7 +987,7 @@ export class Engine {
   taskWait(t: Pick<Task, 'id' | 'project_id' | 'device_id' | 'status'>) {
     if (t.status !== 'queued') return;
     return this.taskGate(t) ?? (this.paused || this.devices.holding(t.device_id) ? '데몬 업데이트/신규 배정 정지 대기' :
-      !this.devices.online(t.device_id) ? '실행 기기 연결 대기' : this.quota.hold(t.id) ? '구독 사용량 회복 또는 대체 승인 대기' : this.waitReasons.get(t.id));
+      !this.devices.online(t.device_id) ? '실행 기기 연결 대기' : !this.accepts(t.device_id) ? '기기에 남은 이전 실행이 멈추기를 대기' : this.quota.hold(t.id) ? '구독 사용량 회복 또는 대체 승인 대기' : this.waitReasons.get(t.id));
   }
   private noteWait(t: Task, reason: string) {
     const changed = this.waitReasons.get(t.id) !== reason;
@@ -990,7 +1046,7 @@ export class Engine {
         if (ended.length) stuck.set(tid, `it depends on ${ended.map((d) => `task ${d.id} (${d.status}, ${this.goals.lastRun(d.id)?.id ?? 'never ran'})`).join(', ')}`);
         continue;
       }
-      if (!this.devices.accepts(queued.device_id)) continue;
+      if (!this.accepts(queued.device_id)) continue;
       const device = this.devices.get(queued.device_id), access = device?.folders.find((f) => f.id === queued.folder_id)?.access;
       const readOnly = this.store.taskReadOnly(tid);
       if (readOnly) {
@@ -1053,9 +1109,9 @@ export class Engine {
           this.store.taskConfig(t.id)?.id !== config?.id || this.paused || this.taskGate(now) || !this.linkedTask(now, readOnly) || !this.devices.accepts(now.device_id) ||
           this.worktrees.busy(now, plan) || this.store.one(`SELECT 1 FROM runs WHERE task_id=? AND status='running'`, t.id)) return null;
         const last = this.goals.lastRun(t.id), taskState = this.goals.state(t.id);
-        const inbox = this.goals.takeInbox(t.id, last?.meta.inboxThrough ?? 0);
+        const { rows: inbox, missed } = this.goals.takeInbox(t.id, last?.meta.inboxThrough ?? 0);
         const inboxThrough = inbox.at(-1)?.id ?? last?.meta.inboxThrough;
-        const events = inbox.map(({ text }) => `<event>\n${clip(text, 4_000)}\n</event>`).join('\n\n');
+        const events = (missed ? `(${missed} older messages are not shown)\n\n` : '') + inbox.map(({ text }) => `<event>\n${clip(text, 4_000, '… [cut]')}\n</event>`).join('\n\n');
         const chain = this.taskChain(t.id) ?? START;
         const before = last && !now.native_id ? earlierWork(this.store, t.id, now.next_prompt, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES) : '';
         const edit = config && JSON.parse(config.body);
@@ -1163,6 +1219,7 @@ export class Engine {
 
   /** A hub interruption can leave command effects unknown. Never replay those commands. */
   private recoverHostCalls(): void {
+    this.dropSeen(); // 0.5.1까지는 끝난 실행에도 남겼다
     // 0.4.12까지의 자동 검토 메시지. 이제는 작업의 결과를 보통 턴에서 정한다.
     this.store.run("UPDATE messages SET state=1 WHERE state=4 OR (state=2 AND json_extract(meta,'$.automaticReview')=1)");
     for (const t of this.store.all<Task>(`SELECT t.* FROM tasks t JOIN task_log l ON t.id=l.task_id AND l.kind='queue-state'
@@ -1302,7 +1359,7 @@ export class Engine {
     rmSync(this.draftPath(cid, runId), { force: true });
     if (run.meta.preview) try { rmdirSync(this.draftDir(cid)); } catch { /* other drafts may still be present */ }
     this.emit({ type: 'project', id: cid });
-    if (run.status === 'running') await this.devices.call(run.device_id, 'run.stop', { runId }).catch(() => {});
+    if (run.status === 'running') await this.stopRun(run).catch(() => {});
   }
 
   /** 화면에 보일 대화 상태 */
