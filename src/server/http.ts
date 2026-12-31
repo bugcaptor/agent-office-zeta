@@ -583,13 +583,6 @@ export class HttpHub {
     on('GET', '/fallback', () => engine.fallback.view());
     on('PUT', '/fallback', async (req) => { person(req); const v = await engine.fallback.set(await json(req, 16_384)); engine.recheck(); return v; });
     on('GET', '/fallback/models/:backend', (_r, [b]) => engine.fallback.models(backendId(b)));
-    on('PUT', '/fallback/pin', async (req) => {
-      person(req);
-      if (this.viaLan(req)) throw new HttpError(403, '이 컴퓨터나 tailnet의 화면에서만 바꿀 수 있습니다');
-      const b = await json(req, 4096);
-      // 도구가 있는 실행이 도는 동안에는 바꾸지 않는다. 이 컴퓨터를 기기로 쓰는 다른 허브의 실행도 센다.
-      engine.fallback.setPin(b.old, b.pin, !!store.one(`SELECT 1 FROM runs WHERE status='running'`) || device.active().some((r) => !store.runRow(r)));
-    });
     on('GET', '/projects/:id/fallback', (_r, [pid]) => { this.project(pid); return engine.fallback.projectView(pid); });
     on('PUT', '/projects/:id/fallback', async (req, [pid]) => { person(req); this.project(pid); const v = engine.fallback.setProject(pid, await json(req, 4096)); engine.recheck(); c.changed(pid); return v; });
     on('POST', '/tasks/:id/stop', (req, [tid]) => { person(req); return engine.stopTask(task(tid)); });

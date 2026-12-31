@@ -4,13 +4,12 @@ import type { BackendId, WorkModel } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
 import { HttpError } from '../util.ts';
 import type { Devices, DeviceView } from './devices.ts';
-import type { Brain, Fallback } from './fallback.ts';
+import type { Brain } from './fallback.ts';
 import type { RunRow, Store, Task } from './store.ts';
 
 const defaultModel = (b: BackendId): boolean => b !== 'agy' && b !== 'openrouter';
 const brain = ({ backend, model, effort }: Brain): Brain => ({ backend, model, effort });
 const same = (a: Brain, b: Brain): boolean => a.backend === b.backend && a.model === b.model && a.effort === b.effort;
-const sendsElsewhere = (from: Brain, to: Brain): boolean => from.backend !== to.backend || (['pi', 'openrouter'].includes(to.backend) && from.model !== to.model);
 const changed = () => new HttpError(409, '이미 시작했거나 대기 상태 또는 실행 설정이 바뀌었습니다. 작업을 다시 확인하세요');
 
 /** 같은 기기·CLI의 같은 모델로 같은 세션을 이어야 한다. 다른 모델이나 새 세션으로의 암묵적 인계는 없다. */
@@ -22,8 +21,7 @@ function canResume(t: Task, last: RunRow | null): boolean {
 export class TaskExecution {
   private store: Store;
   private devices: Devices;
-  private fallback: Fallback;
-  constructor(store: Store, devices: Devices, fallback: Fallback) { this.store = store; this.devices = devices; this.fallback = fallback; }
+  constructor(store: Store, devices: Devices) { this.store = store; this.devices = devices; }
 
   private last(id: number): RunRow | null { return this.store.one('SELECT * FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1', id); }
   private revision(id: number): number { return this.store.taskConfig(id)?.id ?? 0; }
@@ -50,7 +48,7 @@ export class TaskExecution {
     const mode = !resumed ? 'first' : canResume(t, last) ? 'effort' : 'locked';
     const backendBound = this.store.taskReadOnly(t.id);
     const backends = d?.backends.filter((b) => ((!backendBound && mode === 'first') || b.id === t.backend) && this.registered(t, d, b.id)).map(({ id, label }) => ({ id, label })) ?? [];
-    return { mode, revision: this.revision(t.id), online: !!d?.online, backends, pin: this.fallback.hasPin() };
+    return { mode, revision: this.revision(t.id), online: !!d?.online, backends };
   }
   private async models(t: Task, backend: BackendId): Promise<WorkModel[]> {
     this.checkDevice(t, backend);
@@ -85,7 +83,7 @@ export class TaskExecution {
     return now.t;
   }
 
-  async prepare(id: number, args: { backend?: unknown; model?: unknown; effort?: unknown; revision?: unknown; confirmed?: unknown; pin?: unknown }): Promise<() => Task> {
+  async prepare(id: number, args: { backend?: unknown; model?: unknown; effort?: unknown; revision?: unknown }): Promise<() => Task> {
     if (!args || Array.isArray(args) || (args.backend === undefined && args.model === undefined && args.effort === undefined)) throw new HttpError(400, '바꿀 CLI/API, 모델, effort를 지정하세요');
     const before = this.queued(id), from = brain(before.t);
     if (args.revision !== undefined && args.revision !== before.revision) throw changed();
@@ -102,14 +100,11 @@ export class TaskExecution {
     if (same(from, to)) throw new HttpError(400, '실행 설정이 바뀌지 않았습니다');
     if (!model && !defaultModel(backend)) throw new HttpError(400, '이 서비스에는 모델을 지정해야 합니다');
     if (effort && !EFFORTS[backend].includes(effort)) throw new HttpError(400, '이 CLI/API가 지원하지 않는 effort입니다');
-    const outside = sendsElsewhere(from, to);
-    if (outside && args.confirmed !== true) throw new HttpError(409, '선택한 서비스에 작업 지시와 작업 중 읽는 폴더의 내용이 전달됩니다. 승인 암호와 함께 전달에 동의해야 합니다');
     const models = await this.models(before.t, backend), match = models.find((m) => m.id === model);
     if (model && !match) throw new HttpError(400, '실행 기기에 없는 모델입니다');
     if (effort && !match?.efforts.includes(effort)) throw new HttpError(400, '이 모델에서 지원이 확인되지 않은 effort입니다. 기본값 또는 지원하는 값을 고르세요');
     return () => {
       this.checkDevice(before.t, backend);
-      if (outside) this.fallback.verify(args.pin);
       // RPC가 끝난 뒤 SQLite 잠금 안에서 시작/재개 및 동시 수정 여부를 확인한다.
       return this.store.tx(() => {
         const t = this.unchanged(id, before), at = Date.now();

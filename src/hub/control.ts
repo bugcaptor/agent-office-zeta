@@ -426,16 +426,20 @@ function worktreePolicyPatch({ enabled, max }: { enabled?: unknown; max?: unknow
     ...(max === undefined ? {} : { max: max === 'inherit' ? null : typeof max === 'string' && /^\d+$/.test(max) ? Number(max) : max }),
   };
 }
+function dependsOnArg({ depends_on, dependsOn = depends_on }: { depends_on?: unknown; dependsOn?: unknown }): { dependsOn?: unknown } {
+  if (typeof dependsOn !== 'string') return dependsOn === undefined ? {} : { dependsOn };
+  return { dependsOn: !dependsOn.trim() ? [] : dependsOn.split(',').map((v) => {
+    const id = Number(v);
+    if (!/^\d+$/.test(v.trim()) || !Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'dependsOn은 쉼표로 나눈 작업 번호입니다');
+    return id;
+  }) };
+}
 function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: unknown; read_only?: unknown }): Parameters<Engine['startTask']>[1] {
-  const { depends_on, dependsOn = depends_on, read_only, readOnly = read_only, paths, ...rest } = a;
+  const { depends_on: _, dependsOn: __, read_only, readOnly = read_only, paths, ...rest } = a;
   return {
     ...rest, readOnly,
     ...(paths === undefined ? {} : { paths: typeof paths === 'string' ? paths.split(',').map((v) => v.trim()) : paths }),
-    ...(dependsOn === undefined ? {} : { dependsOn: typeof dependsOn === 'string' ? dependsOn.split(',').map((v) => {
-      const id = Number(v);
-      if (!/^\d+$/.test(v.trim()) || !Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'dependsOn은 쉼표로 나눈 작업 번호입니다');
-      return id;
-    }) : dependsOn }),
+    ...dependsOnArg(a),
   };
 }
 
@@ -537,9 +541,15 @@ export const OPS: Record<string, Op> = {
   'task run': { doc: '사용량 회복을 기다리는 작업을 예상과 관계없이 한 번 지금 시작한다. 공급자의 한도를 다 썼으면 시작하지 않는다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: async (c, a) => { await c.p.engine.runTask(c.task(a.task)); return c.taskView(c.task(a.task)); } },
 
   'task models': { doc: '대기 작업을 실행할 기기의 모델과 지원하는 effort를 확인한다', args: { task: { doc: '작업 번호', type: 'number', required: true }, backend: { doc: BACKENDS } }, run: (c, a) => c.p.engine.taskExecution.options(c.task(a.task).id, a.backend) },
-  'task configure': { cli: '대기 작업의 실행 설정은 사용자가 웹이나 aoz CLI에서 바꿀 수 있습니다', doc: '대기 작업 하나의 CLI/API·모델·effort를 바꾼다. 다른 서비스로 보내려면 --confirmed와 승인 암호가 필요하다', args: {
-    task: { doc: '작업 번호', type: 'number', required: true }, backend: { doc: BACKENDS }, model: { doc: '이 기기의 모델. ""이면 CLI 기본 모델' }, effort: { doc: '모델이 지원하는 생각 깊이. ""이면 기본값' }, pin: { doc: '대체 AI 승인 암호. -이면 표준 입력' },
-  }, run: async (c, a) => c.taskView(await c.p.engine.changeTaskExecution(c.task(a.task).id, a)) },
+  'task configure': { doc: '대기 작업 하나의 AI, 모델, effort나 선행 작업을 바꾼다. 준 값만 바꾼다', args: {
+    task: { doc: '작업 번호', type: 'number', required: true }, backend: { doc: BACKENDS }, model: { doc: '이 기기의 모델. ""이면 CLI 기본 모델' }, effort: { doc: '모델이 지원하는 생각 깊이. ""이면 기본값' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열). ""이면 없음' },
+  }, run: async (c, a, by) => {
+    const t = ownTask(c, a.task, by), { dependsOn } = dependsOnArg(a);
+    if (dependsOn !== undefined) c.p.engine.setDependencies(t, dependsOn, actor(by));
+    if ([a.backend, a.model, a.effort].some((v) => v !== undefined)) await c.p.engine.changeTaskExecution(t.id, a);
+    else if (dependsOn === undefined) throw new HttpError(400, '바꿀 AI, 모델, effort나 선행 작업을 지정하세요');
+    return c.taskView(c.task(t.id));
+  } },
 
   'task face': { doc: '작업을 알아볼 캐릭터를 바꾼다', args: { task: { doc: '작업 번호', type: 'number', required: true }, character }, run: (c, a) => { c.setTaskFace(c.task(a.task), c.character(a.character).id); return c.taskView(c.task(a.task)); } },
 
@@ -590,7 +600,7 @@ export const OPS: Record<string, Op> = {
     return c.p.engine.setWorktreePolicy(pid, worktreePolicyPatch(a));
   } },
   'limits policy': { open: true, doc: '구독 사용량이 모자랄 때 작업을 세워 두는 설정', run: (c) => c.p.engine.quota.view() },
-  'limits fallback': { open: true, doc: '구독이 모자랄 때 대신 맡길 AI와 허용 범위. 바꾸는 것은 사용자가 웹에서 승인 암호로 한다', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.engine.fallback.projectView(c.project(a.project).id) : c.p.engine.fallback.view()) },
+  'limits fallback': { open: true, doc: '구독이 모자랄 때 대신 맡길 AI와 허용 범위. 바꾸는 것은 사용자가 웹에서 한다', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.engine.fallback.projectView(c.project(a.project).id) : c.p.engine.fallback.view()) },
   'limits set': { doc: '구독 사용량이 모자랄 때 작업을 세워 두는 설정을 바꾼다. 준 값만 바꾼다', args: { hold: { doc: 'on: 회복될 때까지 기다린다(기본). off: 바로 시작한다' }, reserve: { doc: '한도마다 남겨 둘 여유 (0~50%, 기본 5). 0이면 다 쓴 한도와 실측으로 어림한 필요량만 본다', type: 'number' } },
     run: (c, a) => c.p.engine.setQuota({ hold: a.hold === undefined ? undefined : a.hold === 'on' ? true : a.hold === 'off' ? false : a.hold, reserve: a.reserve }) },
 };

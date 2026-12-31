@@ -1,4 +1,3 @@
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { EFFORTS } from '../../web/backends.js';
@@ -17,7 +16,6 @@ const ALL: BackendId[] = [...CLI_IDS, ...API_IDS];
 /** 대신 맡길 수 있는 서비스. pi는 로그인과 남은 한도를 확인할 길이 없고 다른 서비스의 구독을 함께 쓸 수 있어 뺀다. */
 export const TARGETS: BackendId[] = ['claude', 'codex', 'agy', 'openrouter'];
 const MIN = 60_000;
-const TRIES = 5, LOCK = 10 * MIN;
 
 interface Service { use: boolean; model: string | null; effort: string | null }
 interface Rule { mode: Mode | 'inherit'; services: BackendId[] }
@@ -28,7 +26,6 @@ interface Data {
   services: Record<BackendId, Service>; projects: Record<string, Rule>;
   /** 사람이 회복을 기다리기로 한 작업 */
   waits: (number | { id: number; revision: number })[];
-  pin: { salt: string; hash: string } | null;
 }
 export interface Brain { backend: BackendId; model: string | null; effort: string | null }
 /** 작업을 만들 때 적어 두는 원래 요청. explicit: 백엔드나 모델을 짚어 시켰다. preset: 모델이 전역 기본값에서 왔다. */
@@ -50,7 +47,6 @@ export function supported(backend: BackendId, model: string, names: string[]): b
 
 /**
  * 구독이 모자라 기다리는 작업을 사람이 허락한 다른 서비스로 옮긴다. 시작하기 전의 작업만 옮기고, 도는 작업은 건드리지 않는다.
- * 허락을 넓히는 일에는 모두 승인 암호가 필요하다. 이 컴퓨터에서 도는 작업도 웹 API를 부를 수 있어 요청만으로는 사람인지 알 수 없다.
  */
 export class Fallback {
   private store: Store;
@@ -61,15 +57,13 @@ export class Fallback {
   private seen = new Map<number, { key: string; busy: boolean; options: Option[]; at: number }>();
   /** 정책이 바뀌면 후보를 다시 본다. */
   private rev = 0;
-  private tries = 0;
-  private locked = 0;
   /** 후보나 모델 목록을 확인했다. 줄 선 작업을 다시 볼 때다. */
   onReady: (projectId: string) => void = () => {};
   onChange: (projectId: string, taskId: number) => void = () => {};
 
   constructor(store: Store, devices: Devices, quota: Quota) { this.store = store; this.devices = devices; this.quota = quota; }
 
-  // ── 저장. 손상되었거나 모르는 값은 허락하지 않은 것으로 읽는다. 파일을 지우면 정책, 허락, 암호가 모두 처음으로 돌아간다.
+  // ── 저장. 손상되었거나 모르는 값은 허락하지 않은 것으로 읽는다. 파일을 지우면 정책과 허락이 모두 처음으로 돌아간다.
 
   private file(): string { return join(dataDir(), 'fallback.json'); }
   private read(): Data {
@@ -82,32 +76,9 @@ export class Fallback {
     const order = (Array.isArray(s?.order) ? s.order : []).filter((b: any, i: number, l: any[]) => TARGETS.includes(b) && l.indexOf(b) === i);
     const projects = Object.fromEntries(Object.entries(s?.projects ?? {}).map(([k, r]: [string, any]): [string, Rule] => [k, { mode: isMode(r?.mode) ? r.mode : r?.mode === 'inherit' ? 'inherit' : 'ask', services: targets(r?.services) }]));
     return { mode: isMode(s?.mode) ? s.mode : 'ask', order: [...order, ...TARGETS.filter((b) => !order.includes(b))], auto: targets(s?.auto).filter((b) => services[b].use), services, projects,
-      waits: (Array.isArray(s?.waits) ? s.waits : []).filter((w: any) => Number.isInteger(w) || (Number.isInteger(w?.id) && Number.isInteger(w?.revision))), pin: typeof s?.pin?.salt === 'string' && typeof s.pin.hash === 'string' ? s.pin : null };
+      waits: (Array.isArray(s?.waits) ? s.waits : []).filter((w: any) => Number.isInteger(w) || (Number.isInteger(w?.id) && Number.isInteger(w?.revision))) };
   }
   private save(d: Data): void { writeAtomic(this.file(), JSON.stringify(d)); }
-
-  // ── 승인 암호
-
-  /** 처음 정할 때 도는 작업이 있으면 그 작업이 정하는 것일 수 있어 받지 않는다. */
-  setPin(old: unknown, next: unknown, busy: boolean): void {
-    if (this.read().pin) this.verify(old);
-    else if (busy) throw new HttpError(409, '도는 작업이 없을 때만 승인 암호를 처음 정할 수 있습니다. 작업이 끝난 뒤 다시 하세요');
-    if (typeof next !== 'string' || [...next].length < 6 || next.length > 200) throw new HttpError(400, '승인 암호는 6자 이상입니다');
-    const salt = randomBytes(16).toString('hex');
-    this.save({ ...this.read(), pin: { salt, hash: scryptSync(next, salt, 32).toString('hex') } });
-    log('대체 AI 승인 암호를 정했습니다');
-  }
-  hasPin(): boolean { return !!this.read().pin; }
-  verify(given: unknown): void {
-    const pin = this.read().pin;
-    if (!pin) throw new HttpError(409, '먼저 설정 > 대체 AI 서비스에서 승인 암호를 정하세요');
-    if (Date.now() < this.locked) throw new HttpError(429, '승인 암호가 여러 번 틀려 잠시 막았습니다. 10분 뒤 다시 하세요');
-    if (typeof given !== 'string' || !given) throw new HttpError(403, '승인 암호를 입력하세요');
-    const want = Buffer.from(pin.hash, 'hex'), got = scryptSync(given, pin.salt, 32);
-    if (want.length === got.length && timingSafeEqual(want, got)) { this.tries = 0; return; }
-    if (++this.tries >= TRIES) { this.tries = 0; this.locked = Date.now() + LOCK; }
-    throw new HttpError(403, '승인 암호가 맞지 않습니다');
-  }
 
   // ── 정책
 
@@ -117,14 +88,14 @@ export class Fallback {
   }
   view(): object {
     const d = this.read();
-    return { mode: d.mode, order: d.order, pin: !!d.pin, services: Object.fromEntries(ALL.map((b) => [b, { ...d.services[b], auto: d.auto.includes(b), target: TARGETS.includes(b) }])) };
+    return { mode: d.mode, order: d.order, services: Object.fromEntries(ALL.map((b) => [b, { ...d.services[b], auto: d.auto.includes(b), target: TARGETS.includes(b) }])) };
   }
   projectView(pid: string): object {
     const d = this.read(), r = this.rule(d, pid);
-    return { mode: r.own.mode, services: r.own.services, effective: r.mode, allowed: d.order.filter((b) => r.allowed(b)), candidates: d.order.filter((b) => d.services[b].use), global: { mode: d.mode, auto: d.order.filter((b) => d.auto.includes(b)) }, pin: !!d.pin };
+    return { mode: r.own.mode, services: r.own.services, effective: r.mode, allowed: d.order.filter((b) => r.allowed(b)), candidates: d.order.filter((b) => d.services[b].use), global: { mode: d.mode, auto: d.order.filter((b) => d.auto.includes(b)) } };
   }
 
-  /** 준 값만 바꾼다. 허락하는 범위가 넓어지거나, 허락한 서비스의 모델이 바뀔 때만 암호를 묻는다. */
+  /** 준 값만 바꾼다. */
   async set(c: any): Promise<object> {
     const plan = (old: Data): Data => {
       const next: Data = structuredClone(old);
@@ -154,23 +125,18 @@ export class Fallback {
       if (!names.some((l) => supported(b, model, l))) throw new HttpError(400, `연결된 기기의 ${b}에 없는 모델입니다: ${model}`);
     }));
     // 목록을 읽는 사이에 다른 변경이 있었을 수 있어 지금 값에 다시 얹는다.
-    const old = this.read(), next = plan(old), granted = (b: BackendId): boolean => next.auto.includes(b) || Object.values(next.projects).some((r) => r.services.includes(b));
-    if (MODES.indexOf(next.mode) > MODES.indexOf(old.mode) || TARGETS.some((b) => (next.services[b].use && !old.services[b].use) || (next.auto.includes(b) && !old.auto.includes(b))
-      || (granted(b) && (next.services[b].model !== old.services[b].model || next.services[b].effort !== old.services[b].effort)))) this.verify(c.pin);
-    this.save(next);
+    this.save(plan(this.read()));
     this.rev++;
     return this.view();
   }
   setProject(pid: string, c: any): object {
-    const d = this.read(), old = this.rule(d, pid), own: Rule = { ...old.own };
+    const d = this.read(), own: Rule = { ...this.rule(d, pid).own };
     if (c.mode !== undefined) { if (c.mode !== 'inherit' && !isMode(c.mode)) throw new HttpError(400, '정책은 inherit, never, ask, once, auto 중 하나입니다'); own.mode = c.mode; }
     if (c.services !== undefined) {
       if (!Array.isArray(c.services) || c.services.some((b: any) => !TARGETS.includes(b))) throw new HttpError(400, `대체 서비스는 ${TARGETS.join(', ')}입니다`);
       own.services = targets(c.services);
     }
     d.projects[pid] = own;
-    const now = this.rule(d, pid);
-    if (MODES.indexOf(now.mode) > MODES.indexOf(old.mode) || TARGETS.some((b) => (now.allowed(b) && !old.allowed(b)) || (own.services.includes(b) && !old.own.services.includes(b)))) this.verify(c.pin);
     this.save(d);
     this.rev++;
     return this.projectView(pid);
@@ -324,7 +290,6 @@ export class Fallback {
 
   async approve(id: number, b: any): Promise<void> {
     if (this.store.taskReadOnly(id)) throw new HttpError(409, READ_ONLY_SWITCH_DENIED);
-    this.verify(b.pin);
     const { t: before } = this.held(id), scope = b.scope === 'project' ? 'project' : 'task';
     // 원래 서비스도 다시 읽는다. 회복되었으면 바꾸지 않고 저절로 시작한다.
     await Promise.all([this.quota.refresh(before.device_id, before.backend, true), this.look(before, this.read(), true)]);
@@ -370,7 +335,7 @@ export class Fallback {
   choices(t: Task): object | null {
     if (!this.quota.hold(t.id) || this.store.taskReadOnly(t.id)) return null;
     const d = this.read(), rule = this.rule(d, t.project_id), s = this.seen.get(t.id), resumed = this.resumed(t), pinned = this.pinned(t), waiting = this.waiting(d, t.id);
-    return { mode: rule.mode, source: rule.own.mode === 'inherit' ? 'global' : 'project', waiting, checking: !waiting && rule.mode !== 'never' && (!s || s.busy), at: s?.at || null, resumed, pinned, pin: !!d.pin,
+    return { mode: rule.mode, source: rule.own.mode === 'inherit' ? 'global' : 'project', waiting, checking: !waiting && rule.mode !== 'never' && (!s || s.busy), at: s?.at || null, resumed, pinned,
       options: (s?.options ?? []).map((o) => ({ ...o, allowed: !resumed && !pinned && !!rule.allowed(o.backend), token: this.token(t, o, resumed) })),
       ...(resumed ? { handoff: `이 폴더에서 다른 AI가 먼저 이 작업을 했습니다. 그 대화는 넘기지 않았습니다. 폴더의 지금 상태를 먼저 확인하고, 끝난 일은 되풀이하지 마세요.\n\n${t.next_prompt ?? ''}` } : {}) };
   }

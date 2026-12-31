@@ -64,13 +64,25 @@ export class Worktrees {
 
   prepare(pid: string, a: WorktreeInput): Record | null {
     if (a.worktree !== undefined && typeof a.worktree !== 'boolean') throw new HttpError(400, 'worktree는 true/false이어야 합니다');
-    const paths = a.paths ?? [], deps = a.dependsOn ?? [];
+    const paths = a.paths ?? [], deps = this.dependsOn(pid, a.dependsOn ?? []);
     if (!Array.isArray(paths) || paths.length > 40 || !paths.every(validEditPath))
       throw new HttpError(400, 'paths는 저장소 기준 상대 파일 또는 디렉터리 경로 배열이어야 합니다 (최대 40개)');
+    if (!a.worktree && !deps.length && !paths.length) return null;
+    return { requested: a.worktree === true, paths: [...new Set<string>(paths)], dependsOn: deps, status: 'requested' };
+  }
+  private dependsOn(pid: string, deps: unknown): number[] {
     if (!Array.isArray(deps) || deps.length > 40 || deps.some((n) => !Number.isSafeInteger(n) || n <= 0 || this.store.task(n)?.project_id !== pid))
       throw new HttpError(400, 'dependsOn은 같은 프로젝트의 기존 작업 번호 배열이어야 합니다 (최대 40개)');
-    if (!a.worktree && !deps.length && !paths.length) return null;
-    return { requested: a.worktree === true, paths: [...new Set<string>(paths)], dependsOn: [...new Set<number>(deps)], status: 'requested' };
+    return [...new Set<number>(deps)];
+  }
+  /** 대기 작업의 선행 작업을 바꾼다. 서로 기다리게 만들지는 않는다. */
+  setDependencies(t: Task, value: unknown): void {
+    const deps = this.dependsOn(t.project_id, value), seen = new Set<number>(), look = [...deps];
+    for (let id = look.pop(); id !== undefined; id = look.pop()) {
+      if (id === t.id) throw new HttpError(400, '작업이 서로를 기다리게 됩니다');
+      if (!seen.has(id)) { seen.add(id); look.push(...(this.record(id)?.dependsOn ?? [])); }
+    }
+    this.save(t.id, { ...(this.record(t.id) ?? { requested: false, paths: [], status: 'requested' }), dependsOn: deps });
   }
 
   private row(id: number) { return this.store.one<{ id: number; body: string }>(`SELECT id,body FROM task_log WHERE task_id=? AND kind='worktree' ORDER BY id DESC LIMIT 1`, id); }

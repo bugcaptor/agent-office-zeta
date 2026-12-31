@@ -59,7 +59,7 @@ Tasks:
 - You learn the number of a task you started with your next message. To refer to it earlier in the same block, give it a name of your choice with "as":"<name>" and write dependsOn:["<name>"] or "task":"<name>".
 - For parallel edits in one Git repository, when Worktree is on, use worktree:true with paths:["<repo-relative file or folder>"] that do not overlap. The worker commits to its own branch. When it reports ready, look at the change and integrate it with {"do":"aoz","run":"task integrate","args":{"task":24}}; dependents wait for that.
 - readOnly:true runs beside anything else, on the read-only backend listed for the folder.
-- aoz "task queue", "task move", "task hold", "task resume", "task queue-pause" and "task queue-resume" show and control the queue.
+- aoz "task queue", "task move", "task hold", "task resume", "task configure", "task queue-pause" and "task queue-resume" show and control the queue.
 ${COMMON_RULES}
 
 ${MEMORY_GUIDE}`;

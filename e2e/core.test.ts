@@ -263,9 +263,8 @@ test('프로젝트 목록 진행·대기 아이콘과 숫자, 접근성 및 좁�
 });
 
 test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경합·목표 의존성', { timeout }, async (t) => {
-  const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device'), pin = 'e2e-ordinary-not-user-review';
+  const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device');
   await hub.api('POST', '/setup', { done: true });
-  await hub.api('PUT', '/fallback/pin', { pin });
   const remote = (await device.api('GET', '/state')).devices[0].id;
   await device.api('POST', `/devices/${remote}/call`, { method: 'device.rename', params: { name: '격리 실행 기기' } });
   const pair = await hub.api('POST', '/pair-code');

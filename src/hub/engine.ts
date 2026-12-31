@@ -113,7 +113,7 @@ export class Engine {
     this.quota = new Quota(store, devices);
     this.quota.onRead = () => this.pumpAll();
     this.fallback = new Fallback(store, devices, this.quota);
-    this.taskExecution = new TaskExecution(store, devices, this.fallback);
+    this.taskExecution = new TaskExecution(store, devices);
     this.taskQueue = new TaskQueue(store);
     this.goals = new TaskGoals(store);
     this.worktrees = new Worktrees(store, devices, () => this.pumpAll());
@@ -917,6 +917,15 @@ export class Engine {
     this.pump(t.project_id);
     this.emit({ type: 'task', projectId: t.project_id, id });
     return this.store.task(id)!;
+  }
+
+  setDependencies(t: Task, dependsOn: unknown, actor: Actor): void {
+    this.store.tx(() => {
+      if (this.store.task(t.id)?.status !== 'queued') throw new HttpError(409, '대기 중인 작업의 선행 작업만 바꿀 수 있습니다');
+      this.worktrees.setDependencies(t, dependsOn);
+      this.goals.audit(t.id, actor, '선행 작업 변경');
+    });
+    this.fed(t);
   }
 
   moveTask(pid: string | undefined, id: unknown, args: Parameters<TaskQueue['move']>[2], actor: Actor = 'browser') {
