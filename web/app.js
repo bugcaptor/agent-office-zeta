@@ -31,7 +31,11 @@ function Sidebar({ state, section, current }) {
   const [creating, create] = useState(false), [starting, start] = useState(false), open = state.projects.filter((p) => !p.archived), stored = state.projects.filter((p) => p.archived);
   const shown = open.filter((p) => !p.solo), chats = open.filter((p) => p.solo).sort((a, b) => (b.last?.at ?? 0) - (a.last?.at ?? 0));
   const down = state.devices.filter((d) => !d.online).length;
-  const card = (p) => html`<li key=${p.id}><${Link} to=${`/p/${p.id}`} aria-current=${section === 'p' && current === p.id ? 'page' : undefined}><${Portrait} who=${faceOf(state, p)} /><div><b>${p.name}</b><small>${p.busy ? '답하는 중' : p.tasks ? `작업 ${p.tasks}개 진행 중` : (p.last && plain(p.last.body)) || '아직 대화가 없습니다'}</small></div>${(p.busy || p.tasks > 0) && html`<i class="dot running" />`}<//></li>`;
+  const card = (p) => {
+    const counts = [p.runningTasks && `진행 중 ${p.runningTasks}`, p.queuedTasks && `대기 ${p.queuedTasks}`].filter(Boolean).join(' · ');
+    const dot = p.busy || p.runningTasks ? 'running' : p.queuedTasks ? 'queued' : '';
+    return html`<li key=${p.id}><${Link} to=${`/p/${p.id}`} aria-current=${section === 'p' && current === p.id ? 'page' : undefined}><${Portrait} who=${faceOf(state, p)} /><div><b>${p.name}</b><small>${p.busy ? '답하는 중' : counts || (p.last && plain(p.last.body)) || '아직 대화가 없습니다'}</small></div>${dot && html`<i class=${`dot ${dot}`} aria-hidden="true" />`}<//></li>`;
+  };
   return html`<nav class="side" aria-label="프로젝트와 대화"><div class="scroll"><header><h2>프로젝트</h2><button class="ghost" aria-label="새 프로젝트" title="새 프로젝트" onClick=${() => create(true)}><${Icon} name="plus" /></button></header><ul class="projects">${shown.map(card)}</ul>${shown.length === 0 && html`<div class="pad"><button class="primary" onClick=${() => create(true)}>새 프로젝트</button></div>`}
       <header><h2>대화</h2><button class="ghost" aria-label="새 대화" title="캐릭터와 새 대화" onClick=${() => start(true)}><${Icon} name="plus" /></button></header>
       ${chats.length ? html`<ul class="projects">${chats.map(card)}</ul>` : html`<p class="hint">캐릭터를 골라 프로젝트 없이 이야기합니다.</p>`}

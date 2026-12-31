@@ -423,8 +423,12 @@ export class HttpHub {
 
   private card(p: Project): unknown {
     const s = this.p.store, last = s.one<Message>(`SELECT * FROM messages WHERE project_id=? AND role IN ('user','assistant') ORDER BY id DESC LIMIT 1`, p.id);
+    // 보류는 다음 배정만 막는다. 검토·통합 대기 등 대기열 밖의 목표 상태는 세지 않는다.
+    const counts = s.one<{ runningTasks: number; queuedTasks: number }>(`SELECT
+      count(*) FILTER (WHERE status='running') AS runningTasks, count(*) FILTER (WHERE status='queued') AS queuedTasks
+      FROM tasks WHERE project_id=? AND status IN ('running','queued')`, p.id)!;
     return { id: p.id, name: p.name, character_id: p.character_id, solo: !!p.solo, archived: !!p.archived, last: last ? { role: last.role, body: clip(last.body, 100), at: last.created_at } : null,
-      busy: !!this.p.engine.conversationRun(p.id), tasks: s.one<{ n: number }>(`SELECT count(*) n FROM tasks WHERE project_id=? AND status IN ('queued','running')`, p.id)!.n };
+      busy: !!this.p.engine.conversationRun(p.id), ...counts };
   }
 
   private define(): void {

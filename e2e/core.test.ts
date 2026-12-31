@@ -84,7 +84,8 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
   await online(false);
 
   await browser(f.home, hub.origin, async (b) => {
-    const path = `/p/${id}/tasks`;
+    const path = `/p/${id}/tasks`, card = `.projects a[href="/p/${id}"]`;
+    const counts = (text: string) => b.wait(`${el(`${card} small`)}?.textContent === ${JSON.stringify(text)}`, `프로젝트 목록: ${text}`);
     await b.open(path);
     await sendChat(b, 'Delegate fixture: queued');
     await b.text('.tasks', '대화로 맡긴 작업');
@@ -102,6 +103,8 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     await b.click(`${row(queued)} a`);
     await b.button('.panel button', '작업 보류');
     await b.text('.panel .lead', '보류');
+    await counts('대기 2');
+    assert.ok(await b.js(`!!${el(`${card} .dot.queued`)} && !${el(`${card} .dot.running`)}`));
 
     await hub.stop();
     await b.text('.offline', '연결이 끊겼습니다');
@@ -121,6 +124,7 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     assert.ok(!existsSync(join(f.gates, 'queued.started')));
     await b.text(row(held), '진행 중');
     await b.text(row(held), '격리 실행 기기');
+    await counts('진행 중 1 · 대기 1');
     await b.click(`${row(held)} a`);
     const hostMessage = (text: string) => hub.api('POST', '/control', { op: 'message send', params: { to: `task ${held}`, text } });
     await hostMessage('실행 중 참고 메시지');
