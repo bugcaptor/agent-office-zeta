@@ -2,6 +2,7 @@ import { api, attempt, Confirm, copy, Field, go, html, Icon, toast, useBusy, use
 import { DaemonUpdate } from '/daemon-update.js';
 import { FallbackSettings } from '/fallback.js';
 import { Lan } from '/lan.js';
+import { NotificationSettings } from '/notifications.js';
 import { WorktreePolicy } from '/worktree.js';
 
 const TAILSCALE = {
@@ -62,6 +63,7 @@ export function Settings({ state }) {
           ${link.error && html`<p class="bad-text">${link.error}</p>`}<${Confirm} label="연결 끊기" again="정말 끊기" onConfirm=${() => attempt(() => api('DELETE', '/link'))} />`
         : html`${link.error && html`<p class="bad-text">${link.error}</p>`}<p class="dim">이 컴퓨터를 다른 컴퓨터의 Zeta 화면에서 쓰려면 연결하세요. 허브는 이 컴퓨터의 폴더 등록과 작업 실행을 모두 할 수 있으므로 자기 컴퓨터에만 연결하세요.</p>
           ${linking ? html`<${LinkForm} onDone=${() => setLinking(false)} />` : html`<button onClick=${() => setLinking(true)}>허브에 연결</button>`}`}</section>
+      <section><h2>브라우저 알림</h2><${NotificationSettings} /></section>
       <section><h2>구독 사용량과 작업</h2><${Holding} /></section>
       <section><h2>대체 AI 서비스</h2><${FallbackSettings} state=${state} /></section>
       <section><h2>Git worktree</h2><${WorktreePolicy} /></section>
