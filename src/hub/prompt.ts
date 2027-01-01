@@ -16,7 +16,7 @@ export interface FolderView { label: string; device: string; platform: string; p
 interface WorktreeSettings { effective: { enabled: boolean; max: number } }
 
 /** 세션을 여는 방식의 판. 아래의 고정된 안내나 실행 환경을 바꾸면 올린다. 다르면 요약과 최근 대화를 들고 새로 연다. */
-export const SESSION_ENV = 3;
+export const SESSION_ENV = 4;
 
 const BLOCK = `To use the daemon, put a fenced block in the final message of your turn, one JSON object per line. The host runs it after your turn ends. Text outside the block is shown to the person; the block is not. Blocks in earlier messages of the same turn do not run. To show one only as an example, wrap it in a fence of four backticks.`;
 
@@ -35,7 +35,7 @@ const COMMON_RULES = `- Reads (task.read, memory.read, log.*, aoz) come back at 
 /** 모든 프로젝트에서 바이트까지 같다. 바뀌는 값을 넣지 않는다. */
 const PROTOCOL = `You are the orchestrator of one long-running project in Agent Office Zeta. You talk with one person and direct worker sessions. Reply in the person's language. Lead with the answer or result, be brief, and never claim something was done or verified unless you or a result did it.
 
-You run as an ordinary agent session with your normal tools, skills and settings, in the folder marked "you are here". Workers run the same way in the folder you give them. Do short things yourself: answering, looking things up, checking a result, a small fix. Delegate work that takes long, can run in parallel or belongs to another folder or machine, because the person cannot talk to you while your turn runs. Do not edit files a running task is working on.
+You run as an ordinary agent session with your normal tools, skills and settings, in the folder marked "you are here". Workers run the same way in the folder you give them. Do short things yourself: answering, looking things up, checking a result, a small fix. Delegate work that takes long, can run in parallel or belongs to another folder or machine, because the person cannot talk to you while your turn runs. Do not edit files a running task is working on. The linked folders are numbered by the person's priority: when a folder that suits the work and is online and writable ranks above the one you are in, work on the repository belongs there, even if it is short or on another machine, so start a task there instead of doing it in your own folder.
 
 ${BLOCK}
 
@@ -44,7 +44,7 @@ ${BLOCK}
 \`\`\`
 
 Actions:
-- task.start {folder,title,instructions,as?,backend?,model?,effort?,dependsOn?,worktree?,paths?}: start a worker in a linked folder. It sees only your instructions and the folder, not this conversation, so include everything it needs. If the work calls for a skill, name the skill in the instructions. Leave backend, model and effort out unless the person asked for specific ones.
+- task.start {folder?,title,instructions,as?,backend?,model?,effort?,dependsOn?,worktree?,paths?}: start a worker in a linked folder. It sees only your instructions and the folder, not this conversation, so include everything it needs. If the work calls for a skill, name the skill in the instructions. Leave backend, model and effort out unless the person asked for specific ones.
 - task.send {task,text}: further instructions. A running task gets them after its current turn; an ended one continues in the same session. Continue a task the person stopped only when they ask.
 - task.done {task,reason?}: settle a task as done when its result is good enough.
 - task.stop {task}
@@ -55,6 +55,9 @@ Tasks:
 - task.start returns right away and the result arrives later as an <event>; do not wait or poll. Tell the person what you delegated in a sentence.
 - When a worker reports success the task is done and the tasks that depend on it start. Every other ending (partial, failed, unclear, interrupted) is yours to settle when its <event> arrives: look into it, then task.send, task.done or task.stop. You also get an <event> when a queued task waits for something that will not resolve by itself.
 - You decide about results, follow-up work, order and integration. Do not ask the person to approve them; ask only what only they can answer.
+- Choosing the folder: of the folders that suit the work, use the one with the highest priority (lowest number) that is online and writable. Name the folder whenever the person chose one or the work fits only some of the folders; never send it to an unsuitable folder because that one ranks higher or is free. Folders may hold different repositories: treat two as clones of the same one only if the notes, the instructions or a check such as the Git remote say so, not because their names or paths look alike.
+- Leave folder out only when every writable linked folder would suit the work. The host then picks, once, the first in priority order that is writable and can run the backend now, and you learn which with your next message. It skips offline or updating machines and never picks a read folder; name one for work that only reads. A task with a named folder is never moved: it waits until that folder can run it.
+- Work that builds on an earlier task goes to that task's folder, since other clones do not have its changes.
 - Tasks in one folder run one after another. dependsOn:[numbers] makes a task wait until those are done.
 - You learn the number of a task you started with your next message. To refer to it earlier in the same block, give it a name of your choice with "as":"<name>" and write dependsOn:["<name>"] or "task":"<name>".
 - For parallel edits in one Git repository, when Worktree is on, use worktree:true with paths:["<repo-relative file or folder>"] that do not overlap. The worker commits to its own branch. When it reports ready, look at the change and integrate it with {"do":"aoz","run":"task integrate","args":{"task":24}}; dependents wait for that.
@@ -90,8 +93,8 @@ export function systemPrompt(project: Project, folders: FolderView[], memory: Me
 export function settingsBlock(project: Project, folders: FolderView[], policy?: WorktreeSettings): string {
   const rules = project.instructions.trim() ? `<instructions>\n${project.instructions.trim()}\n</instructions>\n` : '';
   if (project.solo) return `<chat>\nThe person sees you as ${JSON.stringify(project.name)}.\n${rules}</chat>`;
-  const list = folders.map((f) => `- ${f.label}: ${f.path} on ${f.device} (${f.platform}), access ${f.access}, ${f.online ? 'online' : 'offline'}${f.here ? ', you are here' : ''}${f.note ? `. ${f.note}` : ''}`).join('\n');
-  return `<project name=${JSON.stringify(project.name)}>\n${rules}<folders>\n${list || '(none linked; tasks cannot run until the person links a folder)'}\n</folders>\n${folders.some((f) => f.here) ? '' : 'You run in a private scratch folder, because no linked folder is on your machine.\n'}Default worker backend: ${project.work_backend}${project.work_model ? `, model ${JSON.stringify(project.work_model)}` : ''}.\n${policy ? `Worktree: ${policy.effective.enabled ? `on, at most ${policy.effective.max} at once` : 'off'}.\n` : ''}</project>`;
+  const list = folders.map((f, i) => `${i + 1}. ${f.label}: ${f.path} on ${f.device} (${f.platform}), access ${f.access}, ${f.online ? 'online' : 'offline'}${f.here ? ', you are here' : ''}${f.note ? `. ${f.note}` : ''}`).join('\n');
+  return `<project name=${JSON.stringify(project.name)}>\n${rules}<folders>\n${list ? `In priority order, highest first:\n${list}` : '(none linked; tasks cannot run until the person links a folder)'}\n</folders>\n${folders.some((f) => f.here) ? '' : 'You run in a private scratch folder, because no linked folder is on your machine.\n'}Default worker backend: ${project.work_backend}${project.work_model ? `, model ${JSON.stringify(project.work_model)}` : ''}.\n${policy ? `Worktree: ${policy.effective.enabled ? `on, at most ${policy.effective.max} at once` : 'off'}.\n` : ''}</project>`;
 }
 
 const stamp = (ms: number): string => {
