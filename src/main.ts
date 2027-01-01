@@ -108,7 +108,11 @@ async function runOp(name: string, args: string[]): Promise<void> {
   if (hub === null) throw new Error('이 컴퓨터는 다른 허브에 연결되어 있지 않습니다. --hub 없이 실행하세요.');
   const p: any = Object.fromEntries(Object.entries(given.values).map(([k, v]) => [k.replace(/-/g, '_'), v]));
   // 이름 없이 준 값은 아직 비어 있는 필수 인자부터 차례로 채운다.
-  const open = [...keys.filter((k) => spec[k].required), ...keys.filter((k) => !spec[k].required && spec[k].type !== 'boolean')].filter((k) => p[k] === undefined);
+  const unset = keys.filter((k) => p[k] === undefined && (spec[k].required || spec[k].type !== 'boolean'));
+  const required = unset.filter((k) => spec[k].required);
+  // 폴더까지 위치 인자로 주면 기존 'task start 프로젝트 폴더 지시' 순서를 지킨다.
+  const open = name === 'task start' && given.positionals.length > required.length
+    ? unset : [...required, ...unset.filter((k) => !spec[k].required)];
   if (given.positionals.length > open.length) throw new Error(`인자가 너무 많습니다. 띄어쓰기가 든 값은 따옴표로 묶으세요.\n\n${opHelp(name)}`);
   given.positionals.forEach((v, i) => { p[open[i]] = v; });
   for (const k of keys) {
