@@ -13,6 +13,7 @@ import { secretSource, setSecret } from '../api/secrets.ts';
 import { HealthMonitor, type HealthView } from './health.ts';
 import { LoadMeter } from './load.ts';
 import { DiskMeter } from './storage.ts';
+import { deliveryDir, Transfers, type Place } from './transfers.ts';
 import { defaultCheckout, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { sameWorkspace } from '../cli/workspace.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
@@ -24,13 +25,15 @@ export interface Folder extends FolderPermissions { id: string; name: string; pa
 /** detail: CLI는 버전, API는 키를 어디서 읽었는지 */
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null; image?: true }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
-export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1; update?: UpdateView; health?: HealthView;
+export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1;
+  /** 시안 파일을 허브와 조각으로 주고받는다 */
+  artifacts?: 1; update?: UpdateView; health?: HealthView;
   /** 업데이트하려고 새 일을 받지 않는 중. 허브는 알아들었다고 같은 값으로 답한다 */
   holding?: number }
 
 const ROOT = resolve(import.meta.dirname, '../..');
 type Sink = (runId: string, seq: number, event: RunEvent) => void;
-interface Run { backend: BackendId; abort: AbortController; events: RunEvent[]; stopped: boolean; ended: boolean; endedAt?: number }
+interface Run { backend: BackendId; abort: AbortController; events: RunEvent[]; stopped: boolean; ended: boolean; endedAt?: number; /** 이 실행의 확인용 폴더 */ scratch?: string }
 
 /** 이 컴퓨터에서 CLI를 실행하고 폴더 목록을 관리한다. 허브가 이 컴퓨터든 다른 컴퓨터든 같다. */
 export class Device {
@@ -45,6 +48,7 @@ export class Device {
   private backends: BackendInfo[] = [];
   private runs = new Map<string, Run>();
   private worktrees = new DeviceWorktrees(dataDir);
+  private transfers = new Transfers();
   private integrations = new Map<string, { folder: string; head: string; result: Promise<WorktreeResult> }>();
   private models = new Map<BackendId, { at: number; list: WorkModel[] }>();
   private piWindows = new Map<string, number>();
@@ -71,7 +75,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, update: publicUpdate(this.updates?.view) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, artifacts: 1, update: publicUpdate(this.updates?.view) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
   }
 
   async detect(): Promise<void> {
@@ -110,6 +114,12 @@ export class Device {
         return this.worktrees.inspect(f.path, effectiveAccess(f.access) !== 'read');
       }
       case 'worktree.integrate': return this.integrateWorktree(p);
+      case 'artifact.send': return this.transfers.send(await this.place(p, true), p);
+      case 'artifact.read': return this.transfers.read(p.id, p.offset);
+      case 'artifact.receive': return this.transfers.receive(await this.place(p, false), p);
+      case 'artifact.write': return this.transfers.write(p.id, p.offset, p.data);
+      case 'artifact.finish': return this.transfers.finish(p.id);
+      case 'artifact.close': return this.transfers.close(p.id);
       case 'folders.add': return this.addFolder(p);
       case 'folders.update': return this.updateFolder(p);
       case 'folders.remove': return this.removeFolder(p.id);
@@ -150,6 +160,20 @@ export class Device {
     const result = this.worktrees.integrate(f.id, f.path, p.worktree, p.head, authorize).finally(() => this.integrations.delete(key));
     this.integrations.set(key, { folder: f.id, head: p.head, result });
     return result;
+  }
+
+  /** 세션이 시안을 꺼내거나 받을 수 있는 자리. 폴더의 지금 등록과 권한을 기준으로 하고, 옮기는 동안에도 다시 본다. */
+  private async place(p: { pid?: string; owner?: string; runId?: string; folderId?: string; worktree?: WorktreeSpec; scratch?: string }, files: boolean): Promise<Place> {
+    const delivery = deliveryDir(p.pid, p.owner), f = p.folderId === undefined ? null : this.folder(p.folderId), path = f?.path;
+    if (!f) return { extra: [join(dataDir(), 'chat', safeName(p.pid!)), delivery], check: () => {} };
+    const check = (): void => {
+      const now = this.folder(f.id);
+      if (now.path !== path || effectiveAccess(now.access) === 'read') throw new HttpError(403, '읽기 전용이거나 바뀐 폴더에서는 시안을 주고받을 수 없습니다');
+    };
+    check();
+    if (!p.worktree) return { folder: path, extra: [delivery], check };
+    const scratch = this.runs.get(p.runId ?? '')?.scratch ?? this.worktrees.scratch(p.scratch);
+    return { folder: files ? await this.worktrees.checkout(f.id, f.path, p.worktree) : undefined, extra: [delivery, ...(scratch ? [scratch] : [])], check };
   }
 
   addFolder(p: FolderPermissions & { path: string; name?: string }): Folder {
@@ -293,6 +317,7 @@ export class Device {
           };
           authorize();
           checkout = await this.worktrees.open(folderId, folder.path, worktree, authorize);
+          run.scratch = checkout.scratch;
           this.emit(spec.runId, run, { t: 'worktree', worktree: checkout.running });
           folder = { ...authorize(), path: checkout.path };
           if (!checkout.resumed && spec.session) spec = { ...spec, session: undefined };
@@ -466,10 +491,10 @@ export class Device {
 
   /** 돌고 있는 실행의 번호 */
   active(): string[] { return [...this.runs].filter(([, r]) => !r.ended).map(([k]) => k); }
-  busy(): boolean { return this.integrations.size > 0 || [...this.runs.values()].some((r) => !r.ended); }
+  busy(): boolean { return this.integrations.size > 0 || this.transfers.active || [...this.runs.values()].some((r) => !r.ended); }
   /** 허브가 아직 받았다고 하지 않은 결과가 있는지. 붙어 있는 허브가 1분 넘게 답하지 않으면 그 허브가 지운 실행이다. */
   undelivered(online: boolean): boolean { return [...this.runs.values()].some((r) => r.ended && (!online || Date.now() - r.endedAt! < 60_000)); }
-  stopAll(): void { for (const r of this.runs.values()) if (!r.ended) { r.stopped = true; r.abort.abort(); } }
+  stopAll(): void { this.transfers.closeAll(); for (const r of this.runs.values()) if (!r.ended) { r.stopped = true; r.abort.abort(); } }
 }
 
 /** pi의 모델 표에 적힌 크기. 예: 200K, 1.0M */
