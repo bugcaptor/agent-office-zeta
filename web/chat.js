@@ -7,6 +7,7 @@ import { LiveReply } from '/chat-live.js';
 import { ChatModel } from '/chat-model.js';
 import { useChatWindow } from '/chat-window.js';
 import { dailyCostText, localDay } from '/daily-cost.js';
+import { DictationButton, DictationPanel, useDictation } from '/dictation-ui.js';
 import { MediaScope } from '/media.js';
 import { MAX_MEDIA, MEDIA_ACCEPT } from '/media-source.js';
 import { TaskCheckout } from '/task-checkout.js';
@@ -144,8 +145,9 @@ export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {
 
 function Composer({ pid, running, offline, project, execution }) {
   const key = `draft:${pid}`, box = useRef(null), picker = useRef(null), composing = useRef(false);
-  const [text, set] = useState(''), [busy, setBusy] = useState(false);
-  useEffect(() => { set(localStorage.getItem(key) ?? ''); }, [pid]);
+  const [text, set] = useState(''), [busy, setBusy] = useState(false), dictation = useDictation(box);
+  // 화면에 나온 입력창은 이미 초안을 담고 있어야 바로 넣은 글이 초안을 덮지 않는다.
+  useLayoutEffect(() => { set(localStorage.getItem(key) ?? ''); }, [pid]);
   const resize = () => {
     const b = box.current, top = b.scrollTop;
     b.style.height = 'auto'; b.style.height = `${b.scrollHeight}px`;
@@ -166,7 +168,7 @@ function Composer({ pid, running, offline, project, execution }) {
   const usingMouse = () => matchMedia('(pointer: fine)').matches;
   const change = (v) => { set(v); try { v ? localStorage.setItem(key, v) : localStorage.removeItem(key); } catch { /* 저장 공간이 없어도 보낼 수는 있다 */ } };
   const send = async () => {
-    if (!text.trim() || busy || composing.current) return;
+    if (!text.trim() || busy || composing.current || dictation.active) return;
     setBusy(true);
     if (await attempt(() => api('POST', `/projects/${pid}/messages`, { text }))) change('');
     setBusy(false); if (usingMouse()) box.current?.focus();
@@ -183,11 +185,13 @@ function Composer({ pid, running, offline, project, execution }) {
   return html`<form class="composer" onSubmit=${(e) => { e.preventDefault(); send(); }}>
     ${offline && html`<p class="dim">대화를 맡은 기기가 꺼져 있습니다. 보낸 말은 다시 연결되면 전달됩니다.</p>`}
     <${ChatModel} project=${project} execution=${execution} />
+    <${DictationPanel} of=${dictation} />
     <div class="inputbox"><textarea ref=${box} rows="1" aria-label="메시지" placeholder="메시지 입력" value=${text} onInput=${(e) => change(e.target.value)}
       onCompositionStart=${() => { composing.current = true; }} onCompositionEnd=${() => { composing.current = false; }}
       onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.isComposing && e.keyCode !== 229 && usingMouse()) { e.preventDefault(); send(); } }} />
+      <${DictationButton} of=${dictation} disabled=${busy} />
       <button type="button" class="ghost" title="미디어 보내기" aria-label="미디어 보내기" disabled=${busy} onClick=${() => picker.current.click()}><${Icon} name="plus" /></button>
       <input type="file" hidden ref=${picker} accept=${MEDIA_ACCEPT} onChange=${sendFile} />
       ${running && html`<button type="button" class="ghost" aria-label="답변 멈추기" onClick=${() => attempt(() => api('POST', `/projects/${pid}/stop`))}><${Icon} name="stop" /></button>`}
-      <button class="primary round" aria-label="보내기" disabled=${!text.trim() || busy}><${Icon} name="send" /></button></div></form>`;
+      <button class="primary round" aria-label="보내기" title=${dictation.active ? '받아쓰기를 마친 뒤 보낼 수 있습니다' : undefined} disabled=${!text.trim() || busy || dictation.active}><${Icon} name="send" /></button></div></form>`;
 }
