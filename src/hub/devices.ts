@@ -13,6 +13,7 @@ const sanitizeInfo = (info: DeviceInfo): DeviceInfo => ({ ...info, update: publi
 /** 허브와 기기가 서로 다른 버전일 때 알아볼 수 있게 한다. */
 export const PROTOCOL = 1;
 const CALL_TIMEOUT = 30_000;
+const SILENT = '기기가 응답하지 않습니다';
 const HOLDING = '이 기기는 데몬을 업데이트하려고 새 일을 받지 않습니다. 잠시 뒤 다시 시도하세요';
 const STARTS = new Set(['run.start', 'worktree.integrate']);
 const PAIR_MS = 10 * 60_000;
@@ -78,8 +79,13 @@ export class Devices {
   async call(id: string, method: string, params: unknown): Promise<any> {
     if (id === this.local.id) {
       this.localCalls++;
-      try { return await this.local.call(method, params); }
-      finally { this.localCalls--; }
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const work = this.local.call(method, params);
+        // 시안의 조각은 네트워크 폴더처럼 멈출 수 있는 곳에서 읽는다. 원격 기기처럼 끊어야 업데이트를 막지 않는다.
+        if (method !== 'artifact.read' && method !== 'artifact.write') return await work;
+        return await Promise.race([work, new Promise((_, no) => { timer = setTimeout(() => no(new HttpError(504, SILENT)), CALL_TIMEOUT); })]);
+      } finally { clearTimeout(timer); this.localCalls--; }
     }
     const remote = this.remotes.get(id);
     if (!remote?.info) throw new HttpError(503, '기기가 연결되어 있지 않습니다');
@@ -101,7 +107,7 @@ export class Devices {
     }
     const n = this.nextCall++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { remote.calls.delete(n); reject(new HttpError(504, '기기가 응답하지 않습니다')); }, CALL_TIMEOUT);
+      const timer = setTimeout(() => { remote.calls.delete(n); reject(new HttpError(504, SILENT)); }, CALL_TIMEOUT);
       const done = <T>(fn: (v: T) => void) => (v: T): void => { clearTimeout(timer); fn(v); };
       remote.calls.set(n, { resolve: done(resolve), reject: done(reject) });
       remote.ws.send(JSON.stringify({ t: 'call', n, method, params }));

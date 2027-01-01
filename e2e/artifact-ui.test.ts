@@ -4,35 +4,16 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { crc32, deflateSync } from 'node:zlib';
 import { artifactPath, mediaPath, mediaSource, mimeOf } from '../web/media-source.js';
 import { chatMarkdown } from '../web/markdown-source.js';
 import { browser, el, type Browser } from './browser.ts';
 import { fixture } from './fixture.ts';
+import { png, wav, webm } from './fixture-artifact.ts';
 
 const timeout = 55_000, DAY = 86_400_000;
 const key = (n: number) => n.toString(16).padStart(32, '0');
 
-/** 한 가지 색의 진짜 PNG */
-function png(width: number, height: number, rgb: number[]): Buffer {
-  const chunk = (type: string, data: Buffer) => {
-    const body = Buffer.concat([Buffer.from(type), data]), out = Buffer.alloc(body.length + 8);
-    out.writeUInt32BE(data.length); body.copy(out, 4); out.writeUInt32BE(crc32(body), body.length + 4);
-    return out;
-  };
-  const head = Buffer.alloc(13);
-  head.writeUInt32BE(width); head.writeUInt32BE(height, 4); head.set([8, 2], 8);
-  const line = Buffer.from([0, ...Array.from({ length: width }, () => rgb).flat()]);
-  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: height }, () => line)))), chunk('IEND', Buffer.alloc(0))]);
-}
-function wav(): Buffer {
-  const out = Buffer.alloc(844);
-  out.write('RIFF'); out.writeUInt32LE(836, 4); out.write('WAVEfmt ', 8); out.writeUInt32LE(16, 16); out.writeUInt16LE(1, 20); out.writeUInt16LE(1, 22);
-  out.writeUInt32LE(8000, 24); out.writeUInt32LE(8000, 28); out.writeUInt16LE(1, 32); out.writeUInt16LE(8, 34); out.write('data', 36); out.writeUInt32LE(800, 40); out.fill(128, 44);
-  return out;
-}
 const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><script>parent.hacked = true</script><rect width="120" height="80" fill="teal"/></svg>');
-const webm = Buffer.from('GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAIoEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHYTbuMU6uEElTDZ1OsggE0TbuMU6uEHFO7a1OsggIS7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjMuMTYuMTAwV0GNTGF2ZjYzLjE2LjEwMESJiEB5AAAAAAAAFlSua9euAQAAAAAAAE7XgQFzxYgd8tIhy6x5/JyBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhAvrwgDgkLCBILqBEpqBAlWwhFW5gQFV7oEA7AEAAAAAAAACAAASVMNn/HNzoGPAgGfImkWjh0VOQ09ERVJEh41MYXZmNjMuMTYuMTAwc3PWY8CLY8WIHfLSIcusefxnyKFFo4dFTkNPREVSRIeUTGF2YzYzLjI0LjEwMCBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjQwMDAwMDAwMAAfQ7Z12OeBAKO8gQAAgNACAJ0BKiAAEgAARwiFhYiFhIgCAgJ1qgP4AgghKZ5w/vtol/89M15g/yc//bkf7cj/bkf/tsIAo5WBAMgAsQEAARAQABgAGFgv9AAIcAAcU7trkbuPs4EAt4r3gQHxggG18IED', 'base64');
 
 interface Item { key: string; name: string; mime: string; size: number; createdAt: number; expiresAt: number | null; pinned: boolean; url: string }
 /** 시안 저장소만 대역이고 화면, 대화 기록, 나머지 API는 진짜 허브의 것이다. */

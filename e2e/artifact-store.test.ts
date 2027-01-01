@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, get as request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { FileHandle } from 'node:fs/promises';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -142,6 +142,63 @@ test('동시에 올려도 한도를 넘지 않고, 받는 중인 파일은 정�
   const done = await slow;
   assert.equal((await keys(a))[0], done.key);
   assert.equal(a.settings().usedBytes, 5000);
+});
+
+test('보내던 쪽이 말없이 멈추면 실패로 끝내고 조각과 잡아 둔 자리를 돌려준다', { timeout: 20_000 }, async (t) => {
+  const p = place(t), a = new Artifacts(150);
+  await a.configure({ maxBytes: 3000, fileMaxBytes: 3000 });
+  const old = await add(a), data = png(2000), never = new Promise<never>(() => {});
+  let closed = 0;
+  const silent = (first: boolean): AsyncIterable<Uint8Array> => ({ [Symbol.asyncIterator]: () => {
+    let sent = !first;
+    return { next: () => sent ? never : (sent = true, Promise.resolve({ done: false, value: data.subarray(0, 1000) })), return: () => { closed++; return never; } };
+  } });
+  // 만들기 함수는 멈춘 채로는 닫으라는 말에도 답하지 않는다. 그래도 기다리지 않는다.
+  const stuck = async function* () { yield data.subarray(0, 1000); await never; };
+  for (const source of [silent(false), silent(true), stuck()]) {
+    await assert.rejects(a.put(pid, 'a.png', 2000, source), fails(504));
+    assert.equal(a.busy, false, '업데이트를 막지 않는다');
+    assert.deepEqual(p.files(p.data), [old.key]);
+  }
+  assert.equal(closed, 2);
+  // 느려도 이어서 오면 끊지 않는다.
+  const slow = await a.put(pid, 'b.png', 2000, (async function* () { for (let i = 0; i < 2000; i += 500) { await new Promise((ok) => setTimeout(ok, 60)); yield data.subarray(i, i + 500); } })());
+  assert.deepEqual(await keys(a), [slow.key, old.key], '돌려받은 자리에 다시 올린다');
+});
+
+test('자리를 비우며 올리다 실패하면 먼저 올린 시안을 잃지 않는다', { skip: (windows || process.getuid?.() === 0) && '폴더의 쓰기 권한으로 실패를 만든다' }, async (t) => {
+  const p = place(t), a = new Artifacts(), tmp = join(p.data, 'artifacts.json.tmp');
+  await a.configure({ maxBytes: 2000, fileMaxBytes: 2000 });
+  const old = [await add(a), await add(a, 1000, 'b.png', other)], [dir] = p.shelves(p.data), record = readFileSync(join(p.data, 'artifacts.json'), 'utf8');
+  const kept = async (b: Artifacts) => {
+    assert.deepEqual([await keys(b), await keys(b, other)], [[old[0].key], [old[1].key]]);
+    for (const [project, item] of [[pid, old[0]], [other, old[1]]] as const) assert.equal((await text((await b.open(project, item.key)).stream)).length > 0, true);
+    assert.equal(readFileSync(join(p.data, 'artifacts.json'), 'utf8'), record);
+  };
+  // 기록을 적지 못한다.
+  mkdirSync(tmp);
+  await assert.rejects(add(a, 2000), fails(503));
+  await kept(a); await kept(new Artifacts());
+  assert.deepEqual(p.files(p.data).sort(), old.map((x) => x.key).sort(), '새 파일은 남지 않는다');
+  rmSync(tmp, { recursive: true });
+  // 받은 파일의 이름을 바꾸지 못한다.
+  const data = png(2000);
+  await assert.rejects(a.put(pid, 'c.png', 2000, (async function* () { yield data.subarray(0, 1000); chmodSync(dir, 0o500); yield data.subarray(1000); })()), fails(503));
+  await kept(a);
+  chmodSync(dir, 0o700);
+  await a.sweep();
+  assert.deepEqual(p.files(p.data).sort(), old.map((x) => x.key).sort(), '남은 조각은 다음 정리 때 치운다');
+
+  // 기록에서 뺀 뒤 지우지 못한 파일은 그 위치를 잊지 않고 다시 지운다.
+  await a.configure({ root: p.drive });
+  chmodSync(dir, 0o500);
+  const next = await add(a, 2000);
+  await assert.rejects(a.open(other, old[1].key), fails(410));
+  await a.sweep();
+  assert.equal(p.files(p.data).length, 2);
+  chmodSync(dir, 0o700);
+  await new Artifacts().sweep();
+  assert.deepEqual([p.shelves(p.data), p.files(p.drive)], [[], [next.key]]);
 });
 
 test('프로젝트를 지우면 시안과 받던 전송을 함께 버린다', async (t) => {

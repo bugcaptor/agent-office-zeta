@@ -2,7 +2,8 @@ import { constants, createReadStream, readFileSync, renameSync, writeFileSync, t
 import { lstat, mkdir, open, readdir, realpath, rename, rmdir, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { mediaKey, mimeOf, projectKey, safeName } from '../../web/media-source.js';
+import { mimeOf, projectKey, safeName } from '../../web/media-source.js';
+import { count, folderName, MARKER, MAX_DAYS, parseRecord, RECORD, type Item, type Shelf, type State } from '../artifact-record.ts';
 import { dataDir, errorText, HttpError, log } from '../util.ts';
 import { matchesMedia, mediaName } from './chat-media.ts';
 
@@ -11,21 +12,15 @@ export interface Artifact { key: string; name: string; mime: string; size: numbe
 export interface ArtifactPolicy { root: string; maxBytes: number; fileMaxBytes: number; days: number }
 export interface ArtifactSettings extends ArtifactPolicy { usedBytes: number }
 
-/** since: 보존 기간을 세기 시작한 때. 올린 때나 고정을 푼 때다. */
-interface Item { key: string; pid: string; name: string; size: number; createdAt: number; since: number; pinned: boolean; store: string }
-/** 파일을 두는 전용 폴더. 저장 위치를 바꿔도 먼저 올린 시안은 제자리에 있으므로 여럿일 수 있다. root가 비면 데이터 폴더 */
-interface Shelf { id: string; root: string }
-interface State { policy: Omit<ArtifactPolicy, 'root'>; active: string | null; shelves: Shelf[]; items: Item[]; gone: [key: string, pid: string][] }
 interface Upload { key: string; pid: string; size: number; store: string; dead: boolean }
 
 const DAY = 24 * 3_600_000;
 const DEFAULTS = { maxBytes: 20_000_000_000, fileMaxBytes: 500_000_000, days: 30 };
-const MAX_DAYS = 36_500;
 /** 지운 시안을 '없음'이 아니라 '만료'로 답하려고 기억하는 수 */
 const GONE = 2_000;
-const MARKER = '.aoz-artifacts.json';
 const PART = '.part';
-const shelfId = /^[0-9a-f]{24}$/;
+/** 보내는 쪽이 이만큼 조용하면 끊긴 것으로 본다. 원격 기기의 호출 제한(30초)보다 길다. */
+const IDLE_MS = 60_000;
 /** 이 저장소가 만든 이름만 지운다. */
 const ours = /^[0-9a-f]{32}(?:\.part)?$/;
 const NOFOLLOW = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
@@ -42,23 +37,24 @@ const missing = (): HttpError => new HttpError(404, '시안이 없습니다');
 const expired = (): HttpError => new HttpError(410, '보존 기간이 지났거나 용량을 비우려고 정리한 시안입니다');
 const away = (): HttpError => new HttpError(503, '시안 저장 위치를 찾을 수 없습니다. 드라이브를 연결하거나, 설정에서 기본 위치로 바꾼 뒤 저장할 폴더를 다시 고르세요');
 const full = (): HttpError => new HttpError(507, '시안 저장 공간이 모자랍니다. 고정을 풀거나 전체 용량을 늘리세요');
-const count = (v: unknown, max = Number.MAX_SAFE_INTEGER): v is number => Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= max;
-const folderName = (id: string): string => `aoz-artifacts-${id}`;
 const inside = (parent: string, child: string): boolean => { const r = relative(parent, child); return !r || (!isAbsolute(r) && r !== '..' && !r.startsWith(`..${sep}`)); };
 const clock = (s: State, i: Item): number => i.since + s.policy.days * DAY;
 const over = (s: State, i: Item, now = Date.now()): boolean => !i.pinned && clock(s, i) <= now;
 const oldest = (a: Item, b: Item): number => a.since - b.since || a.createdAt - b.createdAt;
 
-/** 지우거나 덮어쓸 근거가 되는 기록이므로 조금이라도 어긋나면 쓰지 않는다. */
-function parse(text: string): State {
-  const s = JSON.parse(text) as State, p = s?.policy;
-  const ids = new Set(Array.isArray(s?.shelves) ? s.shelves.map((x) => x?.id) : []);
-  const ok = count(p?.maxBytes) && count(p?.fileMaxBytes) && count(p?.days, MAX_DAYS) && Array.isArray(s.shelves) && Array.isArray(s.items) && Array.isArray(s.gone)
-    && s.shelves.every((x) => shelfId.test(x?.id) && typeof x.root === 'string' && (!x.root || isAbsolute(x.root))) && (s.active === null || ids.has(s.active))
-    && s.items.every((i) => mediaKey.test(i?.key) && projectKey.test(i.pid) && typeof i.name === 'string' && safeName(i.name) && count(i.size) && count(i.createdAt) && count(i.since) && typeof i.pinned === 'boolean' && ids.has(i.store))
-    && s.gone.every((g) => Array.isArray(g));
-  if (!ok) throw new Error('형식이 맞지 않습니다');
-  return s;
+/** source를 하나씩 받는다. 답이 없으면 기다리던 것을 버리고 실패한다. 멈춘 source는 닫으라는 말에도 답하지 않으므로 닫기를 기다리지 않는다. */
+async function* lively(source: AsyncIterable<Uint8Array>, ms: number): AsyncGenerator<Uint8Array> {
+  const it = source[Symbol.asyncIterator]();
+  let ended = false;
+  try {
+    for (;;) {
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<never>((_, no) => { timer = setTimeout(() => no(new HttpError(504, '시안을 보내던 기기가 응답하지 않습니다')), ms); });
+      const next = await Promise.race([it.next(), late]).finally(() => clearTimeout(timer));
+      if (next.done) { ended = true; return; }
+      yield next.value;
+    }
+  } finally { if (!ended) void Promise.resolve(it.return?.()).catch(() => {}); }
 }
 
 export class Artifacts {
@@ -67,6 +63,8 @@ export class Artifacts {
   private turn: Promise<unknown> = Promise.resolve();
   private exists: (pid: string) => boolean = () => true;
   private changed: (pid: string) => void = () => {};
+  private idle: number;
+  constructor(idle = IDLE_MS) { this.idle = idle; }
 
   /** exists: 프로젝트가 아직 있는지. changed: 시안 목록이 바뀌었음을 알린다. */
   watch(exists: (pid: string) => boolean, changed: (pid: string) => void): void { this.exists = exists; this.changed = changed; }
@@ -74,7 +72,7 @@ export class Artifacts {
 
   // ── 기록
 
-  private file(): string { return join(dataDir(), 'artifacts.json'); }
+  private file(): string { return join(dataDir(), RECORD); }
   private load(): State {
     if (this.state) return this.state;
     let text: string;
@@ -83,7 +81,7 @@ export class Artifacts {
       if (code(e) !== 'ENOENT') throw new HttpError(503, '시안 기록을 읽을 수 없습니다');
       return this.state = { policy: { ...DEFAULTS }, active: null, shelves: [], items: [], gone: [] };
     }
-    try { return this.state = parse(text); }
+    try { return this.state = parseRecord(text); }
     catch (e) { log('시안 기록을 읽지 못했습니다:', errorText(e)); throw new HttpError(503, '시안 기록이 손상되어 읽을 수 없습니다. 허브의 데이터 폴더에 있는 artifacts.json을 확인하세요'); }
   }
   /** 디스크에 적힌 뒤에만 메모리를 바꾼다. */
@@ -164,36 +162,34 @@ export class Artifacts {
   /** 한도에 세는 크기. 기간이 지났거나 프로젝트가 없어졌는데 드라이브가 빠져 못 지운 시안은 세지 않는다. */
   private used(): number { const s = this.load(), now = Date.now(); return s.items.reduce((n, i) => n + (over(s, i, now) || !this.exists(i.pid) ? 0 : i.size), 0); }
 
-  /** size만큼 더 넣을 자리를 오래된 미고정 시안부터 비운다. 다 비워도 모자라면 하나도 지우지 않고 false를 준다. */
-  private async room(size: number): Promise<boolean> {
-    await this.remove(this.load().items.filter((i) => over(this.load(), i)));
-    const s = this.load(), need = this.used() + size - s.policy.maxBytes;
-    if (need <= 0) return true;
+  /** size만큼 더 넣으려면 비워야 할 것을 오래된 미고정 시안부터 고른다. 지우지는 않는다. 다 비워도 모자라면 null. */
+  private async room(size: number): Promise<Item[] | null> {
+    const s = this.load(), need = this.used() + size - s.policy.maxBytes, out: Item[] = [];
+    if (need <= 0) return out;
     const reach = new Set<string>();
     for (const shelf of s.shelves) if (await this.folder(shelf).then(() => true, () => false)) reach.add(shelf.id);
-    const out: Item[] = [];
     let freed = 0;
     for (const i of s.items.filter((x) => !x.pinned && reach.has(x.store) && !over(s, x)).sort(oldest)) { if (freed >= need) break; out.push(i); freed += i.size; }
-    if (freed < need && size) return false;
-    await this.remove(out);
-    return this.used() + size <= s.policy.maxBytes;
+    return freed < need && size ? null : out;
   }
 
   /** 기간과 용량에 따라 지우고, 기록과 폴더의 어긋남을 맞추고, 비어 있는 옛 위치를 치운다. */
   sweep(): Promise<void> { return this.lock(() => this.clean()); }
   private async clean(): Promise<void> {
     await this.remove(this.load().items.filter((i) => !this.exists(i.pid)), false);
+    const stuck = new Set<string>();
     for (const shelf of this.load().shelves) {
       let dir: string, names: string[];
       try { dir = await this.folder(shelf); names = await readdir(dir); } catch { continue; }
       const s = this.load(), here = new Set(names), known = new Set(s.items.filter((i) => i.store === shelf.id).map((i) => i.key));
       for (const u of this.uploads) known.add(u.key + PART);
       this.drop(new Set(s.items.filter((i) => i.store === shelf.id && !here.has(i.key))));
-      // 받다가 꺼졌거나, 옮긴 뒤 기록하기 전에 꺼진 파일
-      for (const n of names) if (ours.test(n) && !known.has(n)) try { const p = join(dir, n); if ((await lstat(p)).isFile()) await unlink(p); } catch { /* 다음에 다시 본다 */ }
+      // 받다가 꺼졌거나, 옮긴 뒤 기록하기 전에 꺼졌거나, 기록에서 뺀 뒤 지우지 못한 파일
+      for (const n of names) if (ours.test(n) && !known.has(n)) try { const p = join(dir, n); if ((await lstat(p)).isFile()) await unlink(p); } catch { stuck.add(shelf.id); /* 다음에 다시 본다 */ }
     }
-    await this.room(0);
-    const s = this.load(), keep = new Set([s.active, ...s.items.map((i) => i.store), ...[...this.uploads].map((u) => u.store)]), empty = s.shelves.filter((x) => !keep.has(x.id));
+    await this.remove(this.load().items.filter((i) => over(this.load(), i)));
+    await this.remove((await this.room(0))!);
+    const s = this.load(), keep = new Set([s.active, ...stuck, ...s.items.map((i) => i.store), ...[...this.uploads].map((u) => u.store)]), empty = s.shelves.filter((x) => !keep.has(x.id));
     if (!empty.length) return;
     this.save({ shelves: s.shelves.filter((x) => keep.has(x.id)) });
     for (const x of empty) await this.folder(x).then((dir) => this.unmake(dir), () => {});
@@ -288,10 +284,10 @@ export class Artifacts {
       return { up, tmp };
     });
     try {
-      const body = async function* (): AsyncGenerator<Buffer> {
+      const idle = this.idle, body = async function* (): AsyncGenerator<Buffer> {
         let got = 0, head: Buffer | null = Buffer.alloc(0);
         const check = (): void => { if (!matchesMedia(head!.subarray(0, 4096), mime)) throw new HttpError(415, '파일의 내용이 확장자와 맞지 않습니다'); head = null; };
-        for await (const c of source) {
+        for await (const c of lively(source, idle)) {
           if (up.dead) throw missing();
           const b = Buffer.from(c.buffer, c.byteOffset, c.byteLength);
           if ((got += b.length) > size) throw new HttpError(400, '알린 크기보다 많은 내용이 왔습니다');
@@ -311,11 +307,19 @@ export class Artifacts {
         fits();
         const dir = await this.folder(this.at(this.load(), up.store)), part = join(dir, up.key + PART), dest = join(dir, up.key), info = await lstat(part);
         if (!info.isFile() || info.size !== size) throw new HttpError(500, '받은 시안이 온전하지 않습니다');
-        if (!await this.room(size)) throw full();
+        await this.remove(this.load().items.filter((i) => over(this.load(), i)));
+        const out = await this.room(size);
+        if (!out) throw full();
         const now = Date.now(), item: Item = { key: up.key, pid, name: file, size, createdAt: now, since: now, pinned: false, store: up.store };
+        // 새 시안을 자리에 놓고, 비울 시안을 뺀 기록과 함께 한 번에 적은 뒤에야 지운다. 도중에 실패하거나 꺼져도 먼저 올린 시안은 남는다.
         await rename(part, dest);
-        try { const s = this.load(); return this.view(this.save({ items: [...s.items, item] }), item); }
+        let s = this.load();
+        try { s = this.save({ items: [...s.items.filter((i) => !out.includes(i)), item], gone: [...s.gone, ...out.map((i): [string, string] => [i.key, i.pid])] }); }
         catch (e) { await unlink(dest).catch(() => {}); throw e; }
+        for (const i of out) try { await unlink(join(await this.folder(this.at(s, i.store)), i.key)); }
+        catch (e) { if (code(e) !== 'ENOENT') log('비운 시안의 파일을 지우지 못했습니다. 다음 정리 때 다시 지웁니다:', code(e) ?? ''); }
+        for (const other of new Set(out.map((i) => i.pid))) if (other !== pid) this.changed(other);
+        return this.view(s, item);
       });
       this.changed(pid);
       return view;

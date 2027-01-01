@@ -1,73 +1,17 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { promisify } from 'node:util';
-import { eventually, fixture, pretend, project, root, type Daemon } from './fixture.ts';
+import { eventually, fixture, pretend, project, root } from './fixture.ts';
+import { get, PNG, put, setup, SVG, view } from './fixture-artifact.ts';
 import { useTool } from '../src/api/tools.ts';
+import type { Device } from '../src/device/device.ts';
+import { Devices } from '../src/hub/devices.ts';
+import type { Store } from '../src/hub/store.ts';
 import { CHUNK, deliveryDir, KEEP_DAYS, Transfers, type Place } from '../src/device/transfers.ts';
 
 const timeout = 90_000, windows = process.platform === 'win32';
-const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
-const SVG = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>\n';
-
-/**
- * 정해 준 차례대로 일하는 작업자. 한 턴에 한 걸음씩, 파일을 만들고 셸 명령을 돌린 뒤 정해 준 블록이나 보고로 끝낸다.
- * {path}, {id}, {markdown}은 바로 앞의 결과에서, {verify}는 기기가 알려 준 확인용 폴더에서 채운다.
- */
-const WORKER = `
-const { execFileSync } = require('node:child_process');
-const { copyFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
-const { join } = require('node:path');
-(async () => {
-  const args = process.argv.slice(2), gates = process.env.AOZ_FIXTURE_GATES, flag = (n) => args.includes(n) ? args[args.indexOf(n) + 1] : undefined;
-  if (args.includes('--version')) return console.log('9.9.9');
-  if (args[0] === 'auth') return console.log('{"loggedIn":true}');
-  let prompt = '';
-  for await (const c of process.stdin.setEncoding('utf8')) prompt += c;
-  const session = flag('--resume') ?? flag('--session-id'), emit = (e) => console.log(JSON.stringify(e));
-  emit({ type: 'system', subtype: 'init', session_id: session, model: 'claude-haiku-5-5', permissionMode: 'auto', cwd: process.cwd() });
-  const finish = (result) => emit({ type: 'result', subtype: 'success', session_id: session, result });
-  const fence = (list) => '\\n\\n\`\`\`aoz\\n' + list.map((a) => JSON.stringify(a)).join('\\n') + '\\n\`\`\`';
-  if (!/^End your final message with a fenced aoz block/m.test(prompt)) {
-    const shown = /!\\[[^\\]]*\\]\\(<[^>]+>\\)/.exec(prompt.slice(prompt.lastIndexOf('<event>')));
-    writeFileSync(join(gates, 'lead.txt'), prompt);
-    return finish(shown ? '시안을 받았습니다.\\n\\n' + shown[0] : '확인했습니다.');
-  }
-  const file = join(gates, session + '.json'), told = /^PROGRAM (.+)$/m.exec(prompt);
-  const state = existsSync(file) ? JSON.parse(readFileSync(file)) : { at: 0, ...JSON.parse(told[1]) };
-  const step = state.steps[state.at++], last = (k) => [...prompt.matchAll(new RegExp('"' + k + '":("(?:[^"\\\\\\\\]|\\\\\\\\.)*")', 'g'))].map((m) => JSON.parse(m[1])).at(-1);
-  const known = { verify: /OUTSIDE the task checkout: ("[^\\n]*?")\\. Use/.exec(prompt)?.[1], path: last('path'), id: last('id'), markdown: last('markdown') };
-  if (known.verify) known.verify = JSON.parse(known.verify);
-  const fill = (v) => typeof v === 'string' ? v.replace(/\\{(verify|path|id|markdown)\\}/g, (_, k) => known[k]) : Array.isArray(v) ? v.map(fill) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fill(x)])) : v;
-  writeFileSync(join(gates, state.name + '-' + state.at + '.txt'), prompt);
-  writeFileSync(file, JSON.stringify(state));
-  for (const [from, to] of fill(step.copy ?? [])) copyFileSync(from, to);
-  for (const [to, text] of fill(step.write ?? [])) writeFileSync(to, text);
-  for (const [cmd, ...rest] of fill(step.run ?? [])) writeFileSync(join(gates, state.name + '-run.txt'), execFileSync(cmd === 'node' ? process.execPath : cmd, rest, { encoding: 'utf8' }));
-  finish('걸음 ' + state.at + ' ' + (fill(step.say) ?? '') + fence(fill(step.block ?? [{ do: 'task.result', status: 'success' }])));
-})().catch((e) => { console.error(e); process.exitCode = 1; });
-`;
-
-interface Step { copy?: [string, string][]; write?: [string, string][]; run?: string[][]; say?: string; block?: object[] }
-const put = (file: string, more = {}) => ({ do: 'aoz', run: 'artifact put', args: { file, ...more } });
-const get = (id: string) => ({ do: 'aoz', run: 'artifact get', args: { id } });
-
-function setup(t: TestContext) {
-  const f = fixture(t), script = join(f.home, 'worker.cjs');
-  writeFileSync(script, WORKER);
-  f.shim('claude', script);
-  const folder = (name: string): string => { const path = join(f.home, name); mkdirSync(path); return realpathSync(path); };
-  const task = async (hub: Daemon, pid: string, label: string, name: string, steps: Step[], more: object = {}): Promise<number> =>
-    (await hub.api('POST', `/projects/${pid}/tasks`, { folder: label, title: name, instructions: `PROGRAM ${JSON.stringify({ name, steps })}`, ...more })).id;
-  const settled = (hub: Daemon, id: number) => eventually(async () => { const { task } = await hub.api('GET', `/tasks/${id}`); return ['done', 'blocked', 'failed', 'stopped'].includes(task.status) && task.goal?.reason !== '데몬 명령의 결과를 기다립니다' && task; }, `작업 ${id} 종료`, 30_000);
-  const said = (name: string, turn: number): string => readFileSync(join(f.gates, `${name}-${turn}.txt`), 'utf8');
-  const aoz = async (hub: Daemon, ...args: string[]): Promise<any> => JSON.parse((await promisify(execFile)(process.execPath, [join(root, 'bin/aoz.mjs'), ...args], { env: { ...f.env, AOZ_HOME: hub.data, AOZ_PORT: new URL(hub.origin).port } })).stdout);
-  return { f, folder, task, settled, said, aoz };
-}
-const view = (text: string): any => JSON.parse(/artifact (?:put|get)[^\n]* →\n(\{.*\})/.exec(text)![1]);
 
 test('로컬·원격 작업자가 시안을 등록하고 다른 기기에서 가져와 고치며, 총괄이 대화에 보인다', { timeout }, async (t) => {
   const { f, folder, task, settled, said, aoz } = setup(t), hub = await f.daemon('hub'), remote = await f.daemon('remote');
@@ -197,6 +141,9 @@ test('옛 버전, 잘못된 조각, 끊김과 중단은 이유를 알리고 반�
   assert.match(old.runs[1].prompt, /실행 기기의 AOZ를 업데이트하세요/);
   await old.nothing();
 
+  // 연결은 그대로인데 답하지 않는 기기. 호출 제한 시간이 걸리므로 끝에서 확인한다.
+  const mute = await scene('mute', { artifacts: 1 }, (m) => m.method === 'artifact.send' ? opened(3 * CHUNK) : m.method === 'artifact.read' ? null : { value: null });
+
   const short = await scene('short', { artifacts: 1 }, (m) => m.method === 'artifact.send' ? opened(5000) : m.method === 'artifact.read' ? { value: { data: PNG.toString('base64') } } : { value: null });
   await settled(hub, short.id);
   assert.match(short.runs[1].prompt, /조각의 크기가 맞지 않습니다/);
@@ -223,6 +170,25 @@ test('옛 버전, 잘못된 조각, 끊김과 중단은 이유를 알리고 반�
   assert.equal(reads, 1);
   await stop.nothing();
   assert.equal((await hub.api('GET', `/tasks/${stop.id}`)).task.status, 'stopped');
+
+  await eventually(() => mute.runs.length === 2, '무응답을 실패로 알림', 40_000);
+  assert.match(mute.runs[1].prompt, /artifact put mock\.png failed: 기기가 응답하지 않습니다/);
+  await eventually(() => mute.calls.includes('artifact.close'), '무응답 뒤 닫기');
+  await mute.nothing();
+  // 어느 실패도 조각을 남기지 않는다.
+  for (const dir of readdirSync(hub.data).filter((n) => n.startsWith('aoz-artifacts-'))) assert.deepEqual(readdirSync(join(hub.data, dir)), ['.aoz-artifacts.json']);
+});
+
+test('허브 자신의 파일 읽기가 멈춰도 실패로 끝내고 업데이트를 막지 않는다', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const local = { id: 'dev_local', call: () => new Promise(() => {}) } as unknown as Device, devices = new Devices({} as Store, local);
+  for (const method of ['artifact.read', 'artifact.write']) {
+    const call = assert.rejects(devices.call('dev_local', method, {}), /응답하지 않습니다/);
+    assert.equal(devices.inFlight(), true);
+    t.mock.timers.tick(30_000);
+    await call;
+    assert.equal(devices.inFlight(), false);
+  }
 });
 
 /** 이 프로세스에서 기기 쪽만 돌린다. 데이터 폴더와 시계는 끝나면 되돌린다. */

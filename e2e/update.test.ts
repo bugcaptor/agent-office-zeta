@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -86,6 +86,21 @@ test('등록한 데몬은 하던 일을 마치고 업데이트하며, 새 커밋
   assert.equal(await status(running), 'done');
   await eventually(async () => await status(queued) === 'done', '기다리던 작업을 새 데몬이 이음', 30_000);
 
+  // 시안은 업데이트에 실패하든 성공하든 복사하지 않고 제자리의 같은 파일로 남는다.
+  const drawn = await start('draw');
+  await eventually(async () => await status(drawn) === 'done', '시안 등록', 30_000);
+  const [art] = await api('GET', `/projects/${id}/artifacts`), shelf = readdirSync(data).find((n) => n.startsWith('aoz-artifacts-'))!, file = join(data, shelf, art.key), node = statSync(file).ino, drawing = readFileSync(file);
+  const whole = async (attempt: string) => {
+    assert.deepEqual(await api('GET', `/projects/${id}/artifacts`), [art]);
+    const got = await fetch(new URL(art.url, origin));
+    assert.ok(got.status === 200 && drawing.equals(Buffer.from(await got.arrayBuffer())));
+    if (base) return; // 이전 커밋의 시작 프로그램은 전처럼 모두 복사한다
+    assert.equal(statSync(file).ino, node);
+    const saved = join(once, 'backups', attempt);
+    assert.equal(JSON.parse(readFileSync(join(saved, 'snapshot.json'), 'utf8')).format, 2);
+    assert.deepEqual(readdirSync(join(saved, 'data', shelf)), ['.aoz-artifacts.json']);
+  };
+
   // 켜지지 않는 커밋은 이전 커밋과 데이터로 돌아간다.
   const main = join(tree, 'src/main.ts'), good = readFileSync(main, 'utf8');
   writeFileSync(main, `${good}\nthrow new Error('켜지지 않는 커밋');\n`);
@@ -94,6 +109,7 @@ test('등록한 데몬은 하던 일을 마치고 업데이트하며, 새 커밋
   assert.equal(broken.currentSha, second);
   await serving(second);
   assert.deepEqual(await names(), ['업데이트']);
+  await whole(broken.id!);
 
   // 업데이트 프로세스가 죽으면 새 배정을 멈춘 채 기다리다가, 복구 명령 뒤에 이어서 일한다.
   writeFileSync(main, good);
@@ -104,7 +120,9 @@ test('등록한 데몬은 하던 일을 마치고 업데이트하며, 새 커밋
   assert.equal(await status(waiting), 'queued');
   assert.equal(JSON.parse(aoz('update', 'once-recover', once)).phase, 'error');
   await eventually(async () => await status(waiting) === 'done', '복구한 뒤 이어서 일함', 30_000);
-  assert.equal((await settled((await update(third)).id)).phase, 'updated', log);
+  const last = await settled((await update(third)).id);
+  assert.equal(last.phase, 'updated', log);
   await serving(third);
+  await whole(last.id);
   assert.deepEqual(await names(), ['업데이트']);
 });

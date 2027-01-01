@@ -169,8 +169,8 @@ async function undo(root: string, config: Config, why: string): Promise<void> {
     try {
       lock = await lease(config);
       if (s.active) verifiedGitRelease(root, s.active);
-      restoreData(backup(root, a.id), config.data);
-      save(root, { ...s, attempt: null, result });
+      const lost = restoreData(backup(root, a.id), config.data);
+      save(root, { ...s, attempt: null, result: lost ? { ...result, detail: `${why} 백업한 뒤 없어진 시안 ${lost}개는 되돌리지 못했습니다.` } : result });
     } catch (e) {
       save(root, { ...s, attempt: { ...a, phase: 'rollback' }, result: { ...result, phase: 'error', detail: `${why} 복구 차단: ${diagnostic(e)}` } });
       throw e;

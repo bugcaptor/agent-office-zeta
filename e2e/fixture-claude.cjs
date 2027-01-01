@@ -74,6 +74,10 @@ async function main() {
   }
   mark(job, { cwd, runId: process.env.AOZ_RUN, session, resumed, prompt });
   if (job === 'hold' || job === 'worker-stop') await gate(job);
+  if (job === 'draw') {
+    writeFileSync('draw.png', Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(300_000, 7)]));
+    return report(execFileSync(process.execPath, [join(__dirname, '../bin/aoz.mjs'), 'artifact', 'put', './draw.png'], { encoding: 'utf8', timeout: 15_000 }));
+  }
   if (job === 'fail-release') return report('테스트 실패로 릴리스하지 못했습니다.', 'failed');
   if (job === 'partial-release') return report('준비만 끝냈고 검증을 실행하지 않았습니다.', 'partial');
   if (job === 'unclear') return finish('결과 블록 없이 끝난 보고');
