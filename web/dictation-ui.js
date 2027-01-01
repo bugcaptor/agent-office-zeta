@@ -1,9 +1,6 @@
-import { dictationIssue, startDictation } from '/dictation.js';
-import { html, Icon, useLayoutEffect, useRef, useRoute, useState } from '/lib.js';
-
-const NOTICED = 'aoz.dictation.noticed';
-let noticed = false;
-try { noticed = localStorage.getItem(NOTICED) === '1'; } catch { /* 저장 공간이 없으면 탭마다 한 번 안내한다 */ }
+import { browserDictationStatus, installBrowserDictation, startDictation } from '/dictation.js';
+import { html, Icon, useLayoutEffect, useNow, useRef, useRoute, useState } from '/lib.js';
+import { localDictationIssue, startLocalDictation } from '/local-dictation.js';
 
 // 조합 중인 입력칸에 글을 끼워 넣으면 한글 조합이 깨진다.
 let composing = null;
@@ -23,22 +20,36 @@ function insert(box, text) {
   box.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-const RUNNING = { starting: '마이크를 준비하는 중', listening: '듣는 중', stopping: '마무리하는 중', waiting: '입력 중인 글자를 마치면 넣습니다' };
+const LIMIT = 120; // 허브가 한 번에 받는 녹음의 길이(초)
+const RUNNING = { starting: '마이크를 준비하는 중', listening: '듣는 중', stopping: '마무리하는 중', processing: '허브에서 변환하는 중', waiting: '입력 중인 글자를 마치면 넣습니다' };
+const stateOf = (v) => (v.way === 'hub' && v.phase === 'listening' ? '녹음 중' : RUNNING[v.phase]);
+const UNKNOWN = '사용할 수 있는지 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.';
+const INSTALLING = { issue: '한국어 모델을 설치하는 중입니다.', canInstall: false, downloading: true };
+
+// 마이크는 하나다. 두 방식의 모듈은 서로를 모르므로 여기서 한 번에 하나만 시작한다.
+let owner = null;
+
+// 상자를 닫았다 열거나 다른 입력창에서 눌러도 설치는 한 번만 요청한다.
+let installing = null;
+const unknown = () => ({ issue: UNKNOWN, canInstall: false, downloading: false });
+const install = () => (installing ??= installBrowserDictation().catch(unknown).finally(() => { installing = null; }));
 
 /**
  * 입력칸 하나의 받아쓰기. 인식한 글은 따로 보여 주다가 끝날 때 확정된 것만 입력칸에 넣고, 보내지는 않는다.
  * `active`인 동안에는 전송을 막아야 한다. 입력칸을 그리는 컴포넌트에서 불러야 사라질 때도 그 초안에 남는다.
  */
 export function useDictation(box) {
-  const [view, show] = useState(null), live = useRef(null), mic = useRef(null), panel = useRef(null);
+  const [view, show] = useState(null), live = useRef(null), asking = useRef(null), mic = useRef(null), panel = useRef(null);
   const path = useRoute().join('/');
 
   /** 누른 버튼이 사라지거나 꺼져도 초점을 잃지 않게 한다. 터치에서는 키보드를 띄우지 않는다. */
   const refocus = () => {
     const at = document.activeElement, fine = matchMedia('(pointer: fine)').matches;
-    if (panel.current?.contains(at) || (fine && at === document.body)) (fine ? box : mic).current?.focus({ preventScroll: true });
+    if (panel.current?.contains(at) || at === mic.current || (fine && at === document.body)) (fine ? box : mic).current?.focus({ preventScroll: true });
   };
-  const close = (next = null) => { live.current = null; show(next); refocus(); };
+  const release = () => { if (owner === live.current) owner = null; live.current = asking.current = null; };
+  const close = (next = null) => { release(); show(next); refocus(); };
+  const step = (s, phase, more) => { if (live.current === s) { s.phase = phase; show((v) => ({ ...v, phase, ...more })); } };
   const message = (text, bad = false, lost = '') => ({ phase: 'message', text, bad, lost });
   /** 확정된 글을 넣고 남길 안내를 돌려준다. 확정되지 않은 말은 넣지 않고 안내에 보여 준다. */
   const settle = (s, text, bad) => {
@@ -49,34 +60,56 @@ export function useDictation(box) {
   const end = (s, error) => {
     if (live.current !== s) return;
     s.control = null;
+    if (owner === s) owner = null;
     if (s.final.trim() && composing === box.current) {
-      show((v) => ({ ...v, phase: 'waiting', interim: '' }));
+      step(s, 'waiting', { interim: '' });
       // 다음 글자의 조합이 바로 이어질 수 있으므로 한 박자 뒤에 다시 본다.
       box.current.addEventListener('compositionend', () => setTimeout(() => end(s, error)), { once: true });
     } else close(settle(s, error, true));
   };
-  const start = () => {
-    const issue = dictationIssue();
-    if (issue) return show(message(issue, true));
-    if (!noticed) return show({ phase: 'ask' });
-    const s = live.current = { final: '', interim: '', control: null };
-    show({ phase: 'starting', final: '', interim: '' });
-    const control = startDictation({
-      onStart: () => { if (live.current === s) show((v) => ({ ...v, phase: 'listening' })); },
+
+  /** 두 방식을 따로 확인해 먼저 답한 쪽부터 쓸 수 있게 한다. 상자를 닫거나 화면을 옮긴 뒤의 답은 버린다. */
+  const open = () => {
+    const put = asking.current = (more) => { if (asking.current === put) show((v) => ({ ...v, ...more })); };
+    show({ phase: 'choose', device: installing ? INSTALLING : undefined });
+    localDictationIssue().catch(() => UNKNOWN).then((hub) => put({ hub }));
+    (installing ?? browserDictationStatus().catch(unknown)).then((device) => put({ device }));
+  };
+  const recheck = () => {
+    const put = asking.current;
+    put({ device: undefined });
+    panel.current.focus({ preventScroll: true });
+    browserDictationStatus().catch(unknown).then((device) => put({ device }));
+  };
+  /** 브라우저는 누른 직후에만 설치를 허용하므로 맨 먼저 부른다. 끝나도 듣기를 시작하지 않는다. */
+  const setup = () => {
+    const done = install(), put = asking.current;
+    put({ device: INSTALLING });
+    panel.current.focus({ preventScroll: true }); // 누른 버튼은 사라진다.
+    done.then((device) => put({ device }));
+  };
+
+  /** 사용자가 고른 방식으로만 시작한다. 실패해도 다른 방식으로 바꾸지 않는다. */
+  const start = (way) => {
+    if (owner) return close(message('이미 다른 받아쓰기가 진행 중입니다. 먼저 끝낸 뒤 다시 시작하세요.', true));
+    asking.current = null;
+    const s = owner = live.current = { way, phase: 'starting', final: '', interim: '', control: null };
+    show({ phase: 'starting', way, final: '', interim: '' });
+    const control = (way === 'hub' ? startLocalDictation : startDictation)({
+      onStart: () => step(s, 'listening', { since: Date.now() }),
       onText: (final, interim) => { if (live.current === s) { Object.assign(s, { final, interim }); show((v) => ({ ...v, final, interim })); } },
+      onProcessing: () => { step(s, 'processing'); refocus(); }, // 120초가 되어 저절로 마칠 때도 온다.
       onEnd: (error) => end(s, error),
     });
-    if (live.current === s) s.control = control; // 시작하지 못하면 돌아오기 전에 끝날 수 있다.
-  };
-  const agree = () => {
-    noticed = true;
-    try { localStorage.setItem(NOTICED, '1'); } catch { /* 이 탭에서는 다시 묻지 않는다 */ }
-    close(); start();
+    if (live.current !== s) return; // 시작하지 못하면 돌아오기 전에 끝날 수 있다.
+    s.control = control;
+    if (panel.current?.contains(document.activeElement)) mic.current?.focus({ preventScroll: true }); // 한 번 더 누르면 마친다.
   };
   const finish = () => {
-    if (view?.phase !== 'listening') return;
-    show({ ...view, phase: 'stopping' }); refocus();
-    live.current.control.stop();
+    const s = live.current;
+    if (s?.phase !== 'listening') return;
+    step(s, 'stopping'); refocus();
+    s.control.stop();
   };
   const cancel = () => { live.current?.control?.abort(); close(); };
 
@@ -86,26 +119,53 @@ export function useDictation(box) {
       const s = live.current;
       if (!s) return;
       s.control?.abort();
-      live.current = null;
-      show(settle(s, '화면을 벗어나 받아쓰기를 멈췄습니다.'));
+      release();
+      show(settle(s, s.way !== 'hub' || s.phase === 'waiting' ? '화면을 벗어나 받아쓰기를 멈췄습니다.'
+        : s.phase === 'processing' ? '화면을 벗어나 허브의 변환을 취소했습니다.' : '화면을 벗어나 녹음을 버렸습니다. 허브로 보내지 않았습니다.'));
     };
     const hidden = () => { if (document.hidden) leave(); };
     document.addEventListener('visibilitychange', hidden);
     addEventListener('pagehide', leave);
-    return () => { document.removeEventListener('visibilitychange', hidden); removeEventListener('pagehide', leave); leave(); };
+    return () => { document.removeEventListener('visibilitychange', hidden); removeEventListener('pagehide', leave); leave(); asking.current = null; show((v) => (v?.phase === 'choose' ? null : v)); };
   }, [path]);
 
   const active = Boolean(view && RUNNING[view.phase]);
-  return { view, active, mic, panel, start, agree, finish, cancel };
+  return { view, active, mic, panel, open, recheck, setup, start, finish, cancel };
 }
 
 /** 듣는 중에 다시 누르면 마친다. */
 export function DictationButton({ of: d, disabled }) {
-  return html`<button type="button" class="ghost dictation-mic" ref=${d.mic} title=${d.active ? '받아쓰기 마치기' : '음성으로 입력'} aria-label="음성으로 입력" aria-pressed=${d.active}
-    disabled=${disabled && !d.active} onClick=${d.active ? d.finish : d.start}><${Icon} name="mic" /></button>`;
+  const choosing = d.view?.phase === 'choose';
+  return html`<button type="button" class="ghost dictation-mic" ref=${d.mic} title=${d.active ? '받아쓰기 마치기' : '음성으로 입력'} aria-label="음성으로 입력" aria-pressed=${d.active} aria-expanded=${Boolean(d.view)}
+    disabled=${disabled && !d.active} onClick=${d.active ? d.finish : choosing ? d.cancel : d.open}><${Icon} name="mic" /></button>`;
 }
 
-export function DictationPanel({ of: d }) {
+const clock = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+function Elapsed({ since }) {
+  const now = useNow(1000);
+  return html`<span class="dictation-time" role="timer">${clock(Math.min(LIMIT, Math.max(0, Math.floor((now - since) / 1000))))} / ${clock(LIMIT)}</span>`;
+}
+
+const Small = ({ label, primary, ...rest }) => html`<button type="button" class=${primary ? 'small primary' : 'small'} ...${rest}>${label}</button>`;
+
+/** 허브가 기본이고, 기기 내 인식은 사용자가 직접 고를 때만 쓴다. */
+function Ways({ of: d, disabled }) {
+  const { hub, device } = d.view;
+  return html`<ul class="dictation-ways">
+    <li><div><b>Office 허브에서 변환</b><small role="status">${hub === undefined ? '사용할 수 있는지 확인하는 중' : hub || `마치면 이 Office 허브로 음성을 보내 변환합니다. 그 전에는 보내지 않습니다. ${LIMIT}초가 되면 저절로 마칩니다.`}</small></div>
+      ${hub === '' && html`<${Small} key="hub" label="녹음 시작" primary disabled=${disabled} onClick=${() => d.start('hub')} />`}</li>
+    <li><div><b>이 기기에서 인식</b><small role="status">${!device ? '사용할 수 있는지 확인하는 중' : device.issue || '브라우저가 이 기기 안에서만 음성을 처리합니다.'}${device?.canInstall && !device.issue.includes('다운로드') && ' 누르면 브라우저가 모델을 다운로드할 수 있습니다.'}</small></div>
+      ${device?.issue === '' ? html`<${Small} key="device" label="듣기 시작" disabled=${disabled} onClick=${() => d.start('device')} />`
+      : device?.canInstall ? html`<${Small} key="install" label="한국어 모델 설치" onClick=${d.setup} />`
+      : device?.downloading && device !== INSTALLING && html`<${Small} key="recheck" label="다시 확인" onClick=${d.recheck} />`}</li></ul>`;
+}
+
+const NOTE = {
+  hub: '마치면 허브로 보내 변환합니다. 글은 변환이 끝난 뒤 입력창에 들어가고, 메시지로 자동 전송되지 않습니다.',
+  processing: '녹음은 끝났습니다. 변환한 글은 입력창에 넣습니다. 다른 탭이나 화면으로 옮기면 취소됩니다.',
+  device: '마치면 입력창에 넣습니다. 자동으로 보내지 않습니다.',
+};
+export function DictationPanel({ of: d, disabled }) {
   const { view } = d, heard = useRef(null), height = useRef(0);
   useLayoutEffect(() => {
     if (heard.current) heard.current.scrollTop = heard.current.scrollHeight;
@@ -115,12 +175,11 @@ export function DictationPanel({ of: d }) {
     height.current = now;
   }, [view]);
   if (!view) return null;
-  const { phase, final, interim } = view, button = (label, onClick, rest) => html`<button type="button" class="small" onClick=${onClick} ...${rest}>${label}</button>`;
-  return html`<section class="dictation" ref=${d.panel} aria-label="받아쓰기">
-    ${phase === 'ask' ? html`<p>받아쓰는 동안 브라우저가 음성을 외부 인식 서비스로 보낼 수 있습니다. 민감한 내용은 말하지 마세요. 이 안내는 처음 한 번만 나옵니다.</p>
-      <div class="buttons">${button('듣기 시작', d.agree, { class: 'small primary' })}${button('닫기', d.cancel)}</div>`
-    : phase === 'message' ? html`<div class="dictation-row"><p key=${view.text} role=${view.bad ? 'alert' : 'status'} class=${view.bad ? 'bad-text' : 'dim'}>${view.text}</p>${button('닫기', d.cancel)}</div>${view.lost && html`<p class="dictation-text"><span class="dim">확정되지 않은 말:</span> ${view.lost}</p>`}`
-    : html`<div class="dictation-row"><span class="dictation-state" role="status"><i class=${`dot ${phase === 'listening' ? 'running' : 'queued'}`} aria-hidden="true" />${RUNNING[phase]}</span>
-        <div class="buttons">${button('마치기', d.finish, { class: 'small primary', disabled: phase !== 'listening' })}${button('취소', d.cancel)}</div></div>
-      <p class="dictation-text" ref=${heard}>${final || interim ? html`${final}${final && interim && !/\s$/.test(final) && !/^\s/.test(interim) ? ' ' : ''}<span class="dim">${interim}</span>` : html`<span class="dim">마치면 입력창에 넣습니다. 자동으로 보내지 않습니다.</span>`}</p>`}</section>`;
+  const { phase, way, final, interim } = view, recording = way === 'hub' && phase === 'listening';
+  return html`<section class=${`dictation ${phase === 'choose' ? 'choose' : ''}`} ref=${d.panel} tabindex="-1" aria-label="받아쓰기">
+    ${phase === 'choose' ? html`<div class="dictation-row"><b>음성으로 입력</b><${Small} label="닫기" onClick=${d.cancel} /></div><${Ways} of=${d} disabled=${disabled} />`
+    : phase === 'message' ? html`<div class="dictation-row"><p key=${view.text} role=${view.bad ? 'alert' : 'status'} class=${view.bad ? 'bad-text' : 'dim'}>${view.text}</p><${Small} label="닫기" onClick=${d.cancel} /></div>${view.lost && html`<p class="dictation-text"><span class="dim">확정되지 않은 말:</span> ${view.lost}</p>`}`
+    : html`<div class="dictation-row"><span class="dictation-state"><i class=${`dot ${phase === 'listening' || phase === 'processing' ? 'running' : 'queued'}`} aria-hidden="true" /><span role="status">${stateOf(view)}</span>${recording && html` <${Elapsed} since=${view.since} />`}</span>
+        <div class="buttons">${phase !== 'processing' && html`<${Small} key="finish" label="마치기" primary disabled=${phase !== 'listening'} onClick=${d.finish} />`}<${Small} key="cancel" label="취소" onClick=${d.cancel} /></div></div>
+      <p class="dictation-text" ref=${heard}>${final || interim ? html`${final}${final && interim && !/\s$/.test(final) && !/^\s/.test(interim) ? ' ' : ''}<span class="dim">${interim}</span>` : html`<span class="dim">${NOTE[phase === 'processing' ? phase : way]}</span>`}</p>`}</section>`;
 }

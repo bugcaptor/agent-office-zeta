@@ -185,7 +185,7 @@ function Composer({ pid, running, offline, project, execution }) {
   return html`<form class="composer" onSubmit=${(e) => { e.preventDefault(); send(); }}>
     ${offline && html`<p class="dim">대화를 맡은 기기가 꺼져 있습니다. 보낸 말은 다시 연결되면 전달됩니다.</p>`}
     <${ChatModel} project=${project} execution=${execution} />
-    <${DictationPanel} of=${dictation} />
+    <${DictationPanel} of=${dictation} disabled=${busy} />
     <div class="inputbox"><textarea ref=${box} rows="1" aria-label="메시지" placeholder="메시지 입력" value=${text} onInput=${(e) => change(e.target.value)}
       onCompositionStart=${() => { composing.current = true; }} onCompositionEnd=${() => { composing.current = false; }}
       onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.isComposing && e.keyCode !== 229 && usingMouse()) { e.preventDefault(); send(); } }} />

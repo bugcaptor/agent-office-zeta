@@ -114,6 +114,10 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .composer > .dictation { margin-bottom: .4rem; }
 .dictation-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem .6rem; } .dictation-row > p { flex: 1 1 10rem; min-width: 0; }
 .dictation-state { font-weight: 600; } .dictation-row > .buttons { margin-inline-start: auto; }
+.dictation-time { margin-inline-start: .35rem; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--soft); }
+.dictation-ways { display: grid; } .dictation-ways li { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .75rem; padding-block: .5rem; border-top: 1px solid var(--line); } .dictation-ways li:last-child { padding-bottom: 0; }
+.dictation-ways li > div { flex: 1 1 11rem; min-width: 0; } .dictation-ways small { display: block; } .dictation-ways button { margin-inline-start: auto; }
+.composer > .dictation.choose { max-height: 45dvh; overflow-y: auto; overscroll-behavior: contain; }
 .dictation-text { max-height: min(6rem, 20dvh); overflow-y: auto; overscroll-behavior: contain; white-space: pre-wrap; } .dictation-text .dim { font-size: inherit; }
 @media (pointer: coarse) { .dictation button.small { min-height: 2.5rem; padding-inline: .9rem; } }
 
@@ -279,11 +283,15 @@ dialog { border: 0; padding: 0; background: none; color: inherit; width: min(34r
   .app { container: app / size; }
   .inputbox textarea { max-height: clamp(2.4rem, calc(var(--visible-height, 100dvh) / 3), 240px); }
   /* 받아쓰기 상자가 입력창을 화면 밖으로 밀지 않게 낮은 화면에서는 줄이고, 더 낮으면 한 줄에 놓는다. */
+  @container app (max-height: 40rem) {
+    /* 방식 고르기는 잠깐 보는 것이므로 대화 위에 겹친다. */
+    .composer:has(.choose) { position: relative; } .composer > .dictation.choose { position: absolute; z-index: 4; inset-inline: 1rem; bottom: calc(100% - 1.5rem); max-height: calc(100cqh - 11.5rem); box-shadow: 0 .2rem .8rem #0002; }
+  }
   @container app (max-height: 32rem) { .dictation p { max-height: 2.9rem; overflow-y: auto; } }
   @container app (max-height: 24rem) {
-    .composer .dictation { display: flex; align-items: center; } .composer .dictation > p { flex: 1; min-width: 0; }
+    .composer .dictation:not(.choose) { display: flex; align-items: center; } .composer .dictation > p { flex: 1; min-width: 0; }
     .composer .dictation-row:has(.dictation-state) { display: contents; } .composer .dictation-row > .buttons { order: 1; } .composer .dictation .buttons { flex-wrap: nowrap; flex: none; }
-    .composer:has(.dictation) .chat-model, .chat:has(.dictation) .gauge { display: none; }
+    .composer:has(.dictation:not(.choose)) .chat-model, .chat:has(.dictation:not(.choose)) .gauge { display: none; }
   }
   /* A landscape keyboard can leave less room than the normal strips and header need. */
   @container app (max-height: 240px) {

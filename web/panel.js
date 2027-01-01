@@ -110,7 +110,7 @@ function TaskView({ pid, id, state, tasks }) {
       ${!active && t.result && !log.some((l) => l.kind === 'text' && l.body.trim() === t.result.trim()) && html`<details data-row="result"><summary>작업 결과</summary><${Markdown} text=${t.result} /></details>`}
     <//>
     <form class="stack" data-row="reply" onSubmit=${send}><textarea ref=${box} rows="3" aria-label="이 작업에 이어서 지시" placeholder="이 작업에 이어서 지시" value=${text} onInput=${(e) => set(e.target.value)} />
-      <${DictationPanel} of=${dictation} />
+      <${DictationPanel} of=${dictation} disabled=${busy} />
       <div class="buttons"><button class="primary" title=${dictation.active ? '받아쓰기를 마친 뒤 지시할 수 있습니다' : undefined} disabled=${!text.trim() || busy || dictation.active || t.worktree?.status === 'integrating'}>${active ? '지시하기' : '이어서 지시'}</button>${(active || t.status === 'blocked') && t.worktree?.status !== 'integrating' && html`<button type="button" class="quiet" onClick=${() => attempt(() => api('POST', `/tasks/${id}/stop`))}>작업 중단</button>`}<${DictationButton} of=${dictation} disabled=${busy} /></div></form></div>`);
 }
 
