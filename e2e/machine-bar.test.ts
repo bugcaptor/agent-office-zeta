@@ -21,7 +21,7 @@ const control = `(() => {
     const res = await real(url, init);
     if (path !== '/api/state' || !res.ok) return res;
     const state = await res.json(), base = state.devices[0];
-    return Response.json({ ...state, setup: true, devices: window.__devices.map((d) => ({ ...base, id: d.name, online: true, version: state.version, ...d })) });
+    return Response.json({ ...state, setup: true, devices: window.__devices.map((d) => ({ ...base, platform: 'linux', id: d.name, online: true, version: state.version, ...d })) });
   };
   window.EventSource = class extends Source {
     set onmessage(f) {
@@ -77,6 +77,21 @@ test('상단 바는 경계값대로 숨기고 급한 지표와 기기를 왼쪽�
     await page.load({ 가: load(1, 1, [{ label: 'small', total, available }]) });
     await page.shows(['가', ...(text ? [`디스크 small ${text}`] : [])]);
   }
+
+  // macOS 기기의 디스크는 Finder처럼 십진으로 쓰고 같은 단위로 판정한다.
+  const D = 1e9, mac = { name: '가', platform: 'darwin' };
+  await page.devices(mac);
+  for (const [total, available, free, text] of [[494.38 * D, 156.81 * D, 40.25 * D, '68% 156GB 남음'], [494.38 * D, 40.25 * D, undefined, '91% 40GB 남음 위험'], [494.38 * D, 300 * D, 40 * D, null],
+    [16 * D, 10 * D, undefined, null], [16 * D, 10 * D - 1, undefined, '37% 9.9GB 남음 주의'], [5 * D, 3 * D, undefined, '40% 3.0GB 남음 주의'], [4000 * D, 2000 * D, undefined, '50% 2.0TB 남음'], [D, 0.9 * D, undefined, '10% 900MB 남음 위험'],
+    // 지울 수 있는 공간이 많아도 바로 쓸 수 있는 공간이 모자라면 알린다.
+    [500 * D, 300 * D, 10 * D - 1, '40% 300GB 남음 (바로 9.9GB) 주의'], [500 * D, 300 * D, 2.1 * D, '40% 300GB 남음 (바로 2.1GB) 위험'], [500 * D, 300 * D, 0, '40% 300GB 남음 (바로 0MB) 위험']] as const) {
+    await page.load({ 가: load(1, 1, [{ label: '시스템', total, available, free }]) });
+    await page.shows(['가', ...(text ? [`디스크 시스템 ${text}`] : [])]);
+  }
+  await page.load({ 가: load(1, 1, [{ label: '시스템', total: 494.38 * D, available: 156.81 * D, free: 40.25 * D }]) });
+  await page.shows(['가', '디스크 시스템 68% 156GB 남음']);
+  assert.match(await page.js<string>(`${el('.machines .run > a')}.title`), /디스크 시스템 68%, 156GB 남음, 바로 쓸 수 있는 공간 40GB$/m);
+  await page.devices('가');
 
   // 지표의 차례: 위험, 주의, 일반. 같은 위험도는 CPU, RAM, 받은 순서의 디스크이고 값의 크기로 바꾸지 않는다.
   const disks = [disk('/', 60), disk('/Volumes/ssd4tb/', 95), disk('C:\\', 80), disk('low', 20)];
@@ -267,9 +282,9 @@ test('실제 기기의 디스크와 진행 중인 작업 수가 load.get과 상�
       const [l, tip, row] = await page.js(`(() => { const a = [...document.querySelectorAll('.machines .run > a')].find(a => a.querySelector('b').textContent === ${JSON.stringify(name)}); return [window.__loads[${JSON.stringify(id)}], a.title, a.textContent.replace(/\\s+/g, ' ')]; })()`);
       const fs = statfsSync(process.platform === 'win32' ? `${process.env.SystemDrive}\\` : '/'), unit = (fs as any).frsize || fs.bsize, d = l.disks[0], percent = Math.floor(100 * (d.total - d.available) / d.total);
       assert.equal(d.total, fs.blocks * unit);
-      assert.ok(Math.abs(d.available - fs.bavail * unit) < 5 * G);
+      assert.ok(Math.abs((d.free ?? d.available) - fs.bavail * unit) < 5 * G);
       assert.ok(tip.includes(`\n디스크 ${d.label} ${percent}%, `), tip);
-      assert.equal(row.includes(`디스크 ${d.label}`), percent >= 50 || d.available < 10 * G, row);
+      assert.equal(row.includes(`디스크 ${d.label}`), percent >= 50 || (d.free ?? d.available) < 10 * (process.platform === 'darwin' ? 1e9 : G), row);
       return true;
     }, `${name}의 디스크`, 20_000);
 

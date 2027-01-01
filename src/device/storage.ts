@@ -7,8 +7,11 @@ import { promisify } from 'node:util';
 import { eachLine, which } from '../cli/process.ts';
 import { clip, dataDir } from '../util.ts';
 
-/** label: 경로가 아닌 볼륨 이름. total, available: 바이트. available은 사용자가 쓸 수 있는 여유 공간 */
-export interface Disk { label: string; total: number; available: number }
+/**
+ * label: 경로가 아닌 볼륨 이름. 크기는 바이트. available은 사용자가 쓸 수 있는 여유 공간이다.
+ * free는 macOS가 지워서 마련할 공간을 available에 넣었을 때만 있고, 지우지 않고 바로 쓸 수 있는 공간이다.
+ */
+export interface Disk { label: string; total: number; available: number; free?: number }
 /** key가 같으면 같은 공간을 나눠 쓰는 볼륨이다. at은 기기 밖으로 보내지 않는다. */
 export interface Volume { key: string; at: string; label: string }
 interface Mount { at: string; key: string; usable: boolean }
@@ -75,13 +78,13 @@ export function cleanDisks(list: unknown): Disk[] | undefined {
   if (!Array.isArray(list)) return undefined;
   const out: Disk[] = [], used = new Set<string>();
   for (const d of list.slice(0, 32)) {
-    const total = d?.total, available = d?.available;
+    const total = d?.total, available = d?.available, free = d?.free;
     if (typeof d?.label !== 'string' || !Number.isFinite(total) || !Number.isFinite(available) || total <= 0 || available < 0) continue;
     const name = clip(d.label.replace(/[\p{C}/\\]+/gu, ' ').trim(), 24) || '디스크';
     let label = name;
     for (let n = 2; used.has(label); n++) label = `${name} ${n}`;
     used.add(label);
-    out.push({ label, total, available: Math.min(total, available) });
+    out.push({ label, total, available: Math.min(total, available), ...(Number.isFinite(free) && free >= 0 && free < Math.min(total, available) && { free }) });
   }
   return out.length ? out : undefined;
 }
@@ -102,11 +105,19 @@ JSON.parse(process.argv[1]).forEach(async (at, i) => {
   } catch {}
 });`;
 
+/**
+ * macOS 시스템 볼륨의 사용 가능 용량. Finder처럼 필요할 때 지울 수 있는 공간(캐시, 로컬 스냅샷 등)을 더한 공식 값이다.
+ * statfs와 NSURLVolumeAvailableCapacityKey에는 이 공간이 없다. Finder에 묻지 않으므로 자동화 권한이 필요 없다.
+ */
+const IMPORTANT = `ObjC.import('Foundation');
+const value = Ref();
+$.NSURL.fileURLWithPath('/').getResourceValueForKeyError(value, $.NSURLVolumeAvailableCapacityForImportantUsageKey, null) ? ObjC.unwrap(value[0]) : ''`;
+
 const defaults = {
   platform: process.platform as string, system: process.platform === 'win32' ? process.env.SystemDrive || 'C:' : '/', home: homedir, data: dataDir,
   // 둘 다 커널이 가진 목록만 읽어 끊긴 디스크를 기다리지 않는다.
   mounts: async (): Promise<string> => (process.platform === 'win32' ? '' : process.platform === 'darwin' ? (await promisify(execFile)('/sbin/mount', { timeout: 2_500, maxBuffer: 8 << 20 })).stdout : await readFile('/proc/self/mountinfo', 'utf8')),
-  script: SCRIPT, now: Date.now, timeout: 2_500, wait: 1_000,
+  script: SCRIPT, important: ['/usr/bin/osascript', '-l', 'JavaScript', '-e', IMPORTANT], now: Date.now, timeout: 2_500, wait: 1_000,
 };
 
 /** 부를 때만 재고 45초 동안 다시 쓴다. 그 뒤에는 지난 값으로 바로 답하며 새로 잰다. 쓸 값이 없을 때만 1초까지 기다리고, 그래도 없으면 undefined를 준다. */
@@ -118,6 +129,7 @@ export class DiskMeter {
   private own: Promise<[string, string]> | null = null;
   /** 멈추라고 해도 아직 끝나지 않은 조회가 붙잡은 볼륨. 끝날 때까지 다시 묻지 않는다. */
   private stuck = new Set<string>();
+  private asking = false;
   constructor(folders: () => string[], options: Partial<typeof defaults> = {}) { this.folders = folders; this.o = { ...defaults, ...options }; }
 
   async get(): Promise<Disk[] | undefined> {
@@ -138,16 +150,30 @@ export class DiskMeter {
     const [home, data] = await (this.own ??= Promise.all([real(this.o.home()), real(this.o.data())]));
     const volumes = mainVolumes(this.o.platform, { system: this.o.system, home, data, folders }, await this.o.mounts()).filter((v) => !this.stuck.has(v.at));
     if (!volumes.length) return undefined;
-    const spaces = await this.probe(volumes.map((v) => v.at)), seen = new Set<string>();
-    return cleanDisks(volumes.flatMap(({ label, key }, i) => {
+    const mac = this.o.platform === 'darwin' && volumes.some((v) => v.at === '/');
+    const [spaces, important] = await Promise.all([this.probe(volumes.map((v) => v.at)), mac ? this.important().catch(() => null) : null]), seen = new Set<string>();
+    return cleanDisks(volumes.flatMap(({ label, key, at }, i) => {
       const s = spaces.get(i);
       if (!s) return [];
       // SUBST로 만든 드라이브는 원래 드라이브로 센다.
       const letter = s.real && /^([a-z]):/i.exec(s.real)?.[1].toUpperCase(), id = letter || key;
       if (seen.has(id)) return [];
       seen.add(id);
+      // 샌드박스 안이나 지원하지 않는 볼륨에서는 오류 없이 0이 나온다. 바로 쓸 수 있는 공간보다 작거나 전체보다 크면 믿지 않는다.
+      if (mac && at === '/' && important !== null && important > s.available && important <= s.total) return [{ label, total: s.total, available: important, free: s.available }];
       return [{ label: letter ? `${letter}:` : label, total: s.total, available: s.available }];
     }));
+  }
+
+  /** 오류나 시간 초과는 null. 멈추라고 해도 끝나지 않은 조회가 있으면 새로 띄우지 않는다. */
+  private important(): Promise<number | null> {
+    if (this.asking) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const [file, ...args] = this.o.important;
+      const child = execFile(file, args, { cwd: '/', env: {} }, (error, out) => { this.asking = false; clearTimeout(timer); resolve(!error && /^\d+$/.test(out.trim()) ? Number(out) : null); });
+      this.asking = true;
+      const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(null); }, this.o.timeout);
+    });
   }
 
   private probe(at: string[]): Promise<Map<number, Space>> {

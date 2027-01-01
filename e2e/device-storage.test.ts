@@ -39,13 +39,14 @@ test('이 컴퓨터의 디스크를 실제로 재고, 같은 볼륨은 한 번�
   assert.equal(new Set(labels(list)).size, list.length);
   assert.equal(list[0].label, windows ? process.env.SystemDrive!.toUpperCase() : '시스템');
   for (const d of list) {
-    assert.deepEqual(Object.keys(d), ['label', 'total', 'available']);
+    assert.deepEqual(Object.keys(d), ['label', 'total', 'available', ...(d.free === undefined ? [] : ['free'])]);
+    assert.ok(d.free === undefined || (process.platform === 'darwin' && d.label === '시스템' && d.free < d.available));
     assert.ok(d.total > 0 && d.available >= 0 && d.available <= d.total && !/[\\/]/.test(d.label), JSON.stringify(d));
   }
   // 이 저장소가 놓인 볼륨도 들어 있고 값이 운영체제와 맞는다.
   const fs = statfsSync(here), unit = (fs as any).frsize || fs.bsize, near = list.find((d) => d.total === fs.blocks * unit);
   assert.ok(near, '저장소가 놓인 볼륨');
-  assert.ok(Math.abs(near.available - fs.bavail * unit) < 2 ** 30 * 5);
+  assert.ok(Math.abs((near.free ?? near.available) - fs.bavail * unit) < 2 ** 30 * 5);
   const volume = /^\/Volumes\/([^/]+)/.exec(here)?.[1];
   if (volume) assert.equal(near.label, volume);
 });
@@ -66,6 +67,33 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
     '/Volumes/USB', '/Volumes/Installer/x', '/Volumes/share/y', '/Volumes/unplugged/z', '/Volumes/ssd4tb-2/w'] }, mounts);
   assert.deepEqual(volumes.map((v) => v.label.normalize('NFC')), ['시스템', 'ssd4tb', '작업 디스크 (새것)', 'USB']);
   assert.deepEqual(volumes.slice(0, 2).map((v) => v.at), ['/', '/Volumes/ssd4tb']);
+});
+
+test('macOS: 시스템 디스크만 지울 수 있는 공간까지 세고, 믿을 수 없는 답이면 statfs 값을 쓴다', { timeout }, async (t) => {
+  const mounts = async () => `/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)
+/dev/disk8s1 on /Volumes/work (apfs, local, nodev, nosuid, journaled)
+`;
+  let now = 1_000_000;
+  const make = (body: string, more: object = {}) => new DiskMeter(() => ['/Volumes/work/a'], { ...slow, platform: 'darwin', system: '/', home: () => '/System/Volumes/Data/me', data: () => '/', mounts, now: () => now,
+    script: fake('at.forEach((_, i) => say(i, null));'), important: [process.execPath, '-e', body], ...more });
+  const work = { label: 'work', total: 100, available: 40 }, plain = [{ label: '시스템', total: 100, available: 40 }, work], finder = [{ label: '시스템', total: 100, available: 70, free: 40 }, work];
+  assert.deepEqual(await make('console.log(70)').get(), finder);
+  // 샌드박스의 0, 바로 쓸 수 있는 공간보다 작은 값, 전체보다 큰 값, 숫자가 아닌 답, 값을 쓰고 실패한 것
+  for (const body of ['console.log(0)', 'console.log(39)', 'console.log(40)', 'console.log(101)', 'console.log(-70)', 'console.log("")', 'console.log("null")', 'console.log("70 GB")', 'console.log(70); process.exitCode = 1']) assert.deepEqual(await make(body).get(), plain, body);
+  assert.deepEqual(await make('', { important: ['/no/such/aoz-osascript'] }).get(), plain);
+  // macOS가 아니면 부르지 않는다.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aoz-disk-'))), mark = join(dir, 'asked');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ask = `require('node:fs').appendFileSync(${JSON.stringify(mark)}, 'x'); console.log(70)`;
+  assert.deepEqual(await make(ask, { platform: 'linux', mounts: async () => linux(['8:1', '/', 'ext4', '/dev/a'], ['8:2', '/Volumes/work', 'ext4', '/dev/b']) }).get(), plain);
+  assert.ok(!existsSync(mark));
+  // 답하지 않으면 시간 제한 뒤에 대체하고, 다음에 다시 물어 회복한다.
+  const from = Date.now(), slowly = make(`const fs = require('node:fs'); if (fs.existsSync(${JSON.stringify(mark)})) console.log(70); else { fs.writeFileSync(${JSON.stringify(mark)}, ''); setInterval(() => {}, 1000); }`, { timeout: 1_500 });
+  assert.deepEqual(await slowly.get(), plain);
+  assert.ok(Date.now() - from < 6_000, `${Date.now() - from}ms`);
+  now += 50_000;
+  await eventually(async () => { now += 50_000; return (await slowly.get())?.[0].free === 40; }, '회복');
 });
 
 test('Linux: bind 마운트와 하위 볼륨은 하나로 세고, 이름에 사용자 이름이나 폴더 이름을 쓰지 않는다', () => {
@@ -143,6 +171,9 @@ test('다른 기기가 보낸 디스크 값은 확인하고, 이상하면 CPU와
   assert.equal(publicLoad(null), null);
   for (const disks of ['x', {}, [], [null], [{ label: 'C:', total: 0, available: 0 }], [{ label: 'C:', total: 10, available: null }], [{ total: 10, available: 1 }]]) assert.deepEqual(publicLoad({ ...old, disks } as any), old);
   assert.deepEqual(cleanDisks([{ ...disk, path: '/home/me' }, disk, { ...disk, label: '/Users/me', available: 99 }]), [disk, { ...disk, label: 'C: 2' }, { label: 'Users me', total: 10, available: 10 }]);
+  // free는 남은 공간보다 작을 때만 뜻이 있다.
+  assert.deepEqual(cleanDisks([{ ...disk, free: 0 }]), [{ ...disk, free: 0 }]);
+  for (const free of [4, 9, -1, null, '1', NaN]) assert.deepEqual(cleanDisks([{ ...disk, free }]), [disk]);
   assert.ok(cleanDisks([{ ...disk, label: '가'.repeat(200) }])![0].label.length <= 25);
 });
 
