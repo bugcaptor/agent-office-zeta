@@ -12,6 +12,7 @@ import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/ope
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { HealthMonitor, type HealthView } from './health.ts';
 import { LoadMeter } from './load.ts';
+import { DiskMeter } from './storage.ts';
 import { defaultCheckout, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { sameWorkspace } from '../cli/workspace.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
@@ -36,7 +37,7 @@ export class Device {
   readonly limits = new LimitsCache();
   readonly health = new HealthMonitor({ detect: () => this.detect(), using: (cli) => !!this.updates?.refusing || [...this.runs.values()].some((r) => !r.ended && r.backend === cli), changed: () => this.onChange() });
   updates?: DaemonUpdates;
-  private meter = new LoadMeter();
+  private meter = new LoadMeter(new DiskMeter(() => this.folders.map((f) => f.path)));
   private identity: { id: string; name: string };
   private folders: Folder[];
   /** 최근 등록한 경로. 등록을 풀어도 남아 다시 고를 수 있다. */

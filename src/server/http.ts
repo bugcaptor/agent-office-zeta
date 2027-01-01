@@ -389,7 +389,7 @@ export class HttpHub {
     res.end(data);
   }
 
-  /** 보고 있는 화면이 있을 때만 기기들의 CPU와 메모리를 재서 알린다. */
+  /** 보고 있는 화면이 있을 때만 기기들의 CPU, 메모리, 디스크를 재서 알린다. 디스크는 기기가 45초 동안 같은 값을 다시 쓴다. */
   private async measure(): Promise<void> {
     if (!this.streams.size || this.measuring || this.p.device.updates?.held || this.p.device.updates?.once?.draining) return;
     this.measuring = true;
