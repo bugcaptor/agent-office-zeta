@@ -435,7 +435,9 @@ test('설치된 브라우저에서 가짜 마이크를 데몬의 CSP 아래 녹�
       await until('log.length > 0', '녹음 시작');
       assert.deepEqual(await js('log'), [['start']]);
       if (name !== 'Firefox') assert.match(await js('opened[0].label'), /fake/i, '가짜 마이크다');
-      await new Promise((ok) => setTimeout(ok, 2000));
+      // 부하가 높으면 가상 마이크의 오디오 시계가 실제 시간보다 느리다. 2초분을 처리한 뒤 WAV 길이를 검사한다.
+      const start = await js('audio[0].currentTime');
+      await until(`audio[0].currentTime >= ${start + 2}`, '오디오 2초 처리');
       const before = posts.length;
       await js('(session.stop(), true)');
       await until("log.some(([k]) => k === 'end')", '받아쓰기 끝');
