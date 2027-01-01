@@ -186,6 +186,64 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
   });
 });
 
+test('작업 목록의 완료 체크와 완료된 작업 구분선', { timeout }, async (t) => {
+  const f = fixture(t), hub = await f.daemon('hub');
+  await hub.api('POST', '/setup', { done: true });
+  const { devices } = await hub.api('GET', '/state'), repo = join(f.home, 'repo');
+  mkdirSync(repo);
+  const { id, folder } = await project(hub, devices[0].id, repo, '완료 표시');
+  const start = async (job: string) => (await hub.api<{ id: number }>('POST', `/projects/${id}/tasks`, {
+    folder: 'repo', title: `${job} 작업`, instructions: `Fixture job: ${job}`,
+  })).id;
+  const done = [await start('finished'), await start('finished')];
+  for (const task of done) await waitTask(hub, task, (x) => x.status === 'done', '완료');
+
+  await browser(f.home, hub.origin, async (b) => {
+    const dividers = () => b.js<number>(`document.querySelectorAll('.tasks .task-divider').length`);
+    const style = (selector: string, pseudo = '') => b.js<Record<string, string>>(`(() => {
+      const s = getComputedStyle(${el(selector)}, ${JSON.stringify(pseudo)});
+      return Object.fromEntries(['content', 'textAlign', 'borderTopStyle', 'borderBottomStyle', 'borderLeftWidth', 'borderTopWidth', 'borderBottomWidth',
+        'marginTop', 'marginBottom', 'backgroundColor', 'backgroundImage', 'width'].map((k) => [k, s[k]]));
+    })()`);
+    await b.open(`/p/${id}/tasks`);
+    await b.wait(`document.querySelectorAll('.tasks .dot.done').length === 2`, '완료 작업만 있는 목록');
+    assert.equal(await dividers(), 0, '종료 이력만 있으면 구분선이 없음');
+
+    await hub.api('PUT', '/task-queue', { paused: true });
+    const queued = await start('queued'), stopped = await start('queued');
+    await hub.api('POST', `/tasks/${stopped}/stop`);
+    await b.wait(`!!${el(`${row(queued)} .dot.queued`)} && !!${el(`${row(stopped)} .dot.stopped`)}`, '대기·중단 작업 표시');
+    assert.equal(await dividers(), 1);
+    assert.equal(await b.js(`${el('.tasks .task-divider')}.previousElementSibling.dataset.row`), String(queued), '마지막 미종료 작업 바로 뒤');
+
+    for (const [theme, mobile] of [['light', false], ['dark', false], ['light', true], ['dark', true]] as const) {
+      await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
+      await b.send('Emulation.setDeviceMetricsOverride', { width: mobile ? 390 : 1440, height: mobile ? 720 : 900, deviceScaleFactor: mobile ? 2 : 1, mobile });
+      await b.wait(`matchMedia('(prefers-color-scheme: ${theme})').matches && innerWidth === ${mobile ? 390 : 1440}`, `${theme} ${mobile ? '모바일' : '데스크톱'}`);
+      const line = await style('.tasks .task-divider', '::before');
+      assert.deepEqual([line.content, line.textAlign, line.borderTopStyle, line.borderBottomStyle, line.borderLeftWidth], ['"완료된 작업"', 'center', 'dashed', 'dashed', '0px']);
+      assert.ok([line.borderTopWidth, line.borderBottomWidth].every((w) => parseFloat(w) >= 1) && [line.marginTop, line.marginBottom].every((m) => parseFloat(m) >= 20));
+      for (const task of done) {
+        const mark = await style(`${row(task)} .dot`);
+        assert.equal(mark.backgroundColor, 'rgb(21, 128, 61)', '흐린 카드에서도 선명한 초록');
+        assert.ok(mark.backgroundImage.startsWith('url("data:image/svg+xml') && parseFloat(mark.width) >= 15, '흰 체크');
+        assert.equal(await b.js(`${el(`${row(task)} a`)}.classList.contains('task-muted')`), true);
+      }
+      for (const task of [queued, stopped]) {
+        const mark = await style(`${row(task)} .dot`);
+        assert.deepEqual([mark.backgroundImage, parseFloat(mark.width) < 9], ['none', true], '다른 상태의 점은 그대로');
+      }
+      assert.ok(await b.js(`${el('.panel .scroll')}.scrollWidth <= ${el('.panel .scroll')}.clientWidth`), '가로 넘침 없음');
+    }
+
+    const { id: other } = await hub.api('POST', '/projects', { name: '대기만', backend: 'claude', folders: [{ device_id: devices[0].id, folder_id: folder, label: 'repo' }] });
+    await hub.api('POST', `/projects/${other}/tasks`, { folder: 'repo', title: '대기 작업', instructions: 'Fixture job: queued' });
+    await b.open(`/p/${other}/tasks`);
+    await b.wait(`!!${el('.tasks .dot.queued')}`, '대기 작업만 있는 목록');
+    assert.equal(await dividers(), 0, '종료 이력이 없으면 구분선이 없음');
+  });
+});
+
 test('프로젝트 목록 진행·대기 아이콘과 숫자, 접근성 및 좁은 화면', { timeout }, async (t) => {
   const f = fixture(t), hub = await f.daemon('hub');
   await hub.api('POST', '/setup', { done: true });

@@ -202,8 +202,8 @@ button.task-checkout-trigger:is(:hover, :focus-visible) { color: var(--tie); bac
 @media (pointer: coarse) { button.task-checkout-trigger { width: 2.75rem; min-height: 2.75rem; } }
 .list.tasks a { align-items: center; gap: .75rem; flex: 1; } .list.tasks a > div { min-width: 0; }
 .tasks .task-checkout { margin-inline-end: .5rem; }
-.list.tasks > .task-divider { border-top: 0; padding-top: .4rem; }
-.list.tasks > .task-divider::before { content: ''; display: block; margin: 0 1rem .4rem; border-top: 1px solid color-mix(in srgb, var(--line) 65%, var(--soft)); }
+.list.tasks > .task-divider { border-top: 0; }
+.list.tasks > .task-divider::before { content: '완료된 작업'; display: block; margin: 1.75rem 1rem; padding: .45rem 0; border: dashed var(--soft); border-width: 1px 0; color: var(--soft); font-size: .88rem; font-weight: 650; line-height: 1.4; text-align: center; }
 .list .task-meta, .task-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem .5rem; overflow-wrap: anywhere; }
 .task-meta > span { min-width: 0; }
 .task-model { overflow-wrap: anywhere; }
@@ -222,7 +222,8 @@ button.task-checkout-trigger:is(:hover, :focus-visible) { color: var(--tie); bac
 .tasks .task-muted:not(:hover, :focus-visible) .task-machine { background: color-mix(in srgb, var(--sunk) 25%, var(--paper)); }
 .tasks .task-muted:not(:hover, :focus-visible) .backend-badge { color: color-mix(in srgb, var(--tie) 38%, var(--task-muted-meta)); background: color-mix(in srgb, var(--tint) 50%, var(--paper)); }
 .tasks .task-muted:not(:hover, :focus-visible) .dot { background: var(--task-muted-meta); }
-.tasks .task-muted:not(:hover, :focus-visible) .dot.done { background: color-mix(in srgb, var(--teal) 55%, var(--task-muted-meta)); }
+/* 완료 표시는 흐린 카드에서도 선명하게 둔다. 흰 체크가 보이도록 두 테마에서 같은 초록을 쓴다. */
+.list.tasks .dot.done { width: 1.05rem; height: 1.05rem; margin-right: .35rem; vertical-align: -.24rem; background: #15803d url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.2 8.4 2.6 2.6 5-5.6'/%3E%3C/svg%3E") center / 100% no-repeat; }
 .tasks .task-muted:not(:hover, :focus-visible) .portrait { filter: saturate(.5); opacity: .78; }
 .list.tasks a.task-target { background: var(--tint); outline: 2px solid var(--tie); outline-offset: -2px; }
 .imports > li { display: flex; align-items: center; gap: .7rem; padding: .5rem 0; } .imports > li + li { border-top: 1px solid var(--line); } .imports > li > div { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; } .imports select { width: 11rem; flex: none; }
