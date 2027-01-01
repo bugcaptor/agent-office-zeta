@@ -20,7 +20,7 @@ import { Quota } from './quota.ts';
 import { TaskExecution } from './task-execution.ts';
 import { TaskQueue } from './task-queue.ts';
 import { TaskGoals, workerOutcome, type Actor, type Goal } from './task-goals.ts';
-import type { Message, Project, RunKind, RunRow, Session, Store, Task } from './store.ts';
+import type { Message, Project, ProjectFolder, RunKind, RunRow, Session, Store, Task } from './store.ts';
 import { Worktrees, type WorktreeInput, type WorktreePlan } from './worktrees.ts';
 
 /** 사람이나 작업 결과 없이 조회만 이어지는 턴의 상한 */
@@ -333,7 +333,7 @@ export class Engine {
     } else {
       const notes = memory.changes(session!.seen.memory ?? {}).map((c) => `memory ${c}`);
       if (settings !== session!.seen.settings) notes.push(`project settings are now:\n${settings}`);
-      notes.push(...started.flatMap((m) => (m.meta.started as { id: number; title: string }[]).map((t) => `you started task ${t.id} ${JSON.stringify(t.title)}`)));
+      notes.push(...started.flatMap((m) => (m.meta.started as { id: number; title: string; folder?: string }[]).map((t) => `you started task ${t.id} ${JSON.stringify(t.title)}${t.folder === undefined ? '' : ` in folder ${JSON.stringify(t.folder)}, picked by priority`}`)));
       prompt = turn(inputs, notes, late);
     }
     this.launch(project, choice.fresh ? null : session!, spoke ? 'chat' : 'event', prompt, system,
@@ -652,15 +652,16 @@ export class Engine {
     const results: string[] = errors.map((e) => `action error: ${e}`), { depth } = chain;
     let reads = false, late = false;
     // 같은 블록의 뒤 명령은 앞에서 붙인 이름으로 새 작업을 가리킨다. 번호는 다음 턴에 알린다.
-    const named = new Map<unknown, number>(), started: { id: number; title: string }[] = [], ref = (v: unknown): unknown => named.get(v) ?? v;
+    const named = new Map<unknown, number>(), started: { id: number; title: string; folder?: string }[] = [], ref = (v: unknown): unknown => named.get(v) ?? v;
     for (const [i, raw] of actions.entries()) {
       const a = raw.do === 'aoz' ? raw : { ...raw, ...(raw.task === undefined ? {} : { task: ref(raw.task) }), ...(Array.isArray(raw.dependsOn) ? { dependsOn: raw.dependsOn.map(ref) } : {}) };
       try {
         if (a.do === 'task.start') {
           const id = this.startTask(pid, a as any, chain.hops + (chain.person ? 0 : 1), `lead:${pid}`), m = this.store.one<Message>('SELECT * FROM messages WHERE id=?', mid);
           if (typeof a.as === 'string') named.set(a.as, id);
-          started.push({ id, title: this.store.task(id)!.title });
-          if (m) this.store.update('messages', { id: mid }, { meta: { ...m.meta, actions: m.meta.actions.map((x: string, n: number) => (n === i ? `${x} (task ${id})` : x)), started } });
+          const { title, label } = this.store.task(id)!, auto = a.folder === undefined;
+          started.push({ id, title, ...(auto ? { folder: label } : {}) }); // 저절로 고른 폴더는 총괄도 다음 턴에야 안다
+          if (m) this.store.update('messages', { id: mid }, { meta: { ...m.meta, actions: m.meta.actions.map((x: string, n: number) => (n === i ? `${auto ? brief({ ...a, folder: label }) : x} (task ${id})` : x)), started } });
           continue;
         }
         let r: string | null;
@@ -758,16 +759,42 @@ export class Engine {
     return t;
   }
 
-  startTask(pid: string, a: { folder: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string; readOnly?: unknown } & WorktreeInput, hops = 0, actor: Actor = 'browser'): number {
-    const p = this.store.project(pid)!, folder = this.store.folders(pid).find((f) => f.label === a.folder);
+  /** 폴더를 정하지 않은 새 작업이 갈 곳. 연결 순서가 우선순위다. 지금 이 백엔드로 고칠 수 있는 첫 폴더를 고르고, 한 번 정한 뒤에는 옮기지 않는다. */
+  private pickFolder(links: ProjectFolder[], backend: BackendId, worktree: boolean): ProjectFolder {
+    const skipped: string[] = [];
+    for (const f of links) {
+      const why = this.cannotRun(f, backend, worktree);
+      if (!why) return f;
+      skipped.push(`- ${f.label}: ${why}`);
+    }
+    throw new HttpError(409, skipped.length ? `지금 새 작업을 자동으로 맡길 수 있는 연결 폴더가 없어 등록하지 않았습니다. 아래 문제를 풀거나 folder를 직접 지정하세요\n${skipped.join('\n')}` : '프로젝트에 연결된 폴더가 없습니다. 프로젝트 설정에서 폴더를 연결하세요');
+  }
+  private cannotRun(f: ProjectFolder, backend: BackendId, worktree: boolean): string | undefined {
+    const d = this.devices.get(f.device_id), folder = d?.folders.find((x) => x.id === f.folder_id), cli = d?.backends.find((b) => b.id === backend);
+    if (!d) return '없는 기기입니다';
+    if (!d.online) return `${d.name}이(가) 오프라인입니다`;
+    if (!folder) return `${d.name}에서 등록이 해제된 폴더입니다`;
+    if (folder.access !== 'work' && folder.access !== 'full') return '읽기 권한이라 자동으로 고르지 않습니다';
+    if (this.devices.holding(d.id)) return `${d.name}이(가) 데몬을 업데이트하는 중입니다`;
+    if (!this.accepts(d.id)) return `${d.name}에 남은 이전 실행이 멈추기를 기다리는 중입니다`;
+    if (!cli?.ready) return `${d.name}에서 ${cli?.label ?? backend}을(를) 쓸 수 없습니다`;
+    const ill = unwell(d, backend);
+    if (ill) return `${d.name}의 ${cli.label}: ${ill}`;
+    if (backend === 'claude' && folder.access === 'full' && !d.self && d.claudeFolderPermissions !== true) return `Claude full 폴더에서 실행하려면 ${d.name}의 AOZ를 업데이트해야 합니다`;
+    if (worktree && d.worktrees !== true) return `${d.name}이(가) Worktree를 지원하지 않습니다`;
+  }
+
+  /** folder를 빼면 우선순위에 따라 고른다. 준 값이 틀렸으면 다른 폴더로 바꾸지 않고 거절한다. */
+  startTask(pid: string, a: { folder?: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string; readOnly?: unknown } & WorktreeInput, hops = 0, actor: Actor = 'browser'): number {
+    const p = this.store.project(pid)!, links = this.store.folders(pid), auto = a.folder === undefined, given = auto ? undefined : links.find((f) => f.label === a.folder);
     if (p.archived || p.solo) throw new HttpError(409, '활성 프로젝트에만 작업을 등록할 수 있습니다');
     this.checkHops(hops, actor);
-    if (!folder) throw new HttpError(400, `no linked folder "${a.folder}"; linked: ${this.store.folders(pid).map((f) => f.label).join(', ') || 'none'}`);
+    if (!auto && !given) throw new HttpError(400, `no linked folder "${a.folder}"; linked: ${links.map((f) => f.label).join(', ') || 'none'}`);
     if (!String(a.instructions ?? '').trim()) throw new HttpError(400, 'instructions are empty');
     const backend: BackendId = a.backend ? backendId(a.backend) : p.work_backend, base = this.fallback.brain(p, backend), named = a.model ?? null;
     const model = named ?? base.model, effort = a.effort ?? (named === null ? base.effort : backend === p.work_backend ? p.work_effort : null);
     if (a.readOnly) throw new HttpError(400, 'readOnly는 없어졌습니다. 읽기만 하게 하려면 access가 read인 폴더에 맡기세요');
-    const worktree = this.worktrees.prepare(pid, a);
+    const worktree = this.worktrees.prepare(pid, a), folder = given ?? this.pickFolder(links, backend, !!worktree?.requested);
     const tid = this.store.tx(() => {
       const tid = this.store.insert('tasks', {
         project_id: pid, device_id: folder.device_id, folder_id: folder.folder_id, label: folder.label, title: clip(String(a.title || a.instructions).split('\n')[0], 120),
@@ -775,7 +802,7 @@ export class Engine {
       });
       this.logTask(tid, 'origin', JSON.stringify({ backend, model, effort, explicit: !!(a.backend || a.model), preset: named === null && base.preset } satisfies Origin));
       if (worktree) this.worktrees.save(tid, worktree);
-      this.goals.audit(tid, actor, '등록');
+      this.goals.audit(tid, actor, auto ? `등록: 우선순위에 따라 ${folder.label} 폴더를 고름` : '등록');
       this.logTask(tid, 'user', String(a.instructions));
       this.setTaskChain(tid, { ...START, hops });
       return tid;
@@ -1340,6 +1367,6 @@ export class Engine {
 
 function brief(a: Action): string {
   if (a.do === 'aoz') { const p = (a.args ?? {}) as any; return clip(`aoz ${a.run ?? ''} ${p.to ?? p.project ?? p.task ?? p.folder ?? p.device ?? p.name ?? p.path ?? p.command ?? ''}`.trim(), 140); }
-  const v = a.do === 'task.start' ? `${a.folder}: ${a.title ?? ''}` : a.task ?? a.key ?? a.query ?? (Array.isArray(a.keys) ? a.keys.join(', ') : a.from !== undefined ? `${a.from}-${a.to}` : '');
+  const v = a.do === 'task.start' ? `${a.folder ?? '(auto)'}: ${a.title ?? ''}` : a.task ?? a.key ?? a.query ?? (Array.isArray(a.keys) ? a.keys.join(', ') : a.from !== undefined ? `${a.from}-${a.to}` : '');
   return clip(`${a.do} ${v}`.trim(), 140);
 }
