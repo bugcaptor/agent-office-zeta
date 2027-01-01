@@ -16,6 +16,7 @@ export interface Project {
 }
 /** 역할과 외모는 화면과 그림 프롬프트에만 쓰고 대화에는 넣지 않는다. avatar는 사진의 판 번호. */
 export interface Character { id: string; name: string; role: string; look: string; avatar: string | null; created_at: number }
+/** 배열에서의 차례가 곧 우선순위다. 저장한 position은 밖으로 내지 않는다. */
 export interface ProjectFolder { project_id: string; device_id: string; folder_id: string; label: string; note: string }
 export type Role = 'user' | 'assistant' | 'event' | 'notice';
 /** state 0: 아직 모델에 주지 않음, 1: 처리함, 2: 실패, 3: 답을 재촉하지 않는 소식 */
@@ -56,7 +57,7 @@ ${BROWSERS}
 CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, instructions TEXT NOT NULL DEFAULT '', device_id TEXT NOT NULL,
   backend TEXT NOT NULL, model TEXT, effort TEXT, work_backend TEXT NOT NULL, work_model TEXT, work_effort TEXT,
   character_id TEXT, solo INTEGER NOT NULL DEFAULT 0, max_context INTEGER NOT NULL DEFAULT 100000, archived INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
-CREATE TABLE project_folders(project_id TEXT NOT NULL, device_id TEXT NOT NULL, folder_id TEXT NOT NULL, label TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+CREATE TABLE project_folders(project_id TEXT NOT NULL, device_id TEXT NOT NULL, folder_id TEXT NOT NULL, label TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(project_id, label));
 CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}',
   state INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
@@ -97,6 +98,13 @@ export class Store {
     if (user_version >= 1 && user_version <= 3) this.tx(() => { this.db.exec('ALTER TABLE projects ADD COLUMN solo INTEGER NOT NULL DEFAULT 0'); this.db.exec('PRAGMA user_version=4'); });
     if (user_version <= 4) this.tx(() => { this.db.exec(DAILY_USAGE); this.db.exec('PRAGMA user_version=5'); });
     if (user_version <= 5) this.tx(() => { this.db.exec('CREATE INDEX runs_task_started ON runs(task_id, started_at)'); this.db.exec('PRAGMA user_version=6'); });
+    if (!this.one(`SELECT 1 FROM pragma_table_info('project_folders') WHERE name='position'`)) this.orderFolders();
+  }
+
+  /** 이름순으로 보이던 연결 폴더에 그 차례를 적는다. 열 하나를 더할 뿐이라 이전 데몬도 그대로 읽고 쓰므로 스키마 버전은 올리지 않는다. */
+  private orderFolders(): void {
+    this.tx(() => this.db.exec(`ALTER TABLE project_folders ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+      UPDATE project_folders SET position=(SELECT count(*) FROM project_folders o WHERE o.project_id=project_folders.project_id AND o.label<project_folders.label)`));
   }
 
   /** 1 → 2: 프로젝트마다 따로 두던 캐릭터를 함께 쓰는 목록으로 옮기고 총괄로 세운다. */
@@ -149,7 +157,7 @@ export class Store {
 
   project(id: string): Project | null { return this.one('SELECT * FROM projects WHERE id=?', id); }
   character(id: string | null): Character | null { return id ? this.one('SELECT * FROM characters WHERE id=?', id) : null; }
-  folders(id: string): ProjectFolder[] { return this.all('SELECT * FROM project_folders WHERE project_id=? ORDER BY label', id); }
+  folders(id: string): ProjectFolder[] { return this.all('SELECT project_id,device_id,folder_id,label,note FROM project_folders WHERE project_id=? ORDER BY position,label', id); }
   session(id: string): Session | null { return this.one('SELECT * FROM sessions WHERE project_id=?', id); }
   summary(id: string): Summary | null { return this.one('SELECT * FROM summaries WHERE project_id=?', id); }
   task(id: number): Task | null { return this.one('SELECT * FROM tasks WHERE id=?', id); }
