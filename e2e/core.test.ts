@@ -291,6 +291,170 @@ test('프로젝트 설정에서 같은 이름과 경로의 폴더를 기기별�
   });
 });
 
+test('화면에서 바꾼 저장소 순위가 새로고침 뒤에도 남고 새 작업의 배정을 정한다', { timeout }, async (t) => {
+  const f = fixture(t);
+  const [hub, laptop, server] = await Promise.all(['hub', 'laptop', 'server'].map((name) => f.daemon(name)));
+  await hub.api('POST', '/setup', { done: true });
+  const self = async (d: Daemon) => (await d.api('GET', '/state')).devices[0];
+  const local = await self(hub), ids = new Map<Daemon, string>([[hub, local.id]]);
+  const online = (d: Daemon, value: boolean) => eventually(async () => (await hub.api('GET', '/state')).devices.some((x: any) => x.id === ids.get(d) && x.online === value), `기기 online=${value}`);
+  for (const [d, name] of [[laptop, '작업 노트북'], [server, '빌드 서버']] as const) {
+    const { id } = await self(d);
+    ids.set(d, id);
+    await d.api('POST', `/devices/${id}/call`, { method: 'device.rename', params: { name } });
+    await d.api('POST', '/link', { url: hub.origin, code: (await hub.api('POST', '/pair-code')).code });
+    await online(d, true);
+  }
+  const register = async (d: Daemon, ...name: string[]) => {
+    const path = join(f.home, ...name), device_id = ids.get(d)!;
+    mkdirSync(path, { recursive: true });
+    return { device_id, path, folder_id: (await hub.api('POST', `/devices/${device_id}/call`, { method: 'folders.add', params: { path, access: 'work' } })).id as string };
+  };
+  // 이름순, 만든 차례, 바꾼 순위가 서로 다르다. 긴 이름과 끊을 곳 없는 긴 경로로 좁은 화면도 함께 본다.
+  const long = `d-${'longlabel'.repeat(6)}`;
+  const at: Record<string, Awaited<ReturnType<typeof register>>> = {
+    'b-desk': await register(hub, 'desk'), 'a-note': await register(laptop, 'x'.repeat(60), 'y'.repeat(60), 'note'),
+    'c-build': await register(server, 'build'), [long]: await register(hub, 'spare'),
+  };
+  const late = await register(laptop, 'z'.repeat(60), 'late'), other = await register(server, 'other');
+  const made = Object.keys(at), order = ['c-build', 'a-note', long, 'b-desk'];
+  const links = made.map((label) => ({ label, note: `${label.slice(0, 7)} 메모`, device_id: at[label].device_id, folder_id: at[label].folder_id }));
+  const { id } = await hub.api('POST', '/projects', { name: '저장소 순위', backend: 'claude', device_id: local.id, folders: links });
+  const saved = async () => (await hub.api('GET', `/projects/${id}`)).folders.map(({ project_id, ...link }: any) => link);
+  const start = async (job: string, more: object = {}) => (await hub.api('POST', `/projects/${id}/tasks`, { title: job, instructions: `Fixture job: ${job}`, ...more })).id as number;
+  const ranAt = async (task: number, job: string, label: string) => {
+    const { device_id, folder_id } = await waitTask(hub, task, (x) => x.status === 'done', `${job} 완료`);
+    assert.deepEqual([device_id, folder_id, JSON.parse(readFileSync(join(f.gates, `${job}.started`), 'utf8')).cwd], [at[label].device_id, at[label].folder_id, at[label].path]);
+  };
+
+  await browser(f.home, hub.origin, async (b) => {
+    const path = `/p/${id}/settings`, select = 'select[aria-label="폴더 연결"]';
+    const button = (label: string, name: string) => `.linked button[aria-label="${label} ${name}"]`;
+    const shown = (labels: string[]) => b.wait(`JSON.stringify([...document.querySelectorAll('.linked li')].map(e => [e.querySelector('.rank').textContent, e.dataset.label])) ===
+      ${JSON.stringify(JSON.stringify(labels.map((label, i) => [`${i + 1}순위`, label])))}`, `화면의 순위: ${labels.join(', ')}`);
+    const stored = (labels: string[]) => eventually(async () => JSON.stringify((await saved()).map((x: any) => x.label)) === JSON.stringify(labels), `저장된 순위: ${labels.join(', ')}`);
+    const click = async (selector: string) => {
+      const point = await b.js<{ x: number; y: number }>(`(() => { const e = ${el(selector)}; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      for (const type of ['mousePressed', 'mouseReleased']) await b.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+    };
+    const enter = async () => {
+      await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+      await b.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    };
+    const focused = (label: string, name: string) => b.wait(`document.activeElement === ${el(button(label, name))}`, `${label} ${name}에 초점 유지`);
+
+    await b.open(path);
+    await shown(made);
+    // 3순위를 1순위로. 줄이 옮겨져도 초점이 같은 단추를 따라가 키보드로 이어서 옮긴다.
+    await click(button('c-build', '위로'));
+    await shown(['b-desk', 'c-build', 'a-note', long]);
+    await focused('c-build', '위로');
+    await enter();
+    await shown(['c-build', 'b-desk', 'a-note', long]);
+    await focused('c-build', '위로');
+    await b.text('.linked-status', 'c-build: 4개 중 1순위로 옮김 · 저장함');
+    await enter(); // 맨 위에서는 더 올라가지 않는다
+    // 저장을 기다리지 않고 이어서 2·3·4순위를 바꾼다.
+    await click(button('b-desk', '아래로'));
+    await enter();
+    await shown(order);
+    await stored(order);
+    await b.text('.linked-status', 'b-desk: 4개 중 4순위로 옮김 · 저장함');
+
+    await b.open(path);
+    await shown(order);
+    assert.deepEqual(await saved(), order.map((label) => links.find((x) => x.label === label)), '순서만 바뀌고 기기, 폴더, 메모는 그대로다');
+    assert.deepEqual(await b.js(`[...document.querySelectorAll('.linked li')].map(e => [e.querySelector('.task-machine').textContent, e.querySelector('input').value, e.querySelector(':scope > small').textContent.split(', ')[0]])`),
+      order.map((label) => [{ [ids.get(laptop)!]: '작업 노트북', [ids.get(server)!]: '빌드 서버' }[at[label].device_id] ?? local.name, `${label.slice(0, 7)} 메모`, at[label].path]));
+
+    for (const mobile of [false, true]) {
+      const width = mobile ? 320 : 1440;
+      await b.send('Emulation.setDeviceMetricsOverride', { width, height: mobile ? 640 : 900, deviceScaleFactor: 1, mobile });
+      await b.send('Emulation.setTouchEmulationEnabled', { enabled: mobile });
+      await b.open(path);
+      await shown(order);
+      const { root: { nodeId } } = await b.send('DOM.getDocument');
+      const list = await b.send('DOM.querySelector', { nodeId, selector: '.linked' });
+      const { nodes } = await b.send('Accessibility.queryAXTree', { nodeId: list.nodeId });
+      const named = (role: string) => nodes.filter((n: any) => !n.ignored && n.role.value === role).map((n: any) => n.name.value);
+      assert.deepEqual(named('list'), ['연결된 폴더 순위']);
+      assert.equal(named('listitem').length, order.length);
+      assert.deepEqual(named('button'), order.flatMap((label) => ['위로', '아래로', '연결 풀기'].map((name) => `${label} ${name}`)));
+      assert.deepEqual(named('textbox'), order.map((label) => `${label} 설명`));
+      assert.deepEqual(nodes.filter((n: any) => n.role.value === 'button' && n.properties.some((p: any) => p.name === 'disabled' && p.value.value)).map((n: any) => n.name.value), ['c-build 위로', 'b-desk 아래로']);
+      const layout = await b.js<{ page: number; select: number; out: string[]; small: string[] }>(`(() => {
+        const rows = [...document.querySelectorAll('.linked li')], box = (e) => e.getBoundingClientRect();
+        return {
+          page: document.documentElement.scrollWidth,
+          select: box(${el(select)}).right - box(document.querySelector('.linked')).right,
+          out: rows.flatMap(row => [...row.querySelectorAll('*')].filter(e => box(e).left < box(row).left - 1 || box(e).right > Math.min(box(row).right, innerWidth) + 1 || (e.matches('b, small, .linked-name') && e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== 'inline')).map(e => row.dataset.label + ' ' + e.tagName + '.' + e.className)),
+          small: [...document.querySelectorAll('.linked-actions button')].filter(e => box(e).width < 44 || box(e).height < 44).map(e => e.ariaLabel),
+        };
+      })()`);
+      assert.ok(layout.page <= width, `가로 넘침: ${layout.page} > ${width}`);
+      assert.ok(layout.select <= 1, '긴 경로가 든 선택창도 목록 너비 안에 있다');
+      assert.deepEqual(layout.out, [], '긴 이름과 경로가 줄 밖으로 나가지 않는다');
+      if (mobile) assert.deepEqual(layout.small, [], '손가락으로 누를 단추 크기');
+    }
+    await b.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    // 화면에서 정한 순위대로 실제 기기와 폴더에서 돌고, 위의 기기가 꺼지면 다음 순위로 간다.
+    await ranAt(await start('top'), 'top', 'c-build');
+    await server.stop(); await online(server, false);
+    const named = await start('named', { folder: 'c-build' });
+    await ranAt(await start('second'), 'second', 'a-note');
+    await laptop.stop(); await online(laptop, false);
+    await ranAt(await start('third'), 'third', long);
+    await b.open(path);
+    await shown(order);
+    await b.text('.linked li[data-label="c-build"] .task-machine', '빌드 서버 (꺼짐)');
+    assert.equal((await detail(hub, named)).status, 'queued', '폴더를 정한 작업은 꺼진 기기를 기다린다');
+    await Promise.all([server.start(), laptop.start()]);
+    await Promise.all([online(server, true), online(laptop, true)]);
+    await ranAt(named, 'named', 'c-build');
+    await ranAt(await start('again'), 'again', 'c-build');
+
+    // 순위를 바꾼 뒤에도 남은 폴더를 기기별로 묶고, 새로 연결한 폴더는 맨 끝에 붙는다.
+    const key = (x: typeof late) => `${x.device_id} ${x.folder_id}`;
+    const groups = () => b.js(`Object.fromEntries([...document.querySelectorAll('${select} optgroup')].map(g => [g.label, [...g.children].map(o => o.value)]))`);
+    await b.open(path);
+    await shown(order);
+    assert.deepEqual(await groups(), { '작업 노트북': [key(late)], '빌드 서버': [key(other)] });
+    await b.fill(select, key(late), 'change');
+    await shown([...order, 'late']);
+    assert.deepEqual(await groups(), { '빌드 서버': [key(other)] });
+    // 쓰던 메모를 저장하지 않은 채 옮겨도 둘 다 남는다.
+    await b.js(`${el('.linked input[aria-label="late 설명"]')}.focus()`);
+    await b.send('Input.insertText', { text: '쓰던 메모' });
+    await click(button('late', '위로'));
+    await shown([...order.slice(0, 3), 'late', 'b-desk']);
+    await stored([...order.slice(0, 3), 'late', 'b-desk']);
+    await b.open(path);
+    await shown([...order.slice(0, 3), 'late', 'b-desk']);
+    await b.text('.linked li[data-label="late"] .task-machine', '작업 노트북');
+    const { path: _, ...link } = late, kept = (labels: string[]) => labels.map((label) => links.find((x) => x.label === label) ?? { ...link, label, note: '쓰던 메모' });
+    assert.deepEqual(await saved(), kept([...order.slice(0, 3), 'late', 'b-desk']));
+
+    // 저장하지 못한 순위는 화면에 남겨 두고 다시 저장한다.
+    const last = ['a-note', 'c-build', long, 'late', 'b-desk'];
+    await hub.stop();
+    await click(button('a-note', '위로'));
+    await shown(last);
+    await b.text('.linked-status', '저장하지 못함');
+    await hub.start();
+    await b.wait(`!${el('.offline')}`, '설정 화면 재접속');
+    assert.deepEqual(await saved(), kept([...order.slice(0, 3), 'late', 'b-desk']));
+    await shown(last);
+    await b.button('.linked ~ .buttons button', '폴더 변경 다시 저장');
+    await stored(last);
+    await b.text('.linked-status', '저장함');
+    await b.open(path);
+    await shown(last);
+    assert.deepEqual(await saved(), kept(last));
+  });
+});
+
 test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경합·목표 의존성', { timeout }, async (t) => {
   const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device');
   await hub.api('POST', '/setup', { done: true });
