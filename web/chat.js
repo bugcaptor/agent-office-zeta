@@ -1,6 +1,7 @@
 import { Component } from 'preact';
 import { useMemo } from 'preact/hooks';
 import { api, attempt, Bar, canSwitch, duration, faceOf, go, holdLimit, html, Icon, LABEL, Link, Markdown, Portrait, STATUS, taskDeviceName, toast, tokens, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
+import { ArtifactDetail } from '/artifacts.js';
 import { chatDivider } from '/chat-divider.js';
 import { PAGE } from '/chat-history.js';
 import { LiveReply } from '/chat-live.js';
@@ -125,7 +126,7 @@ export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {
       <button class="face" title=${project.solo ? '캐릭터' : '총괄 캐릭터'} aria-label=${project.solo ? '캐릭터 보기' : '총괄 캐릭터 고르기'} onClick=${() => go(!project.solo ? `/p/${pid}/character` : lead ? `/characters/${lead.id}` : '/characters')}><${Portrait} who=${lead} /></button><div class="who"><h1>${project.name}</h1><small>${[project.solo ? '' : lead?.name, lead?.role].filter(Boolean).join(', ') || LABEL[project.backend]}</small></div>
       <${Gauge} status=${status} project=${project} /><button class="ghost only-medium" aria-label=${project.solo ? '기억과 설정' : '작업과 설정'} onClick=${onPanel}><${Icon} name="panel" /></button></header>
     <div class="scroll" ref=${scroller} tabindex="-1" onScroll=${onScroll}>
-      <${MediaScope} pid=${pid} className="thread" fallback=${scroller}>
+      <${MediaScope} pid=${pid} className="thread" fallback=${scroller} detail=${ArtifactDetail}>
         ${history.older && html`<button class="quiet center history-older" type="button" disabled=${paging} onClick=${() => loadPage('before')}>↑ 이전 대화 ${PAGE}개 더 보기</button>`}
         ${messages.length === 0 && html`<div class="empty"><${Portrait} who=${lead} size="large" /><p>${project.solo ? '무엇이든 이야기해 보세요. 이 대화는 계속 이어지고, 오래 지킬 것은 스스로 기억합니다.' : '무엇을 할지 말해 보세요. 폴더에서 할 일은 작업으로 나눠 맡깁니다.'}</p>
           ${!project.solo && view.folders.length === 0 && html`<p class="dim">아직 연결한 폴더가 없습니다. 설정에서 폴더를 고르면 그 안에서 일할 수 있습니다.</p>`}

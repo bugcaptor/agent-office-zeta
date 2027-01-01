@@ -1,4 +1,5 @@
 import { ACCESS, api, attempt, canSwitch, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, holdLimit, html, Icon, LABEL, Link, Markdown, money, Portrait, taskDeviceName, taskStatus, toast, tokens, useBusy, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
+import { ArtifactDetail, ArtifactsTab } from '/artifacts.js';
 import { LeadTab } from '/character.js';
 import { DictationButton, DictationPanel, useDictation } from '/dictation-ui.js';
 import { brainName, ProjectFallback, SwitchCard, SwitchLog } from '/fallback.js';
@@ -12,10 +13,10 @@ export function Panel({ pid, tab, taskId, taskAnchor, view, state, onClose }) {
   const go2 = (t) => go(`/p/${pid}/${t}`);
   const active = view.tasks.filter((t) => t.status === 'running' || t.status === 'queued').length;
   return html`<aside class="panel"><nav class="tabs" role="tablist">
-      ${(view.project.solo ? [['memory', '기억'], ['settings', '설정']] : [['tasks', `작업${active ? ` ${active}` : ''}`], ['memory', '기억'], ['character', '캐릭터'], ['settings', '설정']]).map(([k, label]) => html`<button role="tab" aria-selected=${tab === k} onClick=${() => go2(k)}>${label}</button>`)}
+      ${(view.project.solo ? [['memory', '기억'], ['artifacts', '시안'], ['settings', '설정']] : [['tasks', `작업${active ? ` ${active}` : ''}`], ['artifacts', '시안'], ['memory', '기억'], ['character', '캐릭터'], ['settings', '설정']]).map(([k, label]) => html`<button role="tab" aria-selected=${tab === k} onClick=${() => go2(k)}>${label}</button>`)}
       <button class="ghost only-medium" aria-label="닫기" onClick=${onClose}><${Icon} name="close" /></button></nav>
-    ${tab !== 'memory' && tab !== 'character' && tab !== 'settings' ? (taskId ? html`<${TaskView} key=${`${pid}/${taskId}`} pid=${pid} id=${taskId} state=${state} tasks=${view.tasks} />` : html`<${TaskList} key=${pid} pid=${pid} taskAnchor=${taskAnchor} view=${view} state=${state} />`)
-      : html`<div class="scroll" key=${`${pid}/${tab}`}>${tab === 'memory' ? html`<${MemoryTab} pid=${pid} />` : tab === 'character' ? html`<${LeadTab} project=${view.project} state=${state} />` : html`<${Settings} view=${view} state=${state} />`}</div>`}</aside>`;
+    ${!['artifacts', 'memory', 'character', 'settings'].includes(tab) ? (taskId ? html`<${TaskView} key=${`${pid}/${taskId}`} pid=${pid} id=${taskId} state=${state} tasks=${view.tasks} />` : html`<${TaskList} key=${pid} pid=${pid} taskAnchor=${taskAnchor} view=${view} state=${state} />`)
+      : html`<div class="scroll" key=${`${pid}/${tab}`}>${tab === 'artifacts' ? html`<${ArtifactsTab} pid=${pid} />` : tab === 'memory' ? html`<${MemoryTab} pid=${pid} />` : tab === 'character' ? html`<${LeadTab} project=${view.project} state=${state} />` : html`<${Settings} view=${view} state=${state} />`}</div>`}</aside>`;
 }
 
 function TaskMachine({ task, devices }) {
@@ -104,7 +105,7 @@ function TaskView({ pid, id, state, tasks }) {
     ${queued && html`<${ExecutionEditor} key=${JSON.stringify([t.executionEdit?.revision, t.backend, t.model, t.effort])} task=${t} online=${online} onSaved=${reload} />`}
     ${t.hold && html`<${HoldNote} task=${t} />`}
     ${t.worktree && html`<${TaskWorktree} id=${id} worktree=${t.worktree} reload=${reload} />`}
-    <${MediaScope} pid=${pid} className="stack">
+    <${MediaScope} pid=${pid} className="stack" detail=${ArtifactDetail}>
       <ol class="log">${log.map((l) => html`<li key=${l.id} data-row=${l.id} class=${l.kind}>${l.kind === 'text' || l.kind === 'user' ? html`<${Markdown} text=${l.body} plain=${l.kind === 'user'} />` : l.kind === 'switch' ? html`<${SwitchLog} body=${l.body} />` : l.kind === 'execution' ? html`<${ExecutionLog} body=${l.body} />` : l.kind === 'queue-event' ? html`<${QueueLog} body=${l.body} />` : l.kind === 'tool' ? html`<code>${l.body}</code>` : html`<p>${l.body}</p>`}</li>`)}
         ${t.status === 'running' && html`<li class="waiting">일하고 있습니다</li>`}</ol>
       ${!active && t.result && !log.some((l) => l.kind === 'text' && l.body.trim() === t.result.trim()) && html`<details data-row="result"><summary>작업 결과</summary><${Markdown} text=${t.result} /></details>`}
