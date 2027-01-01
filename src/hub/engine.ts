@@ -15,6 +15,7 @@ import { pickFace } from './characters.ts';
 import { Fallback, type Origin } from './fallback.ts';
 import { broken, windowIn } from './failure.ts';
 import { Memory } from './memory.ts';
+import { replyNotice, taskNotice, type Notification } from './notification.ts';
 import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, SESSION_ENV, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, TASK_RESULT_GUIDE, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, type FolderView } from './prompt.ts';
 import { Quota } from './quota.ts';
 import { TaskExecution } from './task-execution.ts';
@@ -42,6 +43,7 @@ export type BusEvent =
   | { type: 'task-queue' }
   | { type: 'usage'; projectId: string }
   | { type: 'devices' }
+  | Notification
   | { type: 'load'; loads: Record<string, Load | null> };
 
 /** Candidates only; each connected device must advertise the actual capability. */
@@ -164,6 +166,12 @@ export class Engine {
   private assignAll(): void { for (const { id } of this.store.all<{ id: string }>('SELECT id FROM projects WHERE archived=0')) { this.tick(id); this.pump(id); } }
 
   private emit(e: BusEvent): void { this.bus.emit('event', e); }
+  /** 저장을 마친 작업의 결과를 알린다. 트랜잭션 안에서 부르지 않는다. 그사이 다시 대기한 작업은 알리지 않는다. */
+  private notifyTask(tid: number, ref?: string): void {
+    const t = this.store.task(tid);
+    const notice = t && taskNotice(t, this.goals.goal(t), ref ?? this.goals.lastRun(tid)?.id ?? `task_${tid}`);
+    if (notice) this.emit(notice);
+  }
   memory(projectId: string): Memory { return new Memory(join(dataDir(), 'projects', projectId, 'memory')); }
 
   /** 기기가 (다시) 붙었다. 돌던 실행의 놓친 이벤트를 받고, 기다리던 일을 시작한다. */
@@ -442,7 +450,10 @@ export class Engine {
         });
         this.live.delete(runId);
         void this.ack(current);
-        if (current.task_id !== null) this.emit({ type: 'task', projectId: current.project_id, id: current.task_id });
+        if (current.task_id !== null) {
+          this.emit({ type: 'task', projectId: current.project_id, id: current.task_id });
+          if (this.goals.lastRun(current.task_id)?.id === runId) this.notifyTask(current.task_id);
+        }
         this.pumpAll();
       }
     }
@@ -582,7 +593,9 @@ export class Engine {
     // 블록은 마지막 말에 있는 것만 실행한다. 도구를 쓰다가 앞서 적은 것은 실행하지 않았다고 알린다.
     const at = live.text.lastIndexOf(e.text.trim()), missed = at > 0 ? parseReply(live.text.slice(0, at)).actions.map(brief) : [];
     if (missed.length) reply.errors.push(`these actions were in an earlier message of your turn and did not run: ${missed.join('; ')}. Put the ones you still want in your final message`);
-    this.settle(this.act(pid, messageId, reply.actions, reply.errors, run.meta.chain ?? START).catch((err) => log('명령 처리 실패:', err)), () => this.pump(pid));
+    this.settle(this.act(pid, messageId, reply.actions, reply.errors, run.meta.chain ?? START).catch((err) => { log('명령 처리 실패:', err); return false; })
+      // 조회나 오류로 턴이 이어지면 그 턴의 답을 알린다.
+      .then((more) => { if (!more && reply.body && this.store.project(pid)) this.emit(replyNotice(pid, run.id)); }), () => this.pump(pid));
   }
 
   private remember(run: RunRow, lastMessage: number): void {
@@ -647,8 +660,8 @@ export class Engine {
 
   // ── 명령
 
-  /** 데몬 명령이 없으면 기다리는 일 없이 끝나, 바로 다음 tick이 결과를 본다. */
-  private async act(pid: string, mid: number, actions: Action[], errors: string[], chain: Chain): Promise<void> {
+  /** 데몬 명령이 없으면 기다리는 일 없이 끝나, 바로 다음 tick이 결과를 본다. 결과를 보러 턴이 이어지면 true다. */
+  private async act(pid: string, mid: number, actions: Action[], errors: string[], chain: Chain): Promise<boolean> {
     const results: string[] = errors.map((e) => `action error: ${e}`), { depth } = chain;
     let reads = false, late = false;
     // 같은 블록의 뒤 명령은 앞에서 붙인 이름으로 새 작업을 가리킨다. 번호는 다음 턴에 알린다.
@@ -669,14 +682,15 @@ export class Engine {
         if (r !== null) { results.push(`${brief(a)} →\n${r}`); reads = true; }
       } catch (e) { results.push(`${brief(a)} failed: ${errorText(e)}`); }
     }
-    if (!results.length || !this.store.project(pid)) return;
+    if (!results.length || !this.store.project(pid)) return false;
     if (depth >= MAX_READ_TURNS) {
       this.store.addMessage({ project_id: pid, role: 'notice', body: `조회나 오류 처리가 ${MAX_READ_TURNS}번 이어져 멈췄습니다. 계속하려면 메시지를 보내세요.` });
-      return;
+      return false;
     }
     const left = MAX_READ_TURNS - depth - 1;
     this.store.addMessage({ project_id: pid, role: 'event', state: 0, body: results.join('\n\n') + (left < 3 ? `\n\n(${left} more lookups allowed before you must answer)` : ''), meta: { ...chain, kind: reads ? 'lookup' : 'error', depth: depth + 1 } });
     if (late) { this.emit({ type: 'project', id: pid }); this.tick(pid); }
+    return true;
   }
 
   private async command(a: Action, by: Caller): Promise<string | null> {
@@ -888,7 +902,7 @@ export class Engine {
   /** 결과가 충분하다고 정한다. 작업자가 성공을 보고하지 않은 작업을 총괄이 끝맺는 길이다. */
   settleTask(t: Task, reason: unknown, actor: Actor): void {
     if (reason !== undefined && typeof reason !== 'string') throw new HttpError(400, 'reason은 글이어야 합니다');
-    this.store.tx(() => {
+    const before = this.store.tx(() => {
       const now = this.store.task(t.id)!, runId = this.goals.lastRun(t.id)?.id, why = clip(reason?.trim() || '총괄이 완료로 정함', 2_000);
       if (now.status === 'queued' || now.status === 'running') throw new HttpError(409, '아직 끝나지 않은 작업입니다');
       if (this.worktrees.view(t.id)?.canIntegrate) throw new HttpError(409, '통합할 커밋이 있습니다. task integrate로 통합하고, 쓰지 않을 변경이면 task stop으로 끝내세요');
@@ -896,8 +910,10 @@ export class Engine {
       this.goals.save(t.id, {});
       this.goals.audit(t.id, actor, `완료로 정함: ${why}`, runId);
       this.store.update('tasks', { id: t.id }, { status: 'done', next_prompt: null, updated_at: Date.now() });
+      return now.status;
     });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
+    if (before !== 'done') this.notifyTask(t.id);
     this.pumpAll();
   }
 
@@ -965,12 +981,14 @@ export class Engine {
     return v;
   }
   async integrateWorktree(t: Task, head: unknown, actor: Actor = 'browser') {
-    return this.worktrees.integrate(t, () => this.emit({ type: 'task', projectId: t.project_id, id: t.id }), head, () => {
+    const view = await this.worktrees.integrate(t, () => this.emit({ type: 'task', projectId: t.project_id, id: t.id }), head, () => {
       const runId = this.goals.lastRun(t.id)?.id;
       this.goals.setGoal(t.id, { outcome: 'success', runId });
       this.goals.audit(t.id, actor, 'Worktree 통합', runId);
       this.store.update('tasks', { id: t.id }, { status: 'done', updated_at: Date.now() });
     });
+    if (view?.status === 'integrated') this.notifyTask(t.id); // 충돌이나 실패는 이미 알린 통합 대기가 이어지는 것이다
+    return view;
   }
   /** 사람이 이 작업을 다른 서비스로 옮기게 했다. 폴더가 비어 있으면 바로 시작한다. */
   async approveSwitch(t: Task, b: unknown): Promise<void> {
@@ -1036,6 +1054,7 @@ export class Engine {
     this.store.addMessage({ project_id: pid, role: 'event', state: 0, meta: { kind: 'task', taskId: tid, status: 'blocked', hops: chain.hops }, body: `task ${tid} blocked: ${error}` });
     this.emit({ type: 'task', projectId: pid, id: tid });
     this.emit({ type: 'project', id: pid });
+    this.notifyTask(tid, id('note')); // 실행하지 못했으니 앞선 실행의 알림과 겹치지 않게 한다
     queueMicrotask(() => this.tick(pid));
   }
 
@@ -1199,11 +1218,12 @@ export class Engine {
       reply.errors.length && `(host: part of the final block was not understood: ${clip(reply.errors.join('; '), 500)})`,
       t.next_prompt && !stopped && `(host: an instruction sent during this run was not delivered; it goes out with the next task.send)`];
     const report = (more?: string) => this.reportTask(run, e, goal.outcome, result, chain, [...note, more].filter(Boolean).join('\n'), halted, more !== undefined);
-    if (host) return () => this.settle(this.actTask(t.id, run.id, actions, chain).then((more) => { if (more !== null) report(more); }).catch((err) => log('작업 명령 처리 실패:', err)));
+    if (host) return () => this.settle(this.actTask(t.id, run.id, actions, chain).then((more) => { if (more !== null) { this.notifyTask(t.id); report(more); } }).catch((err) => log('작업 명령 처리 실패:', err)));
     // 결과와 함께 부탁한 명령은 결과를 바꾸지 않는다. 마친 뒤 함께 알린다.
-    if (claim && !stopped && actions.length) return () => this.settle(this.runCommands(t.id, actions, chain).then(({ results: got, sent }) =>
-      report([...got, ...(sent.length ? [`(host: message sent to ${sent.join(', ')})`] : [])].join('\n'))).catch((err) => log('작업 명령 처리 실패:', err)));
+    if (claim && !stopped && actions.length) return () => { this.notifyTask(t.id); this.settle(this.runCommands(t.id, actions, chain).then(({ results: got, sent }) =>
+      report([...got, ...(sent.length ? [`(host: message sent to ${sent.join(', ')})`] : [])].join('\n'))).catch((err) => log('작업 명령 처리 실패:', err))); };
     report();
+    return () => this.notifyTask(t.id);
   }
 
   /** A hub interruption can leave command effects unknown. Never replay those commands. */
@@ -1212,16 +1232,17 @@ export class Engine {
     // 0.4.12까지의 자동 검토 메시지. 이제는 작업의 결과를 보통 턴에서 정한다.
     this.store.run("UPDATE messages SET state=1 WHERE state=4 OR (state=2 AND json_extract(meta,'$.automaticReview')=1)");
     for (const t of this.store.all<Task>(`SELECT t.* FROM tasks t JOIN task_log l ON t.id=l.task_id AND l.kind='queue-state'
-      WHERE t.status='blocked' AND CASE WHEN l.kind='queue-state' AND json_valid(l.body) THEN json_extract(l.body,'$.hostRun') IS NOT NULL END`)) this.store.tx(() => {
+      WHERE t.status='blocked' AND CASE WHEN l.kind='queue-state' AND json_valid(l.body) THEN json_extract(l.body,'$.hostRun') IS NOT NULL END`)) if (this.store.tx(() => {
       const state = this.goals.state(t.id), runId = state.hostRun;
-      if (!runId || this.goals.lastRun(t.id)?.id !== runId) return;
+      if (!runId || this.goals.lastRun(t.id)?.id !== runId) return false;
       const reason = '허브가 호스트 명령 처리 중 중단되었습니다. 외부 효과가 있었는지 알 수 없어 명령을 다시 실행하지 않았습니다';
       this.goals.save(t.id, { ...state, hostRun: undefined });
       this.goals.setGoal(t.id, { outcome: 'review', runId, reason });
       this.goals.audit(t.id, 'scheduler', reason, runId);
       this.store.addMessage({ project_id: t.project_id, role: 'event', state: 0, meta: { kind: 'task', taskId: t.id },
         body: `task ${t.id} interrupted (run ${runId}): ${reason}` });
-    });
+      return true;
+    })) this.notifyTask(t.id);
   }
 
   /** 작업 세션이 부른 데몬 명령. 돌려줄 결과가 있으면 같은 세션을 이어 돌리고 null을, 없으면 보고에 덧붙일 말을 돌려준다. */
