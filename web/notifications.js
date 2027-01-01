@@ -51,13 +51,16 @@ navigator.permissions?.query({ name: 'notifications' }).then((s) => { s.onchange
 
 // ── 알림을 눌렀을 때
 // 대화 입력은 프로젝트마다 저장되지만 다른 입력은 화면을 옮기면 사라진다. 처음 값과 달라진 입력이 남아 있으면 옮기지 않는다.
-const before = new WeakMap(), typed = new Set();
+const before = new WeakMap(), typed = new WeakSet();
 const valueOf = (el) => (el.type === 'checkbox' || el.type === 'radio' ? el.checked : el.value);
 document.addEventListener('focusin', ({ target: el }) => { if (el.matches('input, textarea, select') && !before.has(el)) before.set(el, valueOf(el)); });
 document.addEventListener('input', (e) => { if (!e.target.closest('.composer, [data-autosave]')) typed.add(e.target); }, true);
 function writing() {
-  for (const el of typed) if (!el.isConnected) typed.delete(el);
-  return !!document.querySelector('dialog[open], .savebar') || [...typed].some((el) => valueOf(el) !== (before.get(el) ?? ''));
+  if (document.querySelector('dialog[open], .savebar')) return true;
+  for (const el of document.querySelectorAll('input, textarea, select')) {
+    if (typed.has(el) && valueOf(el) !== (before.get(el) ?? '')) return true;
+  }
+  return false;
 }
 function arrive(path) {
   if (!PATH.test(path) || shown().includes(path)) return;
@@ -67,7 +70,7 @@ navigator.serviceWorker?.addEventListener('message', ({ data, ports }) => {
   if (data?.type === 'notification-ask') ports[0].postMessage(shown().includes(data.path) ? 'here' : writing() ? 'busy' : 'free');
   if (data?.type === 'notification-open') arrive(data.path);
 });
-navigator.serviceWorker?.startMessages();
+navigator.serviceWorker?.startMessages?.();
 
 // ── 띄우기
 async function worker() {
