@@ -7,6 +7,7 @@ import { Devices } from '/devices.js';
 import { HealthNotice, troubles } from '/health.js';
 import { Login } from '/lan.js';
 import { Usage } from '/usage.js';
+import { useNotifications } from '/notifications.js';
 import { Settings } from '/settings.js';
 import { ProjectForm, Setup } from '/setup.js';
 import { fitMobileViewport } from '/viewport.js';
@@ -15,6 +16,7 @@ function App() {
   const [section, id, tab, sub] = useRoute(), [online, setOnline] = useState(true);
   const { data: state, error, status } = useData('/state', (e) => e.type === 'project' || e.type === 'devices' || e.type === 'task');
   useBus((e) => { if (e.type === 'open') setOnline(true); if (e.type === 'closed') setOnline(false); });
+  useNotifications(state?.projects);
   if (status === 401) return html`<${Login} /><${Toasts} />`;
   if (!state) return html`<div class="splash">${error ?? '불러오는 중'}</div>`;
   if (section === 'setup' || !state.setup) return html`<${Setup} state=${state} kind=${section === 'setup' ? id : undefined} step=${tab} /><${Toasts} />`;
