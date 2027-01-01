@@ -5,7 +5,7 @@ import type { IncomingMessage } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { childEnv, kill, launch, which } from '../cli/process.ts';
-import { HttpError, log } from '../util.ts';
+import { HttpError, id, log } from '../util.ts';
 
 const RATE = 16_000, HEADER = 44;
 export const MAX_SECONDS = 120;
@@ -14,10 +14,26 @@ const PREFIX = 'aoz-dictation-';
 /** 설치를 확인한 결과를 다시 쓰는 시간. 안 될 때는 고친 뒤 곧 알아보도록 짧게 둔다. */
 const FRESH_OK = 10 * 60_000, FRESH_BAD = 20_000;
 
-export interface DictationOptions { find?: (name: string) => string | null; model?: string; temp?: string; timeout?: number; probeTimeout?: number }
+export interface DictationOptions {
+  find?: (name: string) => string | null;
+  /** whisper.cpp가 읽는 모델의 후보. 앞의 것을 먼저 쓴다. */
+  shared?: string[];
+  /** openai-whisper가 읽는 모델 */
+  model?: string;
+  temp?: string; timeout?: number; probeTimeout?: number;
+  /** 데몬이 강제로 죽었을 때 다음 데몬이 찾아 멈추도록 적어 둔다. */
+  track?: (child: ChildProcess, runId: string, before: number) => void;
+}
+/** 변환 방법 하나. checks: 모델을 읽지 않고 실행되는지만 보는 명령 */
+interface Engine { name: string; file: string; args: (audio: string, out: string, seconds: number) => string[]; checks: [string, string[]][] }
 export interface DictationView { available: boolean; reason: string }
 
-/** 브라우저가 만드는 44바이트 헤더의 WAV만 받는다. 다른 조각이 낀 파일은 ffmpeg에 넘기지 않는다. */
+/** 같은 컴퓨터의 다른 Zeta 앱이 받아 둔 large-v3 모델. 읽기만 하고, 그 앱의 폴더에 쓰거나 모델을 내려받지 않는다. */
+export function sharedModels(home = homedir(), platform: string = process.platform): string[] {
+  return platform !== 'darwin' ? [] : ['note-zeta', 'diary-zeta'].map((app) => join(home, 'Library', 'Application Support', `dev.bugcaptor.${app}`, 'models', 'ggml-large-v3.bin'));
+}
+
+/** 브라우저가 만드는 44바이트 헤더의 WAV만 받는다. 다른 조각이 낀 파일은 CLI에 넘기지 않는다. */
 export function checkWav(b: Buffer): void {
   const at = (s: string, i: number): boolean => b.toString('latin1', i, i + s.length) === s;
   if (b.length < HEADER || !at('RIFF', 0) || !at('WAVE', 8) || !at('fmt ', 12) || b.readUInt32LE(16) !== 16 || !at('data', 36)
@@ -42,10 +58,16 @@ async function readWav(req: IncomingMessage): Promise<Buffer> {
   return wav;
 }
 
-/** 이 컴퓨터의 openai-whisper로 한국어를 받아쓴다. 음성과 글은 변환하는 동안의 임시 폴더에만 있고 로그에도 남기지 않는다. */
+/**
+ * 이 컴퓨터의 Whisper로 한국어를 받아쓴다. whisper.cpp와 이미 받아 둔 모델이 있으면 그것을, 없으면 openai-whisper를 쓴다.
+ * 변환할 때마다 CLI를 따로 띄우고 끝나면 함께 사라지므로, 모델은 변환하는 동안에만 메모리에 있다.
+ * 음성과 글은 변환하는 동안의 임시 폴더에만 있고 로그에도 남기지 않는다.
+ */
 export class Dictation {
   private find: (name: string) => string | null;
+  private shared: string[];
   private model: string;
+  private track: DictationOptions['track'];
   private temp: string;
   private timeout: number;
   private probeTimeout: number;
@@ -53,12 +75,14 @@ export class Dictation {
   private closed = false;
   private children = new Set<ChildProcess>();
   private dirs = new Set<string>();
-  private probe: { key: string; until: number; ok: Promise<boolean> } | null = null;
+  private probes = new Map<string, { until: number; ok: Promise<boolean> }>();
 
   constructor(o: DictationOptions = {}) {
     this.find = o.find ?? which;
-    // 이름이 아니라 파일 경로로 넘기므로 whisper가 모델을 내려받지 않는다.
+    this.shared = o.shared ?? sharedModels();
+    // 이름이 아니라 파일 경로로 넘기므로 openai-whisper가 모델을 내려받지 않는다.
     this.model = o.model ?? join(homedir(), '.cache', 'whisper', 'small.pt');
+    this.track = o.track;
     this.temp = o.temp ?? tmpdir();
     this.timeout = o.timeout ?? 240_000;
     this.probeTimeout = o.probeTimeout ?? 30_000;
@@ -83,24 +107,23 @@ export class Dictation {
     this.busy = true;
     let dir = '';
     try {
-      const { whisper, reason } = await this.ready();
-      if (reason) throw new HttpError(503, reason);
+      const { engine, reason } = await this.ready();
+      if (!engine) throw new HttpError(503, reason);
       if (this.closed || signal?.aborted) throw new HttpError(503, '음성 변환을 멈췄습니다');
       this.sweep();
       dir = mkdtempSync(join(this.temp, `${PREFIX}${process.pid}-`)); // 만든 사용자만 열 수 있는 폴더다
       this.dirs.add(dir);
       const audio = join(dir, 'audio.wav');
       await writeFile(audio, wav, { flag: 'wx', mode: 0o600 });
-      const end = await this.run(whisper!, [audio, '--model', this.model, '--language', 'ko', '--task', 'transcribe', '--fp16', 'False',
-        '--condition_on_previous_text', 'False', '--verbose', 'False', '--output_format', 'txt', '--output_dir', dir], this.timeout, dir, signal);
+      const end = await this.run(engine.file, engine.args(audio, dir, (wav.length - HEADER) / (RATE * 2)), this.timeout, dir, signal, true);
       if (end === 'stopped') throw new HttpError(503, '음성 변환을 멈췄습니다');
       if (end === 'timeout') throw new HttpError(504, '음성 변환이 너무 오래 걸려 멈췄습니다. 더 짧게 나누어 말해 보세요');
-      // whisper는 변환하지 못해도 0으로 끝날 수 있다. 그때는 결과 파일이 없다.
+      // 두 CLI 모두 변환하지 못하고도 0으로 끝날 수 있다. 그때는 결과 파일이 없다.
       const text = end === 0 ? await readFile(join(dir, 'audio.txt'), 'utf8').catch(() => null) : null;
       if (text === null) {
-        this.probe = null;
-        log('음성 변환 실패: whisper 종료', end);
-        throw new HttpError(502, '음성을 글로 바꾸지 못했습니다. 허브의 openai-whisper 설치를 확인하세요');
+        this.probes.clear();
+        log(`음성 변환 실패: ${engine.name} 종료`, end);
+        throw new HttpError(502, `음성을 글로 바꾸지 못했습니다. 허브의 ${engine.name}와 음성 모델을 확인하세요`);
       }
       return text.normalize('NFC').replace(/\s+/g, ' ').trim();
     } catch (e) {
@@ -120,32 +143,42 @@ export class Dictation {
     for (const d of this.dirs) this.drop(d);
   }
 
-  private async ready(): Promise<{ whisper: string | null; reason: string }> {
-    const whisper = this.find('whisper'), ffmpeg = this.find('ffmpeg'), lacks: string[] = [];
+  /** 쓸 수 있는 방법을 고른다. 모델은 있는지만 보고 읽지 않는다. */
+  private async ready(): Promise<{ engine?: Engine; reason: string }> {
+    const cpp = this.find('whisper-cli'), shared = this.shared.find(present), whisper = this.find('whisper'), ffmpeg = this.find('ffmpeg'), small = present(this.model);
+    const engines: Engine[] = [];
+    if (cpp && shared) engines.push({ name: 'whisper.cpp', file: cpp, checks: [[cpp, ['--help']]],
+      // -nt는 30초마다 기계적으로 끊어 경계의 말이 잘린다. 긴 음성은 말이 끝난 곳에서 이어 가게 한다. 글 파일에는 어느 쪽이든 시각이 없다.
+      args: (audio, out, seconds) => ['-m', shared, '-l', 'ko', '-f', audio, '-otxt', '-of', join(out, 'audio'), ...(seconds <= 30 ? ['-nt'] : []), '-np'] });
+    if (whisper && ffmpeg && small) engines.push({ name: 'openai-whisper', file: whisper, checks: [[whisper, ['--help']], [ffmpeg, ['-version']]],
+      args: (audio, out) => [audio, '--model', this.model, '--language', 'ko', '--task', 'transcribe', '--fp16', 'False',
+        '--condition_on_previous_text', 'False', '--verbose', 'False', '--output_format', 'txt', '--output_dir', out] });
+    // 파일이 있어도 라이브러리가 어긋나 실행되지 않을 수 있다.
+    for (const engine of engines) if ((await Promise.all(engine.checks.map(([file, args]) => this.works(file, args)))).every(Boolean)) return { engine, reason: '' };
+    if (engines.length) return { reason: `허브 컴퓨터에서 ${engines.map((e) => e.name).join('와 ')}가 실행되지 않습니다. 터미널에서 확인하고(${engines.map((e) => (e.name === 'whisper.cpp' ? 'whisper-cli --help' : 'whisper --help와 ffmpeg -version')).join(', ')}) 다시 설치하세요.` };
+    if (shared) return { reason: '허브 컴퓨터에 whisper.cpp를 설치하세요(macOS는 brew install whisper.cpp). 음성 모델은 이미 있는 것을 함께 씁니다.' };
+    const lacks: string[] = [];
     if (!whisper) lacks.push('openai-whisper를 설치하세요(macOS는 brew install openai-whisper, 다른 OS는 pipx install openai-whisper).');
     if (!ffmpeg) lacks.push('ffmpeg를 설치하세요(macOS는 brew install ffmpeg).');
-    if (!this.hasModel()) lacks.push('Whisper 다국어 small 모델이 없습니다. 터미널에서 whisper --model small --language ko <음성 파일>을 한 번 실행하면 받습니다. 영어 전용 small.en은 쓸 수 없습니다.');
-    if (lacks.length) return { whisper, reason: `허브 컴퓨터에 받아쓰기 준비가 필요합니다. ${lacks.join(' ')}` };
-    // 파일이 있어도 라이브러리가 어긋나 실행되지 않을 수 있다.
-    return { whisper, reason: await this.works(whisper!, ffmpeg!) ? '' : '허브 컴퓨터에서 openai-whisper나 ffmpeg가 실행되지 않습니다. 터미널에서 whisper --help와 ffmpeg -version을 확인하고 다시 설치하세요.' };
+    if (!small) lacks.push('Whisper 다국어 small 모델이 없습니다. 터미널에서 whisper --model small --language ko <음성 파일>을 한 번 실행하면 받습니다. 영어 전용 small.en은 쓸 수 없습니다.');
+    return { reason: `허브 컴퓨터에 받아쓰기 준비가 필요합니다. ${lacks.join(' ')}${this.shared.length ? ` 또는 Note Zeta나 Diary Zeta에서 large-v3 음성 모델을 받고 ${cpp ? '' : 'whisper.cpp를 설치해 '}함께 쓸 수 있습니다.` : ''}` };
   }
-  private hasModel(): boolean { try { const s = statSync(this.model); return s.isFile() && s.size > 0; } catch { return false; } }
 
-  private works(whisper: string, ffmpeg: string): Promise<boolean> {
-    const key = `${whisper}\n${ffmpeg}`;
-    if (this.probe?.key === key && this.probe.until > Date.now()) return this.probe.ok;
-    const run = (file: string, args: string[]): Promise<boolean> => this.run(file, args, this.probeTimeout, this.temp).then((end) => end === 0, () => false);
-    const probe = { key, until: Infinity, ok: Promise.all([run(whisper, ['--help']), run(ffmpeg, ['-version'])]).then((r) => r.every(Boolean)) };
+  private works(file: string, args: string[]): Promise<boolean> {
+    const known = this.probes.get(file);
+    if (known && known.until > Date.now()) return known.ok;
+    const probe = { until: Infinity, ok: this.run(file, args, this.probeTimeout, this.temp).then((end) => end === 0, () => false) };
     void probe.ok.then((ok) => { probe.until = Date.now() + (ok ? FRESH_OK : FRESH_BAD); });
-    this.probe = probe;
+    this.probes.set(file, probe);
     return probe.ok;
   }
 
   /** 끝날 때까지 기다린다. 출력에는 음성의 내용이 섞일 수 있어 읽지 않고 버린다. */
-  private run(file: string, args: string[], timeout: number, cwd: string, signal?: AbortSignal): Promise<number | null | 'timeout' | 'stopped'> {
+  private run(file: string, args: string[], timeout: number, cwd: string, signal?: AbortSignal, heavy = false): Promise<number | null | 'timeout' | 'stopped'> {
     return new Promise((resolve, reject) => {
       if (this.closed || signal?.aborted) return resolve('stopped');
-      const child = launch(file, args, cwd, childEnv());
+      const run = id('dictation'), before = Date.now(), child = launch(file, args, cwd, childEnv(heavy ? { AOZ_RUN: run } : {}));
+      if (heavy) this.track?.(child, run, before);
       let why: 'timeout' | 'stopped' | null = null;
       const halt = (w: 'timeout' | 'stopped'): void => { why ??= w; kill(child, true); }, stop = (): void => halt('stopped');
       const timer = setTimeout(() => halt('timeout'), timeout);
@@ -153,7 +186,13 @@ export class Dictation {
       this.children.add(child);
       signal?.addEventListener('abort', stop, { once: true });
       child.once('error', (e) => { settle(); reject(e); });
-      child.once('exit', (code) => { settle(); child.stdout!.destroy(); child.stderr!.destroy(); resolve(why ?? (this.closed ? 'stopped' : code)); });
+      child.once('exit', (code) => {
+        settle();
+        // CLI가 먼저 죽고 그것이 띄운 명령만 남을 수 있다.
+        if (process.platform !== 'win32') try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* 남은 것이 없다 */ }
+        child.stdout!.destroy(); child.stderr!.destroy();
+        resolve(why ?? (this.closed ? 'stopped' : code));
+      });
       child.stdout!.resume(); child.stderr!.resume();
       child.stdin!.on('error', () => {});
       child.stdin!.end();
@@ -176,6 +215,7 @@ export class Dictation {
   }
 }
 
+const present = (file: string): boolean => { try { const s = statSync(file); return s.isFile() && s.size > 0; } catch { return false; } };
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; }
 }

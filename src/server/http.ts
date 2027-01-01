@@ -6,6 +6,7 @@ import type { Server as NetServer, Socket } from 'node:net';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { track } from '../cli/orphans.ts';
 import { capture } from '../cli/process.ts';
 import { readConfig, saveConfig } from '../config.ts';
 import { backendId } from '../device/device.ts';
@@ -87,7 +88,7 @@ export class HttpHub {
   private lanTurn: Promise<void> = Promise.resolve();
   private networkChecks = 0;
   private browsers: Browsers;
-  private dictation = new Dictation();
+  private dictation = new Dictation({ track });
   private repo: string | null = null;
   private wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
   private routes: [string, RegExp, Handler][] = [];
