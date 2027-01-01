@@ -262,6 +262,35 @@ test('프로젝트 목록 진행·대기 아이콘과 숫자, 접근성 및 좁�
   });
 });
 
+test('프로젝트 설정에서 같은 이름과 경로의 폴더를 기기별로 구분해 연결한다', { timeout }, async (t) => {
+  const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device');
+  await hub.api('POST', '/setup', { done: true });
+  const local = (await hub.api('GET', '/state')).devices[0];
+  const remote = (await device.api('GET', '/state')).devices[0].id;
+  await device.api('POST', `/devices/${remote}/call`, { method: 'device.rename', params: { name: '작업 노트북' } });
+  const { code } = await hub.api('POST', '/pair-code');
+  await device.api('POST', '/link', { url: hub.origin, code });
+  await eventually(async () => (await hub.api('GET', '/state')).devices.some((d: any) => d.id === remote && d.online), '노트북 연결');
+  const path = join(f.home, 'demo');
+  mkdirSync(path);
+  const register = (id: string) => hub.api('POST', `/devices/${id}/call`, { method: 'folders.add', params: { path, access: 'work' } });
+  const a = await register(local.id), b = await register(remote);
+  const { id } = await hub.api('POST', '/projects', { name: '폴더 선택', backend: 'claude', folders: [] });
+  await browser(f.home, hub.origin, async (page) => {
+    await page.open(`/p/${id}/settings`);
+    const select = 'select[aria-label="폴더 연결"]';
+    const groups = `[...document.querySelectorAll('${select} optgroup')]`;
+    await page.wait(`${groups}.length === 2`, '기기별 폴더 그룹');
+    assert.deepEqual(await page.js(`Object.fromEntries(${groups}.map(g => [g.label, [...g.children].map(o => o.value)]))`),
+      { [local.name]: [`${local.id} ${a.id}`], '작업 노트북': [`${remote} ${b.id}`] });
+    await page.fill(select, `${remote} ${b.id}`, 'change');
+    await page.text('.linked', '작업 노트북');
+    assert.deepEqual(await page.js(`${groups}.map(g => g.label)`), [local.name]);
+    await page.fill(select, `${local.id} ${a.id}`, 'change');
+    await page.wait(`!${el(select)} && document.querySelectorAll('.linked li').length === 2`, '모두 연결하면 선택창 숨김');
+  });
+});
+
 test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경합·목표 의존성', { timeout }, async (t) => {
   const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device');
   await hub.api('POST', '/setup', { done: true });

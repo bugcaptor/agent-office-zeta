@@ -181,18 +181,26 @@ function Settings({ view, state }) {
 function Folders({ pid, linked, state }) {
   const all = state.devices.flatMap((d) => d.folders.map((f) => ({ ...f, device: d })));
   const find = (l) => all.find((f) => f.id === l.folder_id && f.device.id === l.device_id);
-  const free = all.filter((f) => !linked.some((l) => l.folder_id === f.id && l.device_id === f.device.id));
+  const groups = state.devices.map((device) => ({
+    device,
+    folders: device.folders.filter((f) => !linked.some((l) => l.device_id === device.id && l.folder_id === f.id)),
+  })).filter((group) => group.folders.length);
   const put = (folders) => attempt(() => api('PUT', `/projects/${pid}/folders`, { folders }));
   const add = (key) => {
-    const f = free.find((x) => `${x.device.id} ${x.id}` === key);
-    if (!f) return;
-    put([...linked, { device_id: f.device.id, folder_id: f.id }]);
+    const [device_id, folder_id] = key.split(' ');
+    if (groups.some((g) => g.device.id === device_id && g.folders.some((f) => f.id === folder_id)))
+      put([...linked, { device_id, folder_id }]);
   };
   return html`<fieldset><legend>폴더</legend>
     ${linked.length === 0 && html`<p class="dim">연결한 폴더가 없으면 대화만 할 수 있습니다.</p>`}
     <ul class="linked">${linked.map((l) => { const f = find(l); return html`<li key=${l.label}><${Icon} name="folder" /><div><b>${l.label}</b><small>${f ? `${f.device.name}${f.device.online ? '' : ' (꺼짐)'}, ${f.path}, ${ACCESS[f.access]}` : '기기에서 등록이 풀린 폴더'}</small>
       <input aria-label=${`${l.label} 설명`} placeholder="무엇이 있는 폴더인지 (선택)" value=${l.note} onChange=${(e) => put(linked.map((x) => (x === l ? { ...x, note: e.target.value } : x)))} /></div>
       <button type="button" class="ghost" aria-label=${`${l.label} 연결 풀기`} onClick=${() => put(linked.filter((x) => x !== l))}><${Icon} name="close" /></button></li>`; })}</ul>
-    ${free.length > 0 && html`<select aria-label="폴더 연결" value="" onChange=${(e) => { add(e.target.value); e.target.value = ''; }}><option value="">폴더 연결하기</option>${free.map((f) => html`<option value=${`${f.device.id} ${f.id}`}>${f.name} (${f.device.name}, ${f.path})</option>`)}</select>`}
+    ${groups.length > 0 && html`<select aria-label="폴더 연결" value="" onChange=${(e) => { add(e.target.value); e.target.value = ''; }}>
+      <option value="">폴더 연결하기</option>
+      ${groups.map(({ device, folders }) => html`<optgroup key=${device.id} label=${device.name + (device.online ? '' : ' (꺼짐)')}>
+        ${folders.map((f) => html`<option key=${f.id} value=${`${device.id} ${f.id}`}>${f.name} (${f.path})</option>`)}
+      </optgroup>`)}
+    </select>`}
     <p class="dim">여기에 없는 폴더는 <${Link} to="/devices">기기<//>에서 먼저 등록하세요.</p></fieldset>`;
 }
