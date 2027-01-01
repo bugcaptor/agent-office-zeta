@@ -214,7 +214,11 @@ button.task-checkout-trigger:is(:hover, :focus-visible) { color: var(--tie); bac
 .drafts .blank { display: grid; align-items: center; text-align: center; padding: .5rem; font-size: .8rem; color: var(--soft); overflow: auto; }
 .drafts .blank.running { animation: pulse 1.8s ease-in-out infinite; } .drafts .blank.failed { color: var(--bad); }
 .drafts .chosen img { box-shadow: 0 0 0 2px var(--tie); }
-.linked { display: grid; gap: .8rem; } .linked li { display: flex; gap: .6rem; align-items: flex-start; } .linked li > div { flex: 1; min-width: 0; display: grid; gap: .2rem; } .linked small, .folders small { overflow-wrap: anywhere; } .linked:empty { display: none; }
+.linked { display: grid; } .linked small, .folders small { overflow-wrap: anywhere; } .linked:empty { display: none; }
+.linked li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .2rem .6rem; align-items: center; padding: .7rem 0; border-top: 1px solid var(--line); } .linked li > :is(small, input) { grid-column: 1 / -1; }
+.linked .rank { padding: .05rem .45rem; border-radius: 6px; background: var(--tint); color: var(--tie); font-size: .82rem; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.linked-name { display: flex; flex-wrap: wrap; align-items: center; gap: .1rem .5rem; min-width: 0; overflow-wrap: anywhere; } .linked-actions { display: flex; } .linked-actions [aria-disabled=true] { opacity: .35; cursor: default; } .linked-status { min-height: 1.5rem; }
+@media (max-width: 720px), (pointer: coarse) { .linked-actions .ghost { width: 44px; min-height: 44px; } }
 
 .wide { max-width: 68rem; margin: 0 auto; padding: 1.25rem 1rem 3rem; gap: 2rem; } .page section { display: grid; gap: .9rem; } .page section > * { min-width: 0; } .page section > button { justify-self: start; }
 .device { padding: 1.1rem 1.2rem 1.2rem; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; } .device > header { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; } .device .title { width: auto; flex: 1 1 8rem; max-width: 16rem; font-weight: 700; font-size: 1.1rem; border-color: transparent; background: none; padding: .2rem .4rem; } .device .title:hover:not(:disabled), .device .title:focus { border-color: var(--line); } .device > header small { margin-right: auto; } .device.off { opacity: .7; }
