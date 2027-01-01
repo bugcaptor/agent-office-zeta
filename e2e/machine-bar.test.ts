@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, statfsSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { browser, el, type Browser } from './browser.ts';
-import { eventually, fixture } from './fixture.ts';
+import { eventually, fixture, pretend } from './fixture.ts';
 
 const G = 2 ** 30;
 type Load = Record<string, unknown> | null;
@@ -208,3 +210,100 @@ test('상단 바는 온라인 기기 이름 옆에 진행 중인 작업 수를 �
       { page: true, icon: true, order: true, shown: true, line: true }, `${width}px`);
   }
 }));
+
+/** 대역 없는 화면. 받은 load만 옆에 적어 둔다. */
+const record = `(() => { const Source = window.EventSource; window.__loads = null;
+  window.EventSource = class extends Source { constructor(...a) { super(...a); this.addEventListener('message', (m) => { const e = JSON.parse(m.data); if (e.type === 'load') window.__loads = e.loads; }); } };
+})()`;
+
+test('실제 기기의 디스크와 진행 중인 작업 수가 load.get과 상태에서 화면까지 이어진다', { timeout: 90_000 }, async (t) => {
+  const f = fixture(t), hub = await f.daemon('hub'), device = await f.daemon('device');
+  await hub.api('POST', '/setup', { done: true });
+  const local = (await hub.api('GET', '/state')).devices[0].id as string, { id: remote, version } = (await device.api('GET', '/state')).devices[0];
+  await device.api('POST', '/link', { url: hub.origin, code: (await hub.api('POST', '/pair-code')).code });
+  const online = (n: number) => eventually(async () => (await hub.api('GET', '/state')).devices.filter((d: any) => d.online).length === n, `기기 ${n}대 연결`);
+  await online(2);
+  for (const [id, name] of [[local, '로컬'], [remote, '원격']]) await hub.api('POST', `/devices/${id}/call`, { method: 'device.rename', params: { name } });
+  // 값을 정할 수 있는 기기. 부하를 주거나 디스크를 채우지 않고 load.get의 답만 바꾼다.
+  const answers: Record<string, Load> = { 'sim-a': load(10, 10, [disk('data', 20)]), 'sim-b': load(80, 55, [disk('safe', 30), disk('data', 96)]), 'sim-c': load(78) };
+  const runs: string[] = [], sim = (id: string, more: object) => pretend(t, hub, id, more, (m) => {
+    if (m.method === 'run.start') runs.push(m.params.runId);
+    if (m.method === 'limits.get') return { value: { backend: 'claude', at: Date.now(), now: Date.now(), windows: [{ name: '5시간', usedPercent: 12, resetsAt: null }, { name: '주간', usedPercent: 92, resetsAt: null }] } };
+    return { value: m.method === 'load.get' ? answers[id] : m.method === 'workspace.inspect' ? { workspace: { folderPath: '/sim' } } : {} };
+  });
+  const calm = await sim('sim-a', { name: '여유', version, workspaceLeases: 1, backends: [{ id: 'claude', label: 'Claude Code', kind: 'cli', ready: true, detail: '9.9.9' }], folders: [{ id: 'dir-sim', name: 'sim', path: '/sim', access: 'work' }] });
+  await sim('sim-b', { name: '압박', version });
+  await sim('sim-c', { name: '옛', version: '0.0.1' });
+  await online(5);
+
+  const add = async (device_id: string, label: string) => {
+    const path = join(f.home, label); mkdirSync(path);
+    return { device_id, label, folder_id: (await hub.api('POST', `/devices/${device_id}/call`, { method: 'folders.add', params: { path, access: 'work' } })).id as string };
+  };
+  const create = async (name: string, ...folders: object[]) => (await hub.api('POST', '/projects', { name, backend: 'claude', device_id: local, folders })).id as string;
+  const one = await create('하나', await add(local, 'near'), await add(remote, 'far')), two = await create('둘', await add(local, 'other'), { device_id: 'sim-a', label: 'sim', folder_id: 'dir-sim' });
+  const start = async (project: string, folder: string, job: string) => (await hub.api('POST', `/projects/${project}/tasks`, { folder, title: job, instructions: `Fixture job: ${job}` })).id as number;
+
+  await browser(f.home, hub.origin, async (page) => {
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: record });
+    await page.open();
+    await page.wait(`${el('.machines .run > a')} && (window.__same = true)`, '상단 바');
+    const rows = () => page.js<string[][]>(`[...document.querySelectorAll('.machines .run > a')].map(a => [...a.children].filter(e => !e.matches('.dot')).map(e => (e.getAttribute('aria-label') ?? e.textContent).replace(/\\s+/g, ' ').trim()))`);
+    const shows = (...want: string[][]) => eventually(async () => { assert.deepEqual((await rows()).filter(([name]) => !['로컬', '원격'].includes(name)), want); return true; }, '정한 기기의 내용과 차례', 20_000);
+    /** 기기마다 배지의 수가 기대와 같고 GET /api/state와도 같다. */
+    const badges = (want: Record<string, number>) => eventually(async () => {
+      const seen = Object.fromEntries((await rows()).map(([name, ...rest]) => [name, Number(/^진행 중인 작업 (\d+)개$/.exec(rest[0] ?? '')?.[1] ?? 0)]));
+      const all = { 로컬: 0, 원격: 0, 여유: 0, 압박: 0, 옛: 0, ...want };
+      assert.deepEqual(seen, all);
+      assert.deepEqual(Object.fromEntries((await hub.api('GET', '/state')).devices.map((d: any) => [d.name, d.runningTasks])), all);
+      return true;
+    }, '진행 중인 작업 수');
+
+    // 급한 기기와 지표가 왼쪽. 안전한 값은 숨기고, 디스크를 모르는 옛 버전은 CPU만 보인다.
+    const pressed = ['압박', '디스크 data 96% 40GB 남음 위험', 'CPU 80% 주의', 'RAM 55%'], old = ['옛', '0.0.1', 'CPU 78% 주의'];
+    await shows(pressed, old, ['여유']);
+    // 두 실제 데몬이 잰 디스크는 이 컴퓨터의 값과 같고, 설명에는 늘, 상단에는 급할 때만 나온다.
+    for (const [id, name] of [[local, '로컬'], [remote, '원격']]) await eventually(async () => {
+      const [l, tip, row] = await page.js(`(() => { const a = [...document.querySelectorAll('.machines .run > a')].find(a => a.querySelector('b').textContent === ${JSON.stringify(name)}); return [window.__loads[${JSON.stringify(id)}], a.title, a.textContent.replace(/\\s+/g, ' ')]; })()`);
+      const fs = statfsSync(process.platform === 'win32' ? `${process.env.SystemDrive}\\` : '/'), unit = (fs as any).frsize || fs.bsize, d = l.disks[0], percent = Math.floor(100 * (d.total - d.available) / d.total);
+      assert.equal(d.total, fs.blocks * unit);
+      assert.ok(Math.abs(d.available - fs.bavail * unit) < 5 * G);
+      assert.ok(tip.includes(`\n디스크 ${d.label} ${percent}%, `), tip);
+      assert.equal(row.includes(`디스크 ${d.label}`), percent >= 50 || d.available < 10 * G, row);
+      return true;
+    }, `${name}의 디스크`, 20_000);
+
+    // 하단 구독 바는 안전한 값도 그대로 보인다.
+    await page.text('.quota', '5시간12%주간92%');
+
+    // 총괄 대화는 세지 않는다.
+    await hub.api('POST', `/projects/${one}/messages`, { text: '브라우저 첫 메시지' });
+    await page.wait(`document.querySelector('.projects')?.textContent.includes('답하는 중')`, '총괄 대화');
+    await badges({});
+    f.release('chat');
+    // 새로고침 없이 여러 프로젝트의 작업을 기기별로 더하고, 같은 폴더를 기다리는 작업은 뺀다. 지표를 모두 숨긴 기기에도 보인다.
+    await start(one, 'near', 'hold'); await start(two, 'other', 'hold'); await start(one, 'far', 'worker-stop'); await start(two, 'sim', 'hold');
+    await start(one, 'near', 'after');
+    await badges({ 로컬: 2, 원격: 1, 여유: 1 });
+    assert.equal((await hub.api('GET', '/state')).projects.find((p: any) => p.id === one).queuedTasks, 1);
+    await shows(pressed, old, ['여유', count(1)]);
+    f.release('worker-stop');
+    await badges({ 로컬: 2, 여유: 1 });
+    await hub.api('PUT', '/task-queue', { paused: true });
+    f.release('hold');
+    await badges({ 여유: 1 });
+
+    // 다음 load로 차례가 바뀌고, 꺼진 기기는 지표와 수를 숨긴다.
+    Object.assign(answers, { 'sim-a': load(1, 1, [{ label: 'data', total: 100 * G, available: 2 * G }]), 'sim-b': load(1, 1, [disk('data', 49)]) });
+    await shows(['여유', count(1), '디스크 data 98% 2.0GB 남음 위험'], old, ['압박']);
+    calm.send(JSON.stringify({ t: 'event', runId: runs[0], seq: 1, event: { t: 'end', ok: true, text: '```aoz\n{"do":"task.result","status":"success"}\n```' } }));
+    await badges({});
+    calm.terminate();
+    await shows(old, ['여유', '꺼짐'], ['압박']);
+    await device.stop();
+    await eventually(async () => { assert.deepEqual((await rows()).find(([name]) => name === '원격'), ['원격', '꺼짐']); return true; }, '꺼진 원격 기기');
+    await device.start();
+    await eventually(async () => { const row = (await rows()).find(([name]) => name === '원격')!; return !/꺼짐|재는 중|값 없음/.test(row.join()); }, '다시 켠 원격 기기', 30_000);
+    assert.equal(await page.js('window.__same'), true);
+  });
+});

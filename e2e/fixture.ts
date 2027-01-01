@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import type { TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { WebSocket } from 'ws';
 
 export const root = resolve(import.meta.dirname, '..');
 const windows = process.platform === 'win32';
@@ -109,6 +110,18 @@ export function fixture(t: TestContext, instrumentGit = false) {
 }
 
 export type Daemon = Awaited<ReturnType<ReturnType<typeof fixture>['daemon']>>;
+
+/** 정해 준 정보와 답을 보내는 기기를 페어링한다. 돌려준 연결로 이벤트를 보내거나 끊을 수 있다. */
+export async function pretend(t: TestContext, hub: Daemon, id: string, more: object, answer: (m: any) => object | null): Promise<WebSocket> {
+  const info = { id, name: id, platform: 'linux', version: '0', backends: [], folders: [], ...more }, { code } = await hub.api('POST', '/pair-code');
+  const { token } = await (await fetch(`${hub.origin}/pair`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-aoz': '1' }, body: JSON.stringify({ code, info }) })).json() as { token: string };
+  const ws = new WebSocket(`${hub.origin.replace('http', 'ws')}/device`, { headers: { authorization: `Bearer ${token}`, 'x-aoz-device': id } });
+  t.after(() => ws.terminate());
+  await new Promise((ok, no) => { ws.once('open', ok); ws.once('error', no); });
+  ws.on('message', (data) => { const m = JSON.parse(String(data)), a = m.t === 'call' ? answer(m) : null; if (a) ws.send(JSON.stringify({ t: 'result', n: m.n, ...a })); });
+  ws.send(JSON.stringify({ t: 'info', info }));
+  return ws;
+}
 
 export async function project(hub: Daemon, target: string, path: string, name: string, access = 'work') {
   const { id: folder } = await hub.api('POST', `/devices/${target}/call`, { method: 'folders.add', params: { path, access } });

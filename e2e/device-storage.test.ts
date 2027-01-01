@@ -4,11 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statfsSync, w
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test, type TestContext } from 'node:test';
-import { WebSocket } from 'ws';
+import { test } from 'node:test';
 import { LoadMeter, publicLoad } from '../src/device/load.ts';
 import { cleanDisks, DiskMeter, mainVolumes, type Disk } from '../src/device/storage.ts';
-import { eventually, fixture, type Daemon } from './fixture.ts';
+import { eventually, fixture, pretend } from './fixture.ts';
 
 const timeout = 55_000, windows = process.platform === 'win32';
 const slow = { wait: 8_000 }; // 첫 값을 꼭 받아야 하는 검사는 오래 기다린다
@@ -30,17 +29,6 @@ async function watch(origin: string, ok: (event: any) => boolean): Promise<any> 
     }
   }
   throw new Error('기다린 이벤트가 오지 않았습니다');
-}
-
-/** 정해 준 정보와 답을 보내는 기기를 페어링한다. */
-async function pretend(t: TestContext, hub: Daemon, id: string, more: object, answer: (m: any) => object | null): Promise<void> {
-  const info = { id, name: id, platform: 'linux', version: '0', backends: [], folders: [], ...more }, { code } = await hub.api('POST', '/pair-code');
-  const { token } = await (await fetch(`${hub.origin}/pair`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-aoz': '1' }, body: JSON.stringify({ code, info }) })).json() as { token: string };
-  const ws = new WebSocket(`${hub.origin.replace('http', 'ws')}/device`, { headers: { authorization: `Bearer ${token}`, 'x-aoz-device': id } });
-  t.after(() => ws.terminate());
-  await new Promise((ok, no) => { ws.once('open', ok); ws.once('error', no); });
-  ws.on('message', (data) => { const m = JSON.parse(String(data)), a = m.t === 'call' ? answer(m) : null; if (a) ws.send(JSON.stringify({ t: 'result', n: m.n, ...a })); });
-  ws.send(JSON.stringify({ t: 'info', info }));
 }
 
 test('이 컴퓨터의 디스크를 실제로 재고, 같은 볼륨은 한 번만, 경로 없이 알린다', { timeout }, async (t) => {
