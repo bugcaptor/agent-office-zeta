@@ -12,5 +12,9 @@ export interface Dictation {
   /** 바로 버린다. 이후 아무 콜백도 부르지 않는다. */
   abort(): void;
 }
+/** 기기 안 음성 인식 기능이 있는지 바로 본다. 있으면 빈 문자열, 없으면 한국어 안내. */
 export function dictationIssue(): string;
+/** 한국어 모델까지 준비되었는지 브라우저에 묻는다. 쓸 수 있으면 빈 문자열, 아니거나 알 수 없으면 한국어 안내. 거부하지 않는다. */
+export function browserDictationIssue(): Promise<string>;
+/** 기기 안에서만 인식한다. 그렇게 할 수 없으면 시작하지 않고 onEnd로 알린다. */
 export function startDictation(events: DictationEvents): Dictation;

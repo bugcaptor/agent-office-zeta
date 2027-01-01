@@ -1,31 +1,70 @@
-// 브라우저에 든 음성 인식으로 한국어를 받아쓴다. 소리를 저장하거나 우리 서버로 보내지 않는다.
+// 브라우저에 든 음성 인식으로 한국어를 받아쓴다. 기기 안에서 처리할 때만 쓰고 소리를 저장하거나 밖으로 보내지 않는다.
+// 기기 안에서 못 하면 쓸 수 없다고 알린다. 언어 모델을 설치하거나 원격 인식으로 바꾸지 않는다.
 // 화면을 모르는 모듈이다. 탭 숨김과 화면 전환에서 멈추는 일, 글을 넣는 일은 부르는 쪽이 한다.
 
 const STOP_WAIT = 5000; // 멈추라고 한 뒤 브라우저가 마지막 결과와 종료를 알릴 때까지 기다리는 시간
+const CHECK_WAIT = 5000; // 한국어 모델이 있는지 브라우저가 답할 때까지 기다리는 시간
 const KEYBOARD = '기기 키보드의 받아쓰기(마이크 단추)를 쓰거나 글로 입력하세요.';
 const SILENT = '들린 말이 없습니다. 마이크가 켜져 있는지 확인하고 다시 시도하세요.';
 const UNCLEAR = '말을 알아듣지 못했습니다. 마이크 가까이에서 다시 말해 보세요.';
 const PENDING = '마지막 말을 확정하지 못하고 음성 인식이 끝났습니다. 입력된 내용을 확인하세요.';
 const NOT_STARTED = `음성 인식을 시작하지 못했습니다. 잠시 뒤 다시 시도하거나 ${KEYBOARD}`;
 const DENIED = `마이크를 쓸 수 없게 막혀 있습니다. 주소창 옆의 사이트 설정과 운영체제 설정에서 마이크를 허용한 뒤 다시 시도하거나 ${KEYBOARD}`;
+const NO_LOCAL = `이 브라우저는 기기 안에서만 처리하는 음성 인식을 지원하지 않습니다. 음성을 외부로 보내지 않도록 받아쓰기를 막았습니다. ${KEYBOARD}`;
+const NO_KOREAN = `이 브라우저는 기기 안에서 한국어를 받아쓰지 못합니다. ${KEYBOARD}`;
+const NO_MODEL = `이 주소에서 쓸 수 있는 한국어 음성 모델이 이 브라우저에 없습니다. 모델을 자동으로 설치하지 않습니다. ${KEYBOARD}`;
+const UNKNOWN = `기기 안에서 한국어를 받아쓸 수 있는지 확인하지 못했습니다. 잠시 뒤 다시 시도하거나 ${KEYBOARD}`;
+const AVAILABILITY = { available: '', unavailable: NO_KOREAN, downloadable: NO_MODEL, downloading: NO_MODEL };
 const ERRORS = {
   'not-allowed': DENIED,
-  'service-not-allowed': `이 브라우저나 기기가 음성 인식을 허용하지 않습니다. iPhone, iPad, Mac이라면 설정에서 받아쓰기를 켜고 Safari로 여세요. 또는 ${KEYBOARD}`,
+  'service-not-allowed': `기기 안에서 한국어를 받아쓸 수 없어 시작하지 않았습니다. 한국어 음성 모델이 준비되지 않았거나 브라우저가 음성 인식을 막고 있습니다. ${KEYBOARD}`,
   'audio-capture': '마이크를 찾지 못했거나 소리를 받지 못했습니다. 마이크 연결과 다른 앱의 사용 여부를 확인하세요.',
-  network: `음성 인식 서비스에 연결하지 못했습니다. 인터넷 연결을 확인하세요. 브라우저가 이 서비스를 막기도 하므로 계속 실패하면 Chrome, Edge, Safari로 열거나 ${KEYBOARD}`,
-  'language-not-supported': `이 브라우저는 한국어 음성 인식을 지원하지 않습니다. ${KEYBOARD}`,
+  network: `브라우저가 네트워크 오류를 알려 음성 인식을 끝냈습니다. 음성을 외부 서비스로 대신 보내지 않습니다. 다시 시도하거나 ${KEYBOARD}`,
+  'language-not-supported': NO_KOREAN,
   'no-speech': SILENT,
   aborted: '음성 인식이 중단되었습니다. 다른 탭이나 앱이 마이크를 쓰는지 확인하고 다시 시도하세요.',
 };
 
-const recognizer = () => globalThis.SpeechRecognition ?? globalThis.webkitSpeechRecognition;
+/**
+ * 표준대로 만든 processLocally는 원형의 접근자다. 모르는 브라우저에서도 인식기에 같은 이름의 값을 붙일 수는 있지만
+ * 음성은 그대로 밖으로 나가므로, 값을 써 보는 것으로 판단하지 않는다.
+ */
+function local(Recognition) {
+  if (typeof Recognition !== 'function' || typeof Recognition.available !== 'function') return false;
+  for (let o = Recognition.prototype; o; o = Object.getPrototypeOf(o)) {
+    const found = Object.getOwnPropertyDescriptor(o, 'processLocally');
+    if (found) return !!(found.get && found.set);
+  }
+  return false;
+}
+const recognizer = () => [globalThis.SpeechRecognition, globalThis.webkitSpeechRecognition].find(local);
+function forceLocal(engine) {
+  try {
+    engine.processLocally = true;
+    return engine.processLocally === true && !Object.hasOwn(engine, 'processLocally');
+  } catch { return false; }
+}
 const attempt = (fn) => { try { fn(); } catch { /* 이미 끝난 인식기다 */ } };
 
-/** 받아쓸 수 있으면 빈 문자열, 아니면 이유와 대안. 마이크 권한은 시작해야 알 수 있다. */
+/** 기기 안에서 처리하는 기능이 있으면 빈 문자열, 아니면 이유와 대안. 한국어 모델이 있는지는 browserDictationIssue가 확인한다. */
 export function dictationIssue() {
   if (!globalThis.isSecureContext) return `암호화하지 않은 http 주소에서는 브라우저가 마이크를 허용하지 않습니다. https 주소로 열거나, 데몬이 있는 컴퓨터에서 localhost 주소로 여세요. 또는 ${KEYBOARD}`;
-  if (!recognizer()) return `이 브라우저는 음성 인식을 지원하지 않습니다. 최신 Chrome, Edge, Safari로 열거나 ${KEYBOARD}`;
+  if (!recognizer()) return NO_LOCAL;
   return '';
+}
+
+/** 기기 안에서 한국어를 받아쓸 수 있으면 빈 문자열, 아니거나 알 수 없으면 이유와 대안. 묻기만 하고 설치하지 않는다. */
+export async function browserDictationIssue() {
+  const issue = dictationIssue();
+  if (issue) return issue;
+  let timer;
+  try {
+    const status = await Promise.race([
+      recognizer().available({ langs: ['ko-KR'], processLocally: true }),
+      new Promise((ok) => { timer = setTimeout(ok, CHECK_WAIT); }),
+    ]);
+    return Object.hasOwn(AVAILABILITY, status) ? AVAILABILITY[status] : UNKNOWN;
+  } catch { return UNKNOWN; } finally { clearTimeout(timer); }
 }
 
 /**
@@ -114,6 +153,8 @@ export function startDictation({ onStart, onText, onEnd }) {
       else finish(error === 'no-speech' && unclear ? UNCLEAR : Object.hasOwn(ERRORS, error) ? ERRORS[error] : `${NOT_STARTED} (${error})`, true);
     };
     engine.onend = () => finish(interim ? PENDING : final ? '' : unclear ? UNCLEAR : stopping ? '' : started ? SILENT : NOT_STARTED);
+    // 켜지지 않은 채 시작하면 브라우저가 음성을 외부 서비스로 보낼 수 있다. 시작 직전에 확인한다.
+    if (!forceLocal(engine)) { fail(NO_LOCAL); return handle; }
     engine.start();
   } catch (err) {
     fail(err?.name === 'NotAllowedError' ? DENIED : NOT_STARTED);
