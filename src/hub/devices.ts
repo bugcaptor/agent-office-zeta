@@ -3,7 +3,7 @@ import type { WebSocket } from 'ws';
 import type { RunEvent, RunSpec } from '../cli/types.ts';
 import type { Device, DeviceInfo } from '../device/device.ts';
 import { publicHealth } from '../device/health.ts';
-import type { Load } from '../device/load.ts';
+import { publicLoad, type Load } from '../device/load.ts';
 import { publicUpdate } from '../update/daemon.ts';
 import { HttpError, log, sha256 } from '../util.ts';
 import type { Store } from './store.ts';
@@ -107,10 +107,10 @@ export class Devices {
     });
   }
 
-  /** 켜져 있는 기기들의 CPU와 메모리. 재지 못했거나 이 기능이 없는 옛 버전이면 null */
+  /** 켜져 있는 기기들의 CPU, 메모리, 디스크. 재지 못했거나 이 기능이 없는 옛 버전이면 null. 디스크만 모르면 disks가 없다 */
   async loads(): Promise<Record<string, Load | null>> {
     const late = new Promise<null>((r) => { setTimeout(r, 4_000, null).unref(); });
-    return Object.fromEntries(await Promise.all(this.list().filter((d) => d.online).map(async (d) => [d.id, await Promise.race([this.call(d.id, 'load.get', {}).catch(() => null), late])])));
+    return Object.fromEntries(await Promise.all(this.list().filter((d) => d.online).map(async (d) => [d.id, await Promise.race([this.call(d.id, 'load.get', {}).then(publicLoad).catch(() => null), late])])));
   }
 
   replay(id: string, runId: string, seq: number): void {

@@ -389,7 +389,7 @@ export class HttpHub {
     res.end(data);
   }
 
-  /** 보고 있는 화면이 있을 때만 기기들의 CPU와 메모리를 재서 알린다. */
+  /** 보고 있는 화면이 있을 때만 기기들의 CPU, 메모리, 디스크를 재서 알린다. 디스크는 기기가 45초 동안 같은 값을 다시 쓴다. */
   private async measure(): Promise<void> {
     if (!this.streams.size || this.measuring || this.p.device.updates?.held || this.p.device.updates?.once?.draining) return;
     this.measuring = true;
@@ -429,11 +429,18 @@ export class HttpHub {
       busy: !!this.p.engine.conversationRun(p.id), ...counts };
   }
 
+  /** runningTasks: 프로젝트를 가리지 않고 그 기기에서 지금 도는 작업의 수. 기기가 보낸 값이 아니라 허브의 기록으로 센다. */
+  private deviceCards(here: boolean): unknown[] {
+    const { store, devices, device } = this.p;
+    const running = new Map(store.all<{ id: string; n: number }>(`SELECT device_id AS id, count(*) AS n FROM tasks WHERE status='running' GROUP BY device_id`).map((r) => [r.id, r.n]));
+    return devices.list().map((d) => ({ ...d, ...(d.self && here && device.updates ? { update: device.updates.view } : {}), runningTasks: running.get(d.id) ?? 0 }));
+  }
+
   private define(): void {
     const { store, devices, engine, link, device } = this.p, c = this.control;
     const on = (method: string, path: string, handler: Handler): void => { this.routes.push([method, new RegExp(`^/api${path.replace(/:[a-z]+/g, '([^/]+)')}$`), handler]); };
 
-    on('GET', '/state', (req) => ({ version: VERSION, pid: process.pid, dataDir: dataDir(), setup: readConfig().setup, here: isLoopback(req.socket.remoteAddress ?? ''), lan: this.viaLan(req), repo: this.repo, entry: join(ROOT, 'bin', 'aoz.mjs'), urls: this.urls(), devices: devices.list().map((d) => d.self && isLoopback(req.socket.remoteAddress ?? '') && device.updates ? { ...d, update: device.updates.view } : d), link: link.status(), imageBackends: IMAGE_BACKENDS, characters: c.characters.list(),
+    on('GET', '/state', (req) => ({ version: VERSION, pid: process.pid, dataDir: dataDir(), setup: readConfig().setup, here: isLoopback(req.socket.remoteAddress ?? ''), lan: this.viaLan(req), repo: this.repo, entry: join(ROOT, 'bin', 'aoz.mjs'), urls: this.urls(), devices: this.deviceCards(isLoopback(req.socket.remoteAddress ?? '')), link: link.status(), imageBackends: IMAGE_BACKENDS, characters: c.characters.list(),
       projects: store.all<Project>('SELECT * FROM projects ORDER BY created_at').map((p) => this.card(p)) }));
 
     // 프로젝트
