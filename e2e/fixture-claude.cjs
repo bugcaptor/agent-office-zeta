@@ -10,9 +10,9 @@ const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : unde
 const emit = (event) => console.log(JSON.stringify(event));
 const git = (...args) => execFileSync(process.env.AOZ_FIXTURE_GIT, args, { encoding: 'utf8', timeout: 5000 }).trim();
 const mark = (name, value) => {
-  const path = join(gates, `${name}.started`);
-  writeFileSync(path + '.tmp', JSON.stringify(value));
-  renameSync(path + '.tmp', path);
+  const path = join(gates, `${name}.started`), draft = `${path}.${process.pid}.tmp`; // 같은 이름의 작업이 함께 시작해도 서로의 파일을 옮기지 않는다.
+  writeFileSync(draft, JSON.stringify(value));
+  renameSync(draft, path);
 };
 async function gate(name) {
   for (const deadline = Date.now() + 20_000; !existsSync(join(gates, `${name}.release`));) {
