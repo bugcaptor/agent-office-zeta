@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { checkWav, Dictation, MAX_WAV, type DictationOptions } from '../src/server/dictation.ts';
+import { HttpError } from '../src/util.ts';
+import { eventually, fixture, type Daemon } from './fixture.ts';
+
+const windows = process.platform === 'win32';
+const SPOKEN = '비밀스러운 받아쓰기 문장';
+
+/** whisper와 ffmpeg의 대역. mode 파일로 행동을 정하고 받은 인수를 calls에 남긴다. */
+const FAKE = `
+const fs = require('node:fs'), path = require('node:path'), home = HOME, args = process.argv.slice(2);
+const mode = fs.readFileSync(path.join(home, 'mode'), 'utf8');
+if (args[0] === '-version') process.exit(0);
+if (args[0] === '--help') { fs.appendFileSync(path.join(home, 'probes'), 'x'); process.exit(mode === 'broken' ? 1 : 0); }
+const out = args[args.indexOf('--output_dir') + 1], audio = fs.readFileSync(args[0]);
+fs.appendFileSync(path.join(home, 'calls'), JSON.stringify({ args, out, pid: process.pid, cwd: process.cwd(), bytes: audio.length, dirMode: fs.statSync(out).mode & 0o777, fileMode: fs.statSync(args[0]).mode & 0o777 }) + '\\n');
+console.log(${JSON.stringify(SPOKEN)}); console.error(${JSON.stringify(SPOKEN)}, args[0]);
+if (mode === 'fail') process.exit(3);
+if (mode === 'skip') process.exit(0);
+const finish = () => { fs.writeFileSync(path.join(out, 'audio.txt'), ' ${SPOKEN}\\n 둘째 줄 \\n'); process.exit(0); };
+if (mode === 'hang') setInterval(() => { if (fs.existsSync(path.join(home, 'release'))) finish(); }, 20);
+else finish();
+`;
+
+function wav(samples = 1600, edit?: (b: Buffer) => void): Buffer {
+  const b = Buffer.alloc(44 + samples * 2);
+  b.write('RIFF', 0); b.writeUInt32LE(b.length - 8, 4); b.write('WAVEfmt ', 8); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(16_000, 24); b.writeUInt32LE(32_000, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(samples * 2, 40);
+  edit?.(b);
+  return b;
+}
+
+function stage(t: TestContext) {
+  const f = fixture(t), script = join(f.home, 'fake-whisper.cjs'), model = join(f.home, '.cache', 'whisper', 'small.pt');
+  writeFileSync(script, FAKE.replace('HOME', JSON.stringify(f.home)));
+  f.shim('whisper', script); f.shim('ffmpeg', script);
+  mkdirSync(join(model, '..'), { recursive: true });
+  const mode = (m: string) => writeFileSync(join(f.home, 'mode'), m), install = () => writeFileSync(model, 'model');
+  const lines = (name: string) => (existsSync(join(f.home, name)) ? readFileSync(join(f.home, name), 'utf8') : '');
+  mode('ok');
+  return { ...f, model, mode, install,
+    calls: () => lines('calls').split('\n').filter(Boolean).map((l) => JSON.parse(l)), probes: () => lines('probes').length,
+    left: () => readdirSync(f.home).filter((n) => n.startsWith('aoz-dictation-')),
+    find: (name: string) => join(f.bin, windows ? `${name}.cmd` : name),
+    make: (o: DictationOptions = {}) => new Dictation({ find: (name) => join(f.bin, windows ? `${name}.cmd` : name), model, temp: f.home, ...o }) };
+}
+const send = (hub: Daemon, body: Buffer, headers: Record<string, string> = {}) => fetch(`${hub.origin}/api/dictation`, {
+  method: 'POST', headers: { 'x-aoz': '1', 'content-type': 'audio/wav', ...headers }, body: new Uint8Array(body), signal: AbortSignal.timeout(10_000) });
+const refused = async (res: Response, status: number, what: RegExp) => {
+  const body = await res.json() as { error: string };
+  assert.equal(res.status, status, body.error);
+  assert.match(body.error, what);
+  assert.deepEqual(Object.keys(body), ['error']);
+};
+const status = (code: number) => (e: unknown) => e instanceof HttpError && e.status === code;
+const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+/** 데몬의 데이터 폴더 어디에도 받아쓴 글이나 음성 파일이 없어야 한다. */
+function traceless(dir: string) {
+  for (const e of readdirSync(dir, { recursive: true, withFileTypes: true })) if (e.isFile()) {
+    assert.doesNotMatch(e.name, /\.wav$|^audio\./);
+    assert(!readFileSync(join(e.parentPath, e.name)).includes(SPOKEN), `${e.name}에 받아쓴 글이 남았다`);
+  }
+}
+
+test('WAV는 정해진 형식과 길이만 받는다', () => {
+  checkWav(wav()); checkWav(wav(120 * 16_000));
+  const bad: [number, Buffer][] = [
+    [415, Buffer.alloc(0)], [415, wav().subarray(0, 43)], [415, Buffer.from('#!/bin/sh\n'.repeat(20))],
+    [415, wav(10, (b) => b.writeUInt16LE(3, 20))], [415, wav(10, (b) => b.writeUInt16LE(2, 22))], [415, wav(10, (b) => b.writeUInt32LE(44_100, 24))],
+    [415, wav(10, (b) => b.writeUInt32LE(16_000, 28))], [415, wav(10, (b) => b.writeUInt16LE(4, 32))], [415, wav(10, (b) => b.writeUInt16LE(8, 34))],
+    [415, wav(10, (b) => b.writeUInt32LE(18, 16))], [415, wav(10, (b) => b.write('LIST', 36))],
+    [400, wav(0)], [400, wav(10, (b) => b.writeUInt32LE(0xffffffff, 40))], [400, wav(10, (b) => b.writeUInt32LE(0, 4))], [400, Buffer.concat([wav(), Buffer.from('tail')])],
+    [413, wav(120 * 16_000 + 1)],
+  ];
+  for (const [code, b] of bad) assert.throws(() => checkWav(b), status(code));
+});
+
+test('설치되지 않았거나 실행되지 않으면 경로 없이 안내하고 변환하지 않는다', { timeout: 30_000 }, async (t) => {
+  const s = stage(t), clean = (reason: string) => { assert(reason); assert.doesNotMatch(reason, /[\\/]|\.cache|small\.pt/); };
+  const off = async (d: Dictation, what: RegExp) => {
+    const v = await d.view();
+    assert.equal(v.available, false); assert.match(v.reason, what); clean(v.reason);
+    await assert.rejects(d.transcribe(wav()), (e) => status(503)(e) && (e as Error).message === v.reason);
+  };
+  // 영어 전용 모델은 다국어 모델을 대신하지 않는다.
+  writeFileSync(join(s.model, '..', 'small.en.pt'), 'model');
+  await off(s.make(), /다국어 small 모델이 없습니다/);
+  s.install();
+  await off(s.make({ find: () => null }), /openai-whisper를 설치.*ffmpeg를 설치/);
+  await off(s.make({ find: (n) => (n === 'ffmpeg' ? null : s.find(n)) }), /준비가 필요합니다\. ffmpeg를 설치/);
+  assert.equal(s.probes(), 0);
+  s.mode('broken');
+  await off(s.make(), /실행되지 않습니다/);
+  assert.equal(s.probes(), 1, '확인한 결과를 잠시 다시 쓴다');
+  s.mode('ok');
+  const d = s.make();
+  assert.deepEqual(await Promise.all([d.view(), d.view()]), [{ available: true, reason: '' }, { available: true, reason: '' }]);
+  assert.equal(s.probes(), 2);
+  assert.deepEqual(s.calls(), []); assert.deepEqual(s.left(), []);
+});
+
+test('시간 초과, 끊김, 종료에서 CLI를 멈추고 임시 파일을 지운다', { timeout: 40_000, skip: windows && 'POSIX 프로세스 그룹으로 확인한다' }, async (t) => {
+  const s = stage(t); s.install(); s.mode('hang');
+  const last = (n: number) => eventually(() => s.calls()[n - 1], `${n}번째 실행`);
+  await assert.rejects(s.make({ timeout: 1_500 }).transcribe(wav()), status(504));
+  assert(gone((await last(1)).pid)); assert.deepEqual(s.left(), []);
+
+  const d = s.make(), stop = new AbortController(), cut = assert.rejects(d.transcribe(wav(), stop.signal), status(503));
+  await last(2); stop.abort(); await cut;
+  assert(gone(s.calls()[1].pid)); assert.deepEqual(s.left(), []);
+
+  const shut = assert.rejects(d.transcribe(wav()), status(503));
+  await last(3); assert.equal(s.left().length, 1);
+  d.close(); assert.deepEqual(s.left(), [], '닫자마자 지운다');
+  await shut; assert(gone(s.calls()[2].pid)); assert.deepEqual(s.left(), []);
+
+  // 강제로 꺼진 데몬의 것만 지운다.
+  const dead = join(s.home, `aoz-dictation-${s.calls()[0].pid}-old`), live = join(s.home, `aoz-dictation-${process.pid}-live`);
+  for (const dir of [dead, live]) { mkdirSync(dir); writeFileSync(join(dir, 'audio.wav'), 'x'); }
+  s.make();
+  assert(!existsSync(dead)); assert(existsSync(live));
+});
+
+test('데몬은 한국어로 고정해 변환하고 음성과 글을 남기지 않는다', { timeout: 60_000 }, async (t) => {
+  const s = stage(t), hub = await s.daemon('hub');
+  const before = await hub.api('GET', '/dictation');
+  assert.equal(before.available, false); assert.match(before.reason, /다국어 small 모델/);
+  await refused(await send(hub, wav()), 503, /다국어 small 모델/);
+  s.install();
+  assert.deepEqual(await hub.api('GET', '/dictation'), { available: true, reason: '' });
+
+  const ok = await send(hub, wav(120 * 16_000), { 'content-type': 'Audio/WAV; codecs=1' });
+  assert.equal(ok.status, 200); assert.equal(ok.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await ok.json(), { text: `${SPOKEN} 둘째 줄` });
+  const [call] = s.calls();
+  assert.equal(call.bytes, MAX_WAV);
+  assert.deepEqual(call.args, [join(call.out, 'audio.wav'), '--model', s.model, '--language', 'ko', '--task', 'transcribe', '--fp16', 'False',
+    '--condition_on_previous_text', 'False', '--verbose', 'False', '--output_format', 'txt', '--output_dir', call.out]);
+  assert.equal(call.cwd, call.out);
+  if (!windows) { assert.equal(call.dirMode, 0o700); assert.equal(call.fileMode, 0o600); }
+  assert(!existsSync(call.out));
+
+  // 막힌 요청은 CLI까지 가지 않는다.
+  await refused(await send(hub, wav(), { 'x-aoz': '0' }), 403, /x-aoz/);
+  await refused(await send(hub, wav(), { origin: 'https://example.invalid' }), 403, /다른 사이트/);
+  await refused(await send(hub, wav(), { 'content-type': 'audio/webm' }), 415, /audio\/wav/);
+  await refused(await send(hub, Buffer.from('RIFF0000WAVE')), 415, /PCM WAV/);
+  await refused(await send(hub, Buffer.alloc(0)), 400, /크기를 확인/);
+  await refused(await send(hub, wav(0)), 400, /소리가 없습니다/);
+  await refused(await send(hub, wav(130 * 16_000)), 413, /120초/);
+  const chunked = await new Promise<number>((done, no) => {
+    const r = httpRequest(`${hub.origin}/api/dictation`, { method: 'POST', headers: { 'x-aoz': '1', 'content-type': 'audio/wav', 'transfer-encoding': 'chunked' } }, (res) => { res.resume(); done(res.statusCode!); });
+    r.on('error', no); r.end(wav());
+  });
+  assert.equal(chunked, 400);
+  assert.equal(s.calls().length, 1);
+
+  // 실패한 까닭에 CLI의 출력을 옮기지 않는다. whisper는 변환하지 못하고도 0으로 끝날 수 있다.
+  for (const m of ['fail', 'skip']) {
+    s.mode(m);
+    const res = await send(hub, wav()), text = await res.text();
+    assert.equal(res.status, 502, text); assert(!text.includes(SPOKEN)); assert(!text.includes(s.home));
+  }
+  assert.deepEqual(s.left(), []);
+
+  // 한 번에 하나만 변환하고, 끝나면 다시 받는다.
+  s.mode('hang');
+  const first = send(hub, wav());
+  await eventually(() => s.calls().length === 4, '먼저 온 변환');
+  await refused(await send(hub, wav()), 429, /잠시 뒤/);
+  writeFileSync(join(s.home, 'release'), '');
+  assert.equal((await first).status, 200);
+  rmSync(join(s.home, 'release'));
+  assert.equal(s.calls().length, 4); assert.deepEqual(s.left(), []);
+
+  // 화면을 닫으면 멈추고 자리를 비운다.
+  const leave = new AbortController(), left = fetch(`${hub.origin}/api/dictation`, { method: 'POST', headers: { 'x-aoz': '1', 'content-type': 'audio/wav' }, body: new Uint8Array(wav()), signal: leave.signal }).catch(() => null);
+  await eventually(() => s.calls().length === 5, '끊을 변환');
+  leave.abort(); await left;
+  await eventually(() => !s.left().length, '끊긴 변환의 정리');
+  if (!windows) await eventually(() => gone(s.calls()[4].pid), '끊긴 CLI의 종료');
+
+  // 변환 중에 데몬을 꺼도 남기지 않는다.
+  const last = send(hub, wav()).catch(() => null);
+  await eventually(() => s.calls().length === 6, '종료할 때의 변환');
+  await hub.stop(); await last;
+  if (!windows) { await eventually(() => gone(s.calls()[5].pid), '종료한 데몬의 CLI'); assert.deepEqual(s.left(), []); }
+  traceless(hub.data);
+  assert.equal(statSync(s.model).size, 5);
+});
