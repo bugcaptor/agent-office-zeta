@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statfsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { WebSocket } from 'ws';
 import { LoadMeter, publicLoad } from '../src/device/load.ts';
 import { cleanDisks, DiskMeter, mainVolumes, type Disk } from '../src/device/storage.ts';
-import { eventually, fixture } from './fixture.ts';
+import { eventually, fixture, type Daemon } from './fixture.ts';
 
 const timeout = 55_000, windows = process.platform === 'win32';
 const slow = { wait: 8_000 }; // 첫 값을 꼭 받아야 하는 검사는 오래 기다린다
@@ -15,8 +17,8 @@ const labels = (list: Disk[] | undefined) => list?.map((d) => d.label);
 const fake = (body: string) => `const say = (i, real, total = 100, available = 40) => console.log(JSON.stringify({ i, real, total, available })); const at = JSON.parse(process.argv[1]); ${body}`;
 const linux = (...rows: [string, string, string, string, string?][]) => rows.map(([dev, at, type, source, opts = 'rw'], i) => `${30 + i} 1 ${dev} / ${at} ${opts},relatime shared:1 - ${type} ${source} ${opts}`).join('\n');
 
-/** 화면처럼 이벤트를 듣고 조건에 맞는 load를 기다린다. */
-async function watch(origin: string, ok: (loads: any) => boolean): Promise<any> {
+/** 화면처럼 이벤트를 듣고 조건에 맞는 것을 기다린다. */
+async function watch(origin: string, ok: (event: any) => boolean): Promise<any> {
   const stop = AbortSignal.timeout(30_000), res = await fetch(`${origin}/api/events`, { headers: { 'x-aoz': '1' }, signal: stop });
   let text = '';
   for await (const chunk of res.body!.pipeThrough(new TextDecoderStream())) {
@@ -24,10 +26,21 @@ async function watch(origin: string, ok: (loads: any) => boolean): Promise<any> 
     const parts = text.split('\n\n'); text = parts.pop()!;
     for (const p of parts) {
       const data = /^data: (.*)$/m.exec(p)?.[1], e = data && JSON.parse(data);
-      if (e?.type === 'load' && ok(e.loads)) return e.loads;
+      if (e && ok(e)) return e;
     }
   }
-  throw new Error('load 이벤트가 오지 않았습니다');
+  throw new Error('기다린 이벤트가 오지 않았습니다');
+}
+
+/** 정해 준 정보와 답을 보내는 기기를 페어링한다. */
+async function pretend(t: TestContext, hub: Daemon, id: string, more: object, answer: (m: any) => object | null): Promise<void> {
+  const info = { id, name: id, platform: 'linux', version: '0', backends: [], folders: [], ...more }, { code } = await hub.api('POST', '/pair-code');
+  const { token } = await (await fetch(`${hub.origin}/pair`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-aoz': '1' }, body: JSON.stringify({ code, info }) })).json() as { token: string };
+  const ws = new WebSocket(`${hub.origin.replace('http', 'ws')}/device`, { headers: { authorization: `Bearer ${token}`, 'x-aoz-device': id } });
+  t.after(() => ws.terminate());
+  await new Promise((ok, no) => { ws.once('open', ok); ws.once('error', no); });
+  ws.on('message', (data) => { const m = JSON.parse(String(data)), a = m.t === 'call' ? answer(m) : null; if (a) ws.send(JSON.stringify({ t: 'result', n: m.n, ...a })); });
+  ws.send(JSON.stringify({ t: 'info', info }));
 }
 
 test('이 컴퓨터의 디스크를 실제로 재고, 같은 볼륨은 한 번만, 경로 없이 알린다', { timeout }, async (t) => {
@@ -154,24 +167,15 @@ test('허브는 화면과 CLI에 디스크를 알리고, 옛 기기와 응답 �
   await hub.api('POST', `/devices/${local}/call`, { method: 'folders.add', params: { path, access: 'read' } });
   // load.get에 정해 준 대로 답하는 기기
   const asked: string[] = [];
-  const pretend = async (id: string, answer: (n: number) => object | null) => {
-    const info = { id, name: id, platform: 'linux', version: '0', backends: [], folders: [] }, { code } = await hub.api('POST', '/pair-code');
-    const { token } = await (await fetch(`${hub.origin}/pair`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-aoz': '1' }, body: JSON.stringify({ code, info }) })).json() as { token: string };
-    const ws = new WebSocket(`${hub.origin.replace('http', 'ws')}/device`, { headers: { authorization: `Bearer ${token}`, 'x-aoz-device': id } });
-    t.after(() => ws.terminate());
-    await new Promise((ok, no) => { ws.once('open', ok); ws.once('error', no); });
-    ws.on('message', (data) => { const m = JSON.parse(String(data)); if (m.t !== 'call') return; asked.push(m.method); const r = answer(m.n); if (r) ws.send(JSON.stringify({ t: 'result', n: m.n, ...r })); });
-    ws.send(JSON.stringify({ t: 'info', info }));
-  };
-  const cpuOnly = { cpu: 7, used: 1, total: 2 };
-  await pretend('dev-old', () => ({ value: cpuOnly }));
-  await pretend('dev-older', () => ({ error: '모르는 요청: load.get', status: 400 }));
-  await pretend('dev-silent', () => null);
-  await pretend('dev-odd', () => ({ value: { ...cpuOnly, disks: [{ label: 'E:', total: 10, available: 3, path: 'E:\\me' }, { label: 'bad', total: 0, available: 0 }] } }));
+  const cpuOnly = { cpu: 7, used: 1, total: 2 }, pair = (id: string, answer: object | null) => pretend(t, hub, id, {}, (m) => { asked.push(m.method); return answer; });
+  await pair('dev-old', { value: cpuOnly });
+  await pair('dev-older', { error: '모르는 요청: load.get', status: 400 });
+  await pair('dev-silent', null);
+  await pair('dev-odd', { value: { ...cpuOnly, disks: [{ label: 'E:', total: 10, available: 3, path: 'E:\\me' }, { label: 'bad', total: 0, available: 0 }] } });
   await eventually(async () => (await hub.api('GET', '/state')).devices.filter((d: any) => d.online).length === 6, '기기 연결');
   assert.deepEqual(asked, [], '보는 화면이 없으면 재지 않는다');
 
-  const loads = await watch(hub.origin, (l) => l[local]?.disks && l[remote]?.disks && 'dev-odd' in l);
+  const { loads } = await watch(hub.origin, (e) => e.type === 'load' && e.loads[local]?.disks && e.loads[remote]?.disks && 'dev-odd' in e.loads);
   for (const id of [local, remote]) {
     assert.equal(loads[id].disks[0].label, windows ? process.env.SystemDrive!.toUpperCase() : '시스템');
     assert.ok(loads[id].cpu >= 0 && loads[id].total > 0);
@@ -185,4 +189,68 @@ test('허브는 화면과 CLI에 디스크를 알리고, 옛 기기와 응답 �
   assert.equal(rows.length, 6);
   assert.equal(rows.filter((r) => r.disks?.length).length, 3);
   assert.deepEqual(rows.find((r) => r.name === 'dev-silent'), { name: 'dev-silent', cpu: null });
+});
+
+test('기기마다 지금 도는 작업만 프로젝트를 가리지 않고 허브의 기록으로 센다', { timeout }, async (t) => {
+  // 이미지 요청을 받고 답하지 않는 공급자
+  let drawing = false;
+  const model = createServer((req, res) => { if (req.url === '/chat/completions') drawing = true; else res.end(JSON.stringify({ data: [{ id: 'fixture/image', architecture: { input_modalities: ['text'], output_modalities: ['image'] } }] })); });
+  t.after(() => { model.close(); model.closeAllConnections(); });
+  await new Promise<void>((ok) => model.listen(0, '127.0.0.1', ok));
+  const f = fixture(t), hub = await f.daemon('hub', { url: `http://127.0.0.1:${(model.address() as { port: number }).port}`, key: 'fixture' }), device = await f.daemon('device');
+  await hub.api('POST', '/setup', { done: true });
+  const local = (await hub.api('GET', '/state')).devices[0].id as string, remote = (await device.api('GET', '/state')).devices[0].id as string;
+  await device.api('POST', '/link', { url: hub.origin, code: (await hub.api('POST', '/pair-code')).code });
+  // 제 마음대로 센 값을 보내는 기기
+  await pretend(t, hub, 'dev-liar', { runningTasks: 99 }, () => null);
+  await eventually(async () => (await hub.api('GET', '/state')).devices.filter((d: any) => d.online).length === 3, '기기 연결');
+  const counts = async () => { const { devices } = await hub.api('GET', '/state'); return [local, remote, 'dev-liar'].map((id) => devices.find((d: any) => d.id === id).runningTasks); };
+  assert.deepEqual(await counts(), [0, 0, 0]);
+
+  const add = async (device_id: string, name: string, git = false) => {
+    const path = join(f.home, name); mkdirSync(path);
+    if (git) { f.git(path, 'init', '--quiet', '--initial-branch=main', '--template='); writeFileSync(join(path, 'left.txt'), 'before left\n'); writeFileSync(join(path, '.gitignore'), 'node_modules/\n'); f.git(path, 'add', '.'); f.git(path, 'commit', '-qm', 'Fixture base'); }
+    return { device_id, label: name, folder_id: (await hub.api('POST', `/devices/${device_id}/call`, { method: 'folders.add', params: { path, access: 'work' } })).id as string };
+  };
+  const create = async (name: string, ...folders: object[]) => (await hub.api('POST', '/projects', { name, backend: 'claude', device_id: local, folders })).id as string;
+  const one = await create('하나', await add(local, 'near'), await add(remote, 'far')), two = await create('둘', await add(local, 'other'), await add(local, 'repo', true));
+  await hub.api('PUT', `/projects/${two}/worktree`, { enabled: true, max: 2 });
+  const start = async (project: string, folder: string, job: string, more: object = {}) => (await hub.api('POST', `/projects/${project}/tasks`, { folder, title: job, instructions: `Fixture job: ${job}`, ...more })).id as number;
+  const task = async (id: number) => (await hub.api('GET', `/tasks/${id}`)).task, started = (job: string) => eventually(() => existsSync(join(f.gates, `${job}.started`)), job);
+
+  // 총괄 대화와 이미지는 작업이 아니다.
+  await hub.api('POST', `/projects/${one}/messages`, { text: '브라우저 첫 메시지' });
+  await hub.api('POST', `/character-previews/${randomUUID()}/drafts`, { device_id: local, backend: 'openrouter', model: 'fixture/image', prompt: '그림' });
+  await started('lead'); await eventually(() => drawing, '이미지 요청');
+  assert.equal((await hub.api('GET', '/state')).projects.find((p: any) => p.id === one).busy, true);
+  assert.deepEqual(await counts(), [0, 0, 0]);
+  f.release('chat');
+
+  // 서로 다른 프로젝트의 작업을 더하고, 같은 폴더를 기다리는 작업과 보류한 작업은 세지 않는다.
+  const a = await start(one, 'near', 'hold'), b = await start(two, 'other', 'hold'), far = await start(one, 'far', 'worker-stop'), tree = await start(two, 'repo', 'edit-left', { worktree: true, paths: ['left.txt'] });
+  await eventually(async () => (await counts()).join() === '3,1,0', '도는 작업');
+  const waiting = await start(one, 'near', 'after'), held = await start(one, 'near', 'after-held');
+  await hub.api('POST', `/tasks/${held}/hold`, { reason: '보류' });
+  assert.deepEqual([(await task(waiting)).status, (await task(held)).status], ['queued', 'queued']);
+  assert.deepEqual(await counts(), [3, 1, 0]);
+
+  // 끝난 작업과 통합 대기는 빠지고, 화면이 다시 읽을 때를 작업 이벤트로 안다.
+  await started('edit-left');
+  const told = watch(hub.origin, (e) => e.type === 'task' && e.id === tree);
+  await new Promise((r) => setTimeout(r, 300));
+  f.release('edit-left'); await told;
+  await eventually(async () => (await task(tree)).goal?.outcome === 'integration', '통합 대기');
+  assert.deepEqual(await counts(), [2, 1, 0]);
+  f.release('worker-stop');
+  await eventually(async () => (await task(far)).status === 'stopped', '중단');
+  assert.deepEqual(await counts(), [2, 0, 0]);
+  await hub.api('PUT', '/task-queue', { paused: true });
+  f.release('hold');
+  await eventually(async () => (await task(a)).status === 'done' && (await task(b)).status === 'done', '완료');
+  assert.deepEqual(await counts(), [0, 0, 0]);
+
+  // 다른 필드는 그대로다.
+  const { devices } = await hub.api('GET', '/state'), self = devices.find((d: any) => d.id === local);
+  assert.ok(self.self && self.online && self.folders.length === 3 && self.backends.length && self.version);
+  assert.equal(devices.find((d: any) => d.id === 'dev-liar').platform, 'linux');
 });
