@@ -178,24 +178,104 @@ function Settings({ view, state }) {
   </form>`;
 }
 
-function Folders({ pid, linked, state }) {
+/**
+ * 저장 전인 폴더 변경. 목록을 통째로 저장하므로 화면의 목록을 보내지 않고, 하나씩 방금 읽은 목록에 변경만 얹어 보낸다.
+ * 화면을 떠나도 저장을 마치고, 실패하면 변경을 남겨 다시 저장할 수 있게 프로젝트마다 모듈에 둔다.
+ */
+const folderEdits = new Map();
+const sameFolder = (a, b) => a.device_id === b.device_id && a.folder_id === b.folder_id;
+/** 같은 변경을 두 번 얹어도 결과가 같다. 이름(label)이 연결의 정체이고, 아직 이름을 받지 못한 연결은 늘 끝에 있다. */
+const applyEdit = (list, e) => {
+  if (e.add) return list.some((l) => sameFolder(l, e.add)) ? list : [...list, e.add];
+  if (e.remove) return list.filter((l) => l.label !== e.remove);
+  if (e.order) { const rank = (l) => (e.order.includes(l.label) ? e.order.indexOf(l.label) : e.order.length); return [...list].sort((a, b) => rank(a) - rank(b)); }
+  return list.map((l) => (l.label === e.label ? { ...l, note: e.note } : l));
+};
+async function saveFolders(pid, s) {
+  if (s.saving) return;
+  s.saving = true; s.error = null; s.draw();
+  try {
+    while (s.edits.some((e) => !e.saved)) {
+      const { folders } = await api('GET', `/projects/${pid}`), todo = s.edits.filter((e) => !e.saved);
+      await api('PUT', `/projects/${pid}/folders`, { folders: todo.reduce(applyEdit, folders).map(({ device_id, folder_id, label, note }) => ({ device_id, folder_id, label, note })) });
+      for (const e of todo) e.saved = true;
+      s.saves++; s.draw();
+    }
+  } catch (e) { s.error = e.message; toast(e.message, true); }
+  s.saving = false; s.draw();
+}
+function useFolders(pid, linked) {
+  if (!folderEdits.has(pid)) folderEdits.set(pid, { edits: [], saving: false, error: null, saves: 0, draw() {} });
+  const s = folderEdits.get(pid), [, tick] = useState(0), [before] = useState(s.saves), seen = useRef(null);
+  useEffect(() => { const draw = s.draw = () => tick((n) => n + 1); return () => { if (s.draw === draw) s.draw = () => {}; }; }, [s]);
+  // 저장한 변경은 저장 뒤에 시작한 읽기가 끝나야 내려놓는다. 그 전의 옛 목록이 와도 화면 순서가 되돌아가지 않는다.
+  const { data, refresh } = useData(`/projects/${pid}`, undefined, 0, async (path) => {
+    const done = s.edits.filter((e) => e.saved), { folders } = await api('GET', path);
+    s.edits = s.edits.filter((e) => !done.includes(e));
+    return folders;
+  });
+  const version = JSON.stringify([s.saves, linked]);
+  useEffect(() => { if (seen.current !== null && seen.current !== version) refresh(); seen.current = version; }, [version]);
+  return {
+    list: s.edits.reduce(applyEdit, data ?? linked), saving: s.saving, saved: s.saves > before, error: s.error,
+    edit: (e) => { s.edits = [...s.edits, e]; saveFolders(pid, s); },
+    retry: () => saveFolders(pid, s),
+    discard: () => { s.edits = s.edits.filter((e) => e.saved); s.error = null; s.draw(); },
+  };
+}
+
+function LinkedFolder({ link: l, folder: f, rank, last, edit, move }) {
+  // 쓰던 설명은 목록이 다시 그려지거나 줄이 옮겨져도 남고, 화면을 떠나면 저장한다.
+  const [draft, setDraft] = useState(null), typed = useRef(null);
+  const write = (v) => { typed.current = v; setDraft(v); };
+  const commit = () => { const note = typed.current; if (note === null) return; write(null); if (note !== l.note) edit({ label: l.label, note }); };
+  const leave = useRef(commit);
+  leave.current = commit;
+  useEffect(() => () => leave.current(), []);
+  const device = f && `${f.device.name}${f.device.online ? '' : ' (꺼짐)'}`, name = l.label ?? f?.name ?? '폴더';
+  const arrow = (to, label, off) => html`<button type="button" class=${`ghost ${to}`} data-move=${to} aria-label=${`${name} ${label}`} title=${label} aria-disabled=${off} onClick=${() => { if (!off) move(l.label, to); }}><${Icon} name="up" /></button>`;
+  return html`<li data-label=${l.label}><span class="rank">${rank}순위</span>
+    <div class="linked-name"><b>${name}</b>${f && html`<span class="task-machine"><${Icon} name="device" /><span>${device}</span></span>`}</div>
+    ${l.label && html`<div class="linked-actions">${arrow('up', '위로', rank === 1)}${arrow('down', '아래로', last)}<button type="button" class="ghost" aria-label=${`${name} 연결 풀기`} title="연결 풀기" onClick=${() => edit({ remove: l.label })}><${Icon} name="close" /></button></div>`}
+    <small>${f ? `${f.path}, ${ACCESS[f.access]}` : '기기에서 등록이 풀린 폴더'}</small>
+    ${l.label ? html`<input aria-label=${`${name} 설명`} placeholder="무엇이 있는 폴더인지 (선택)" maxlength="300" value=${draft ?? l.note} onInput=${(e) => write(e.target.value)} onChange=${(e) => { write(e.target.value); commit(); }} />` : html`<small>아직 저장되지 않았습니다.</small>`}</li>`;
+}
+
+function Folders({ pid, linked: initial, state }) {
+  const { list: linked, saving, saved, error, edit, retry, discard } = useFolders(pid, initial);
+  const [moved, setMoved] = useState(null), rows = useRef(null);
   const all = state.devices.flatMap((d) => d.folders.map((f) => ({ ...f, device: d })));
   const find = (l) => all.find((f) => f.id === l.folder_id && f.device.id === l.device_id);
   const groups = state.devices.map((device) => ({
     device,
     folders: device.folders.filter((f) => !linked.some((l) => l.device_id === device.id && l.folder_id === f.id)),
   })).filter((group) => group.folders.length);
-  const put = (folders) => attempt(() => api('PUT', `/projects/${pid}/folders`, { folders }));
   const add = (key) => {
     const [device_id, folder_id] = key.split(' ');
     if (groups.some((g) => g.device.id === device_id && g.folders.some((f) => f.id === folder_id)))
-      put([...linked, { device_id, folder_id }]);
+      edit({ add: { device_id, folder_id } });
   };
+  const labels = linked.filter((l) => l.label).map((l) => l.label);
+  const move = (label, to) => {
+    const order = [...labels], from = order.indexOf(label), at = from + (to === 'up' ? -1 : 1);
+    if (from < 0 || at < 0 || at >= order.length) return;
+    [order[from], order[at]] = [order[at], order[from]];
+    setMoved({ label, to, text: `${label}: ${linked.length}개 중 ${at + 1}순위로 옮김` });
+    edit({ order });
+  };
+  // 줄이 옮겨지면 브라우저가 초점을 잃을 수 있다. 같은 버튼으로 이어서 옮길 수 있게 따라간다.
+  useLayoutEffect(() => {
+    const row = moved && [...rows.current.children].find((li) => li.dataset.label === moved.label), button = row?.querySelector(`[data-move=${moved.to}]`);
+    if (!button) return;
+    button.focus({ preventScroll: true });
+    row.scrollIntoView({ block: 'nearest' });
+  }, [moved]);
   return html`<fieldset><legend>폴더</legend>
-    ${linked.length === 0 && html`<p class="dim">연결한 폴더가 없으면 대화만 할 수 있습니다.</p>`}
-    <ul class="linked">${linked.map((l) => { const f = find(l); return html`<li key=${l.label}><${Icon} name="folder" /><div><b>${l.label}</b><small>${f ? `${f.device.name}${f.device.online ? '' : ' (꺼짐)'}, ${f.path}, ${ACCESS[f.access]}` : '기기에서 등록이 풀린 폴더'}</small>
-      <input aria-label=${`${l.label} 설명`} placeholder="무엇이 있는 폴더인지 (선택)" value=${l.note} onChange=${(e) => put(linked.map((x) => (x === l ? { ...x, note: e.target.value } : x)))} /></div>
-      <button type="button" class="ghost" aria-label=${`${l.label} 연결 풀기`} onClick=${() => put(linked.filter((x) => x !== l))}><${Icon} name="close" /></button></li>`; })}</ul>
+    ${linked.length === 0 ? html`<p class="dim">연결한 폴더가 없으면 대화만 할 수 있습니다.</p>`
+      : html`<p class="dim">새 작업은 쓸 수 있는 저장소 가운데 순위가 높은 곳에 먼저 맡깁니다. 저장소를 직접 지정한 작업과 이미 있는 작업은 그대로입니다. 대화를 실행할 기기는 이 순서와 별개입니다.</p>`}
+    <ol class="linked" aria-label="연결된 폴더 순위" ref=${rows}>${linked.map((l, i) => html`<${LinkedFolder} key=${l.label ?? `${l.device_id} ${l.folder_id}`} link=${l} folder=${find(l)} rank=${i + 1} last=${i >= labels.length - 1} edit=${edit} move=${move} />`)}</ol>
+    ${linked.length > 0 && html`<p class="dim linked-status" role="status">${[moved?.text, saving ? '저장하는 중' : error ? '저장하지 못함' : saved && '저장함'].filter(Boolean).join(' · ')}</p>`}
+    ${error && !saving && html`<div class="buttons"><p class="bad-text">폴더 변경을 저장하지 못했습니다: ${error}</p><button type="button" onClick=${retry}>폴더 변경 다시 저장</button><button type="button" class="quiet" onClick=${() => { setMoved(null); discard(); }}>폴더 변경 되돌리기</button></div>`}
     ${groups.length > 0 && html`<select aria-label="폴더 연결" value="" onChange=${(e) => { add(e.target.value); e.target.value = ''; }}>
       <option value="">폴더 연결하기</option>
       ${groups.map(({ device, folders }) => html`<optgroup key=${device.id} label=${device.name + (device.online ? '' : ' (꺼짐)')}>
