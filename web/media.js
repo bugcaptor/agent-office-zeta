@@ -7,11 +7,41 @@ const Context = createContext(null), origins = new WeakMap();
 export const useMedia = () => useContext(Context);
 const failed = '파일이 없거나 이 브라우저에서 표시할 수 없습니다.';
 const labelOf = (item) => item.name || item.label;
-const formatSize = (n) => n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`;
+/** k는 단위 사이의 배수. 시안은 한도와 같은 십진 단위로 쓴다. */
+export const formatSize = (n, k = 1024) => n < k ? `${n} B` : n < k ** 2 ? `${(n / k).toFixed(1)} KB` : k === 1000 && n >= k ** 3 ? `${(n / k ** 3).toFixed(1)} GB` : `${(n / k ** 2).toFixed(1)} MB`;
 const sourceLink = (item) => item.link && html`<a class="media-original" href=${item.link} target="_blank" rel="noopener noreferrer">원본 열기</a>`;
+export const DownloadLink = ({ item }) => item.download && html`<a class="media-original" href=${item.download} download=${item.name} aria-label=${`${item.name} 원본 다운로드`}>원본 다운로드</a>`;
 
-/** 모달을 열었을 때 로드된, 접혀 있지 않은 미디어의 순서를 고정한다. 새 대화가 들어와도 선택을 바꾸지 않는다. */
-export function MediaScope({ pid, className, fallback, children }) {
+const AGAIN = ' 필요하면 대화에서 다시 만들어 달라고 하세요.';
+const GONE = { 404: `정리했거나 찾을 수 없는 시안입니다.${AGAIN}`, 410: `보관 기간이 끝났거나 용량을 비우려고 정리한 시안입니다.${AGAIN}` };
+const AWAY = '시안 저장 위치에 연결되어 있지 않습니다. 드라이브를 연결한 뒤 다시 여세요.';
+/** 표시하지 못한 까닭. 시안은 만료나 정리로 사라질 수 있으므로 서버에 확인해 깨진 파일 대신 안내한다. */
+export function useFailure(item) {
+  const [failure, set] = useState(null), alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const explain = (status) => {
+    const text = item.artifact && (GONE[status] ?? (status === 503 && AWAY));
+    if (text && alive.current) set({ text, gone: status !== 503 });
+    return !!text;
+  };
+  const ask = () => fetch(item.url, { method: 'HEAD', cache: 'no-store' }).then((r) => explain(r.status), () => false);
+  const fail = async () => {
+    if (!item.artifact) return set({ text: failed });
+    // 이미 사라졌다고 확인한 뒤에 늦게 온 오류는 안내를 되돌리지 않는다.
+    const settle = (text) => { if (alive.current) set((f) => (f?.gone ? f : { text })); };
+    settle('시안을 확인하는 중입니다.');
+    if (!await ask()) settle(failed);
+  };
+  return { failure, fail, ask, explain };
+}
+/** 누르면 상세 보기를 여는 버튼. 상세 보기에서 앞뒤로 넘기는 순서에도 들어간다. */
+export function OpenButton({ item, children, ...rest }) {
+  const { open } = useMedia();
+  return html`<button type="button" ...${rest} ref=${(node) => { if (node) origins.set(node, item); }} data-media-open="" onClick=${(e) => open(e.currentTarget, item)}>${children}</button>`;
+}
+
+/** 모달을 열었을 때 로드된, 접혀 있지 않은 미디어의 순서를 고정한다. 새 대화가 들어와도 선택을 바꾸지 않는다. detail은 상세 보기에 시안의 보관 정보를 그리는 컴포넌트다. */
+export function MediaScope({ pid, className, fallback, detail, children }) {
   const scope = useRef(null), [selection, set] = useState(null);
   const open = useCallback((trigger, item) => {
     const nodes = [...scope.current.querySelectorAll('[data-media-open]')]
@@ -20,7 +50,7 @@ export function MediaScope({ pid, className, fallback, children }) {
     for (const player of scope.current.querySelectorAll('audio, video')) if (!player.paused) player.pause();
     set({ entries, index: Math.max(0, index), trigger });
   }, []);
-  const context = useMemo(() => ({ pid, open }), [pid, open]);
+  const context = useMemo(() => ({ pid, open, detail }), [pid, open, detail]);
   return html`<${Context.Provider} value=${context}><div ref=${scope} class=${className} tabindex=${fallback ? undefined : -1}>${children}</div>
     ${selection && html`<${Viewer} ...${selection} onClose=${() => set(null)} fallback=${fallback ?? scope} />`}<//>`;
 }
@@ -38,24 +68,25 @@ function useNear(needed, ref) {
 }
 
 export function MediaPreview({ item }) {
-  const { open } = useMedia();
-  const box = useRef(null), [error, setError] = useState(false);
-  const near = useNear(item.kind === 'video', box);
+  const box = useRef(null), { failure, fail, ask } = useFailure(item);
+  const near = useNear(item.kind === 'video' || (item.kind === 'audio' && !!item.artifact), box);
   useEffect(() => {
     const player = box.current?.querySelector('video, audio');
     return () => player?.pause();
   }, []);
-  const name = labelOf(item), show = (e) => open(e.currentTarget, item);
-  const register = (node) => { if (node) origins.set(node, item); };
+  // 오디오는 재생하기 전까지 읽지 않으므로 사라진 시안인지 따로 묻는다.
+  useEffect(() => { if (near && item.kind === 'audio') ask(); }, [near]);
+  const name = labelOf(item);
+  if (failure?.gone) return html`<span class="media-preview"><span class=${`media-fallback media-gone dim ${item.kind}`} role="note">${failure.text}</span><span class="media-caption"><span>${item.label}</span></span></span>`;
   if (item.kind === 'image') return html`<span class="media-preview media-picture">
-    <button type="button" class="media-thumb" ref=${register} data-media-open="" aria-label=${`${name}: 자세히 보기`} onClick=${show}>
-      ${error ? html`<span class="dim">${failed}</span>` : html`<img src=${item.url} alt=${item.label} loading="lazy" decoding="async" onError=${() => setError(true)} />`}</button>
-    <span class="media-caption"><span>${item.label}</span>${error && sourceLink(item)}</span></span>`;
+    <${OpenButton} item=${item} class="media-thumb" aria-label=${`${name}: 자세히 보기`}>
+      ${failure ? html`<span class="dim">${failure.text}</span>` : html`<img src=${item.url} alt=${item.label} loading="lazy" decoding="async" onError=${fail} />`}<//>
+    <span class="media-caption"><span>${item.label}</span>${failure && sourceLink(item)}<${DownloadLink} item=${item} /></span></span>`;
   return html`<span class="media-preview" ref=${box}>
-    ${error ? html`<span class=${`media-fallback dim ${item.kind}`}>${failed} ${sourceLink(item)}</span>`
-      : item.kind === 'video' ? html`<video src=${near ? item.url : undefined} controls playsinline preload="metadata" aria-label=${name} onError=${() => setError(true)} />`
-      : html`<audio src=${item.url} controls preload="none" aria-label=${name} onError=${() => setError(true)} />`}
-    <span class="media-caption"><span>${item.label}</span><button type="button" class="small" ref=${register} data-media-open="" onClick=${show}>${item.kind === 'video' ? '크게 보기' : '자세히 보기'}</button></span></span>`;
+    ${failure ? html`<span class=${`media-fallback dim ${item.kind}`}>${failure.text} ${sourceLink(item)}</span>`
+      : item.kind === 'video' ? html`<video src=${near ? item.url : undefined} controls playsinline preload="metadata" aria-label=${name} onError=${fail} />`
+      : html`<audio src=${item.url} controls preload="none" aria-label=${name} onError=${fail} />`}
+    <span class="media-caption"><span>${item.label}</span><${DownloadLink} item=${item} /><${OpenButton} item=${item} class="small">${item.kind === 'video' ? '크게 보기' : '자세히 보기'}<//></span></span>`;
 }
 
 function Viewer({ entries, index: initial, trigger, onClose, fallback }) {
@@ -88,14 +119,14 @@ function Viewer({ entries, index: initial, trigger, onClose, fallback }) {
 
 function ViewerContent({ item, imageControl }) {
   const image = item.kind === 'image', video = item.kind === 'video', stage = useRef(null), player = useRef(null), drag = useRef(null), pending = useRef(null);
-  const [error, setError] = useState(false), [dims, setDims] = useState(null), [duration, setDuration] = useState(null);
+  const { detail: Detail, pid } = useMedia(), { failure: error, fail, explain } = useFailure(item), [dims, setDims] = useState(null), [duration, setDuration] = useState(null);
   const [file, setFile] = useState({ size: item.size, mime: item.mime }), [viewport, setViewport] = useState([0, 0]);
   const [zoom, setZoom] = useState(null);
   useEffect(() => {
     if (!item.head) return;
     const controller = new AbortController();
     fetch(item.url, { method: 'HEAD', signal: controller.signal }).then((r) => {
-      if (!r.ok) return;
+      if (!r.ok) { explain(r.status); return; }
       setFile({ size: Number(r.headers.get('content-length')) || undefined, mime: r.headers.get('content-type') || item.mime });
     }).catch(() => {});
     return () => controller.abort();
@@ -157,16 +188,16 @@ function ViewerContent({ item, imageControl }) {
     if (el.videoWidth && el.videoHeight) setDims([el.videoWidth, el.videoHeight]);
     if (Number.isFinite(el.duration)) setDuration(el.duration);
   };
-  const info = [file.mime, file.size != null && formatSize(file.size), dims && `${dims[0]} × ${dims[1]} px`, duration != null && `${duration.toFixed(1)}초`].filter(Boolean).join(' · ');
+  const info = [file.mime, file.size != null && formatSize(file.size, item.artifact ? 1000 : 1024), dims && `${dims[0]} × ${dims[1]} px`, duration != null && `${duration.toFixed(1)}초`].filter(Boolean).join(' · ');
   return html`<div class="media-content">
     <div ref=${stage} class=${`media-stage ${overflowing ? 'pan' : ''}`} tabindex=${image ? 0 : undefined}
       role=${image ? 'region' : undefined} aria-label=${image ? '이미지 표시 영역' : undefined} onPointerDown=${pointerDown}
       onPointerMove=${pointerMove} onLostPointerCapture=${() => { drag.current = null; }}>
-      ${error ? html`<p class="dim" role="status">${failed}</p>` : image ? html`<img src=${item.url} alt=${item.label} draggable="false" decoding="async"
+      ${error ? html`<p class="dim" role="status">${error.text}</p>` : image ? html`<img src=${item.url} alt=${item.label} draggable="false" decoding="async"
         style=${dims && (zoom !== null || viewport.every(Boolean)) ? { width: `${dims[0] * scale}px`, height: `${dims[1] * scale}px` } : undefined}
-        onError=${() => setError(true)} onLoad=${(e) => setDims([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])} />`
-        : video ? html`<video ref=${player} src=${item.url} aria-label=${labelOf(item)} controls playsinline preload="metadata" onLoadedMetadata=${mediaMetadata} onError=${() => setError(true)} />`
-        : html`<audio ref=${player} src=${item.url} aria-label=${labelOf(item)} controls preload="metadata" onLoadedMetadata=${mediaMetadata} onError=${() => setError(true)} />`}
+        onError=${fail} onLoad=${(e) => setDims([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])} />`
+        : video ? html`<video ref=${player} src=${item.url} aria-label=${labelOf(item)} controls playsinline preload="metadata" onLoadedMetadata=${mediaMetadata} onError=${fail} />`
+        : html`<audio ref=${player} src=${item.url} aria-label=${labelOf(item)} controls preload="metadata" onLoadedMetadata=${mediaMetadata} onError=${fail} />`}
     </div>
     ${image && !error && html`<div class="media-tools"><div class="buttons" aria-label="이미지 크기 조절" role="group">
       <button type="button" disabled=${!dims} aria-pressed=${zoom === null} onClick=${() => changeZoom(null)}>화면 맞춤</button>
@@ -175,6 +206,7 @@ function ViewerContent({ item, imageControl }) {
       <button type="button" disabled=${!dims || scale >= max} aria-label="확대" onClick=${() => changeZoom(scale * 1.25)}>+</button>
       ${dims && html`<output aria-live="polite">${Math.max(1, Math.round(scale * 100))}%</output>`}</div>
       <small class="media-shortcuts">F: 맞춤 · 0: 원본 · +/−: 확대/축소 · Shift+방향키/끌기: 이동</small></div>`}
-    <div class="media-info"><span class="dim">${info || '확인된 파일 정보 없음'}</span>${sourceLink(item)}</div>
+    ${!error?.gone && html`<div class="media-info"><span class="dim">${info || '확인된 파일 정보 없음'}</span><span class="media-links">${sourceLink(item)}<${DownloadLink} item=${item} /></span></div>
+      ${item.artifact && Detail && html`<${Detail} pid=${pid} artifact=${item.artifact} />`}`}
   </div>`;
 }

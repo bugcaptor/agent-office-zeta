@@ -13,6 +13,8 @@ export const projectKey = /^prj_[0-9a-f]{12}$/;
 export const mediaKey = /^[0-9a-f]{32}$/;
 export const safeName = (name) => name.length <= 64 && /^[\p{L}\p{N}\p{M} _.,()'&+-]+$/u.test(name) && !!mimeOf(name);
 export const mediaPath = (pid, id, name) => `/api/projects/${pid}/media/${id}/${encodeURIComponent(name)}`;
+/** 작업자와 총괄이 낸 시안. 사람이 올린 파일과 달리 보존 기간이 있어 나중에 사라질 수 있다. */
+export const artifactPath = (pid, key, name) => `/api/projects/${pid}/artifacts/${key}/${encodeURIComponent(name)}`;
 
 const DATA_MAX = 1024 * 1024;
 const dataImage = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/i;
@@ -27,14 +29,14 @@ export function mediaSource(href, pid, image) {
   if (STATIC.has(href)) return { url: href, name: href.slice(1), kind: 'image', mime: STATIC.get(href), link: href };
   const photo = picture.exec(href);
   if (photo) return { url: href, name: photo[2].split('?')[0].split('/').at(-1), kind: 'image', head: true, link: href };
-  const m = /^\/api\/projects\/(prj_[a-f0-9]{12})\/media\/([a-f0-9]{32})\/([^/?#]+)$/.exec(href);
+  const m = /^\/api\/projects\/(prj_[a-f0-9]{12})\/(media|artifacts)\/([a-f0-9]{32})\/([^/?#]+)$/.exec(href);
   if (!m || m[1] !== pid) return null;
   let name;
-  try { name = decodeURIComponent(m[3]); } catch { return null; }
+  try { name = decodeURIComponent(m[4]); } catch { return null; }
   if (!safeName(name)) return null;
-  const url = mediaPath(m[1], m[2], name), mime = mimeOf(name);
-  // 업로드한 SVG는 이미지 컨텍스트에서만 표시하고 탐색 링크를 만들지 않는다.
-  return { url, name, mime, kind: mime.split('/')[0], head: true, ...(mime !== 'image/svg+xml' ? { link: url } : {}) };
+  const artifact = m[2] === 'artifacts', url = (artifact ? artifactPath : mediaPath)(m[1], m[3], name), mime = mimeOf(name);
+  // SVG는 이미지 컨텍스트에서만 표시하고 탐색 링크를 만들지 않는다.
+  return { url, name, mime, kind: mime.split('/')[0], head: true, ...(mime !== 'image/svg+xml' ? { link: url } : {}), ...(artifact ? { artifact: m[3], download: `${url}?download=1` } : {}) };
 }
 
 export function webLink(href) {
