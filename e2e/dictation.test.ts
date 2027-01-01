@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import { browserDictationIssue, dictationIssue, startDictation, type Dictation } from '../web/dictation.js';
+import { browserDictationIssue, browserDictationStatus, dictationIssue, installBrowserDictation, startDictation, type Dictation } from '../web/dictation.js';
 
 // 브라우저의 인식기를 대역으로 바꾼다. 마이크를 열거나 소리를 보내지 않는다.
 type Words = [text: string, final?: boolean];
@@ -8,10 +8,11 @@ class Recognizer {
   static made: Recognizer[] = [];
   static failure: Error | null = null;
   static asked: unknown[] = [];
-  static installs = 0;
+  static installs: unknown[] = [];
+  static installing: () => unknown = () => Promise.resolve(true);
   static answer: () => unknown = () => 'available';
   static available(options: unknown): unknown { Recognizer.asked.push(options); return Recognizer.answer(); }
-  static install() { Recognizer.installs++; return Promise.resolve(true); }
+  static install(options: unknown): unknown { Recognizer.installs.push(options); return Recognizer.installing(); }
   #local = false;
   get processLocally() { return this.#local; }
   set processLocally(on: boolean) { this.#local = on; this.calls.push(`local ${on}`); }
@@ -42,7 +43,7 @@ function browser(t: TestContext, over: Record<string, unknown> = {}) {
   const values: Record<string, unknown> = { isSecureContext: true, SpeechRecognition: Recognizer, webkitSpeechRecognition: undefined, navigator: { userAgent: CHROME }, ...over };
   const before = Object.keys(values).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
   for (const [k, value] of Object.entries(values)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
-  Recognizer.made = []; Recognizer.failure = null; Recognizer.asked = []; Recognizer.installs = 0; Recognizer.answer = () => 'available';
+  Recognizer.made = []; Recognizer.failure = null; Recognizer.asked = []; Recognizer.installs = []; Recognizer.answer = () => 'available'; Recognizer.installing = () => Promise.resolve(true);
   const open: Dictation[] = [];
   t.mock.timers.enable({ apis: ['setTimeout'] });
   t.after(() => {
@@ -72,7 +73,7 @@ test('쓸 수 없는 환경에서는 한국어 이유와 대안을 주고 시작
   for (const [change, reason] of [[{ webkitSpeechRecognition: undefined }, /지원하지 않습니다/], [{ isSecureContext: false }, /https/]] as const) {
     Object.assign(globalThis, change);
     assert.match(dictationIssue(), reason);
-    assert.match(dictationIssue(), /키보드의 받아쓰기/);
+    assert.match(dictationIssue(), /글로 입력하세요/);
     const s = start();
     assert.deepEqual(s.log, [], '반환값을 받기 전에는 부르지 않는다');
     s.dictation.stop();
@@ -280,7 +281,7 @@ test('기기 안 처리를 실제로 지원하지 않는 인식기로는 시작�
       const s = start();
       await settle();
       assert.equal(s.log.length, 1, name);
-      assert.match(s.ends()[0]!, /기기 안에서만 처리하는 음성 인식을 지원하지 않습니다.*키보드의 받아쓰기/, name);
+      assert.match(s.ends()[0]!, /기기 안에서만 처리하는 음성 인식을 지원하지 않습니다.*글로 입력하세요/, name);
     }
   }
   assert.equal(started, 0);
@@ -292,32 +293,101 @@ test('기기 안 처리를 실제로 지원하지 않는 인식기로는 시작�
   assert.equal(started, 0);
 });
 
-test('한국어 모델이 기기에 준비되었을 때만 쓸 수 있다고 답하고 설치하지 않는다', async (t) => {
-  browser(t);
-  const reject = () => Promise.reject(Object.assign(new Error('거부'), { name: 'InvalidStateError' })), broken = () => { throw new Error('실패'); };
-  const cases: [string, () => unknown, RegExp][] = [
-    ['available', () => Promise.resolve('available'), /^$/], ['unavailable', () => Promise.resolve('unavailable'), /기기 안에서 한국어를 받아쓰지 못합니다/],
-    ['downloadable', () => Promise.resolve('downloadable'), /한국어 음성 모델이 이 브라우저에 없습니다/], ['downloading', () => Promise.resolve('downloading'), /한국어 음성 모델이 이 브라우저에 없습니다/],
-    ['모르는 답', () => Promise.resolve('constructor'), /확인하지 못했습니다/], ['참', () => Promise.resolve(true), /확인하지 못했습니다/], ['빈 답', () => undefined, /확인하지 못했습니다/],
-    ['거부', reject, /확인하지 못했습니다/], ['예외', broken, /확인하지 못했습니다/],
+const no = { canInstall: false, downloading: false }, can = { canInstall: true, downloading: false }, loading = { canInstall: false, downloading: true };
+const fails = (name: string) => () => Promise.reject(Object.assign(new Error('거부'), { name })), broken = () => { throw new Error('실패'); };
+type Flags = typeof no;
+
+test('한국어 모델의 상태를 묻기만 하고 사용자가 누르기 전에는 설치하지 않는다', async (t) => {
+  const start = browser(t);
+  const cases: [string, () => unknown, RegExp, Flags][] = [
+    ['available', () => Promise.resolve('available'), /^$/, no], ['unavailable', () => Promise.resolve('unavailable'), /기기 안에서 한국어를 받아쓰지 못합니다/, no],
+    ['downloadable', () => Promise.resolve('downloadable'), /설치해야 합니다.*다운로드가 필요할 수 있습니다/, can], ['downloading', () => Promise.resolve('downloading'), /내려받는 중입니다/, loading],
+    ['모르는 답', () => Promise.resolve('constructor'), /확인하지 못했습니다/, no], ['참', () => Promise.resolve(true), /확인하지 못했습니다/, no], ['빈 답', () => undefined, /확인하지 못했습니다/, no],
+    ['거부', fails('InvalidStateError'), /확인하지 못했습니다/, no], ['예외', broken, /확인하지 못했습니다/, no],
   ];
-  for (const [name, answer, message] of cases) {
+  for (const [name, answer, message, flags] of cases) {
     Recognizer.answer = answer;
-    const issue = await browserDictationIssue();
+    const { issue, ...rest } = await browserDictationStatus();
     assert.match(issue, message, name);
-    if (issue) assert.match(issue, /키보드의 받아쓰기/, name);
+    assert.deepEqual(rest, flags, name);
+    assert.equal(await browserDictationIssue(), issue, name);
   }
-  assert.deepEqual(Recognizer.asked, cases.map(() => ({ langs: ['ko-KR'], processLocally: true })));
+  assert.deepEqual(Recognizer.asked, cases.flatMap(() => Array(2).fill({ langs: ['ko-KR'], processLocally: true })));
 
   Recognizer.answer = () => new Promise(() => {});
-  const waiting = browserDictationIssue();
+  const waiting = browserDictationStatus();
   t.mock.timers.tick(5000);
-  assert.match(await waiting, /확인하지 못했습니다/, '답이 없어도 기다리기만 하지 않는다');
-
-  Object.assign(globalThis, { isSecureContext: false });
-  const asked = Recognizer.asked.length;
-  assert.equal(await browserDictationIssue(), dictationIssue());
-  assert.equal(Recognizer.asked.length, asked);
-  assert.equal(Recognizer.installs, 0);
+  assert.match((await waiting).issue, /확인하지 못했습니다/, '답이 없어도 기다리기만 하지 않는다');
   assert.deepEqual(Recognizer.made, [], '확인만으로 인식기를 만들거나 마이크를 열지 않는다');
+
+  Recognizer.answer = () => Promise.resolve('downloadable');
+  const s = start();
+  s.engine.onerror!({ error: 'service-not-allowed' });
+  assert.match(s.ends()[0]!, /한국어 음성 모델이 준비되지 않았거나/);
+  await settle();
+  assert.deepEqual(Recognizer.installs, [], '상태 확인과 받아쓰기는 모델을 설치하지 않는다');
+});
+
+test('설치를 누르면 그 자리에서 한 번 설치하고 끝난 뒤 상태를 다시 확인한다', async (t) => {
+  browser(t);
+  let done = (_: boolean) => {};
+  Recognizer.installing = () => new Promise<boolean>((ok) => { done = ok; });
+  Recognizer.answer = () => Promise.resolve('downloadable');
+  const pending = installBrowserDictation();
+  assert.deepEqual(Recognizer.installs, [{ langs: ['ko-KR'], processLocally: true }], '클릭 처리 안에서 동기로 부른다');
+  assert.deepEqual(Recognizer.asked, [], '먼저 상태를 묻느라 기다리지 않는다');
+  await settle();
+  t.mock.timers.tick(600_000);
+  await settle();
+  assert.deepEqual(Recognizer.asked, [], '내려받기가 길어도 실패로 보지 않는다');
+  Recognizer.answer = () => Promise.resolve('available');
+  done(true);
+  assert.deepEqual(await pending, { issue: '', ...no });
+  assert.deepEqual(Recognizer.asked, [{ langs: ['ko-KR'], processLocally: true }]);
+  assert.equal(Recognizer.installs.length, 1);
+  assert.deepEqual(Recognizer.made, [], '설치한 뒤에도 마이크와 인식을 시작하지 않는다');
+});
+
+test('설치하지 못하면 지금 상태에 맞는 안내와 재시도를 준다', async (t) => {
+  browser(t);
+  const yes = () => Promise.resolve(true), declined = () => Promise.resolve(false), status = (s: string) => () => Promise.resolve(s);
+  const cases: [string, () => unknown, () => unknown, RegExp, Flags][] = [
+    ['실패', declined, status('downloadable'), /설치하지 못했습니다.*다시 설치하세요/, can], ['참이 아닌 답', () => undefined, status('downloadable'), /설치하지 못했습니다/, can],
+    ['권한 거부', fails('NotAllowedError'), status('downloadable'), /허용하지 않았습니다.*다시 누르고/, can], ['다른 거부', fails('InvalidStateError'), status('downloadable'), /설치하지 못했습니다/, can],
+    ['동기 예외', broken, status('downloadable'), /설치하지 못했습니다/, can], ['끝났지만 준비되지 않음', yes, status('downloadable'), /아직 쓸 수 없습니다/, can],
+    ['실패한 뒤 확인도 실패', declined, broken, /설치하지 못했습니다/, can], ['끝난 뒤 확인 실패', yes, broken, /확인하지 못했습니다/, can],
+    ['한국어 미지원', declined, status('unavailable'), /한국어를 받아쓰지 못합니다/, no], ['이미 내려받는 중', declined, status('downloading'), /내려받는 중입니다/, loading],
+    ['실패로 답했지만 준비됨', declined, status('available'), /^$/, no],
+  ];
+  for (const [name, installing, answer, message, flags] of cases) {
+    Object.assign(Recognizer, { installing, answer, installs: [] });
+    const { issue, ...rest } = await installBrowserDictation();
+    assert.match(issue, message, name);
+    assert.deepEqual(rest, flags, name);
+    assert.equal(Recognizer.installs.length, 1, `${name}: 스스로 다시 설치하지 않는다`);
+  }
+  Object.assign(Recognizer, { installing: yes, answer: status('available') });
+  assert.deepEqual(await installBrowserDictation(), { issue: '', ...no }, '실패한 뒤 다시 누르면 설치할 수 있다');
+  assert.deepEqual(Recognizer.made, []);
+});
+
+test('설치를 지원하지 않거나 기기 안 처리를 못 하는 브라우저에서는 설치를 부르지 않는다', async (t) => {
+  browser(t);
+  Recognizer.answer = () => Promise.resolve('downloadable');
+  class Fixed extends Recognizer { static override install: any = undefined; }
+  Object.assign(globalThis, { SpeechRecognition: Fixed });
+  for (const ask of [browserDictationStatus, installBrowserDictation]) {
+    const { issue, ...rest } = await ask();
+    assert.match(issue, /모델 설치를 지원하지 않습니다/);
+    assert.deepEqual(rest, no);
+  }
+  class Remote { static available() { return Promise.resolve('available'); } static install(o: unknown) { return Recognizer.install(o); } }
+  const asked = Recognizer.asked.length;
+  for (const change of [{ SpeechRecognition: Remote }, { SpeechRecognition: undefined }, { SpeechRecognition: Recognizer, isSecureContext: false }]) {
+    Object.assign(globalThis, change);
+    assert.notEqual(dictationIssue(), '');
+    for (const ask of [browserDictationStatus, installBrowserDictation]) assert.deepEqual(await ask(), { issue: dictationIssue(), ...no });
+  }
+  assert.equal(Recognizer.asked.length, asked);
+  assert.deepEqual(Recognizer.installs, []);
 });

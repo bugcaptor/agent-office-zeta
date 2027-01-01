@@ -14,7 +14,19 @@ export interface Dictation {
 }
 /** 기기 안 음성 인식 기능이 있는지 바로 본다. 있으면 빈 문자열, 없으면 한국어 안내. */
 export function dictationIssue(): string;
-/** 한국어 모델까지 준비되었는지 브라우저에 묻는다. 쓸 수 있으면 빈 문자열, 아니거나 알 수 없으면 한국어 안내. 거부하지 않는다. */
+export interface DictationStatus {
+  /** 쓸 수 있으면 빈 문자열, 아니거나 알 수 없으면 한국어 안내. */
+  issue: string;
+  /** 설치 단추를 보여도 되는지. 단추를 누르면 installBrowserDictation을 부른다. */
+  canInstall: boolean;
+  /** 브라우저가 모델을 내려받는 중인지. 끝났는지는 상태를 다시 물어 확인한다. */
+  downloading: boolean;
+}
+/** 한국어 모델의 상태를 묻기만 한다. 설치하지 않으며 거부하지 않는다. */
+export function browserDictationStatus(): Promise<DictationStatus>;
+/** browserDictationStatus의 issue만 준다. */
 export function browserDictationIssue(): Promise<string>;
+/** 설치 단추의 클릭 처리에서 앞에 await 없이 부른다. 내려받기가 끝날 때까지 오래 걸릴 수 있고, 설치 뒤의 상태를 준다. 거부하지 않는다. */
+export function installBrowserDictation(): Promise<DictationStatus>;
 /** 기기 안에서만 인식한다. 그렇게 할 수 없으면 시작하지 않고 onEnd로 알린다. */
 export function startDictation(events: DictationEvents): Dictation;
