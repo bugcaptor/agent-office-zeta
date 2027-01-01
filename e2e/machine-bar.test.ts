@@ -35,6 +35,7 @@ interface Bar extends Browser {
   /** 보이는 차례대로 [기기 이름, 지표 …] */
   shows: (...rows: string[][]) => Promise<void>;
 }
+const count = (n: number) => `진행 중인 작업 ${n}개`;
 async function bar(t: TestContext, limits: object[], run: (page: Bar) => Promise<void>) {
   const f = fixture(t), hub = await f.daemon('hub');
   await browser(f.home, hub.origin, async (page) => {
@@ -48,7 +49,7 @@ async function bar(t: TestContext, limits: object[], run: (page: Bar) => Promise
       load: async (loads) => { await page.js(`window.__emit(${JSON.stringify({ type: 'load', loads })})`); },
       shows: async (...rows) => {
         await eventually(async () => {
-          assert.deepEqual(await page.js(`[...document.querySelectorAll('.machines .run > a')].map(a => [...a.children].filter(e => !e.matches('.dot')).map(e => e.textContent.replace(/\\s+/g, ' ').trim()))`), rows);
+          assert.deepEqual(await page.js(`[...document.querySelectorAll('.machines .run > a')].map(a => [...a.children].filter(e => !e.matches('.dot')).map(e => (e.getAttribute('aria-label') ?? e.textContent).replace(/\\s+/g, ' ').trim()))`), rows);
           return true;
         }, '상단 바 내용', 4_000);
       },
@@ -162,3 +163,48 @@ test('상단 바는 꺼짐·값 없음·옛 버전과 잘못된 값을 견디고
     await page.load({ ...calm, 가: load(77) });
     await page.shows(['가', 'CPU 77% 주의'], ['나'], ['다'], ['라']);
   }));
+
+test('상단 바는 온라인 기기 이름 옆에 진행 중인 작업 수를 보이고 순서에는 넣지 않는다', { timeout: 50_000 }, (t) => bar(t, [], async (page) => {
+  // 재는 중에도, 지표를 모두 숨겨도, 값이 없어도 보인다. 0과 없는 값, 잘못된 값은 숨긴다.
+  const devices = (a: object, b: object = {}) => page.devices({ name: '가', ...a }, { name: '나', ...b }, { name: '다', runningTasks: 0 }, { name: '라', runningTasks: '3' }, { name: '마', runningTasks: -1 });
+  await page.load({});
+  await devices({}, { runningTasks: 2 });
+  await page.shows(['가', '재는 중'], ['나', count(2), '재는 중'], ['다', '재는 중'], ['라', '재는 중'], ['마', '재는 중']);
+  const calm = { 가: load(1), 나: load(1), 다: load(1), 라: load(1), 마: load(1) };
+  await page.load(calm);
+  await page.shows(['가'], ['나', count(2)], ['다'], ['라'], ['마']);
+  await page.load({ ...calm, 나: null });
+  await page.shows(['가'], ['나', count(2), '값 없음'], ['다'], ['라'], ['마']);
+
+  // 작업이 많아도 앞으로 오지 않고, 급한 지표가 앞선다.
+  await page.load({ ...calm, 다: load(80) });
+  await devices({ runningTasks: 1 }, { runningTasks: 120, version: '0.0.1' });
+  await page.shows(['다', 'CPU 80% 주의'], ['가', count(1)], ['나', count(120), '0.0.1'], ['라'], ['마']);
+
+  // 꺼지면 세지 않고, 다시 켜지면 보이고, 끝나면 사라진다.
+  const second = `[...document.querySelectorAll('.machines .run > a')].find(a => a.querySelector('b').textContent === '나')`;
+  await devices({ runningTasks: 1 }, { runningTasks: 2, online: false });
+  await page.shows(['다', 'CPU 80% 주의'], ['가', count(1)], ['나', '꺼짐'], ['라'], ['마']);
+  assert.doesNotMatch(await page.js(`${second}.title`), /진행 중/);
+  await devices({ runningTasks: 0 }, { runningTasks: 2 });
+  await page.shows(['다', 'CPU 80% 주의'], ['가'], ['나', count(2)], ['라'], ['마']);
+
+  // 보이는 것은 아이콘과 숫자이고, 읽는 이름과 설명은 온라인 점과 따로 있다.
+  assert.deepEqual(await page.js(`(() => { const a = ${second}, n = a.querySelector('.project-count'); return [n.textContent, n.querySelectorAll('svg[aria-hidden="true"] path').length, n.previousElementSibling.textContent, a.querySelectorAll('.dot.done').length]; })()`), ['2', 1, '나', 1]);
+  assert.match(await page.js(`${second}.title`), /\n진행 중인 작업 2개\nCPU 1%/);
+  const { nodes } = await page.send('Accessibility.getFullAXTree');
+  const link = nodes.find((n: any) => n.role?.value === 'link' && /^나 /.test(n.name.value));
+  assert.equal(link?.name.value.replace(/\s+/g, ' ').trim(), '나 진행 중인 작업 2개');
+  assert.match(link.description.value, /진행 중인 작업 2개/);
+
+  await devices({}, { runningTasks: 12 });
+  await page.load({ ...calm, 나: load(95) });
+  await page.shows(['나', count(12), 'CPU 95% 위험'], ['가'], ['다'], ['라'], ['마']);
+  for (const width of [360, 320]) {
+    await page.send('Emulation.setDeviceMetricsOverride', { width, height: 740, deviceScaleFactor: 1, mobile: true });
+    await page.wait(`innerWidth === ${width}`, `${width}px 화면`);
+    assert.deepEqual(await page.js(`(() => { const a = ${second}, box = (s) => a.querySelector(s).getBoundingClientRect(), n = box('.project-count'), i = box('.project-count .icon'), m = box('.mini.bad');
+      return { page: document.documentElement.scrollWidth <= innerWidth, icon: i.width > 8 && i.left >= n.left, order: box('b').right <= n.left && n.right <= m.left, shown: m.right <= innerWidth, line: ${el('.machines')}.getBoundingClientRect().height < 48 }; })()`),
+      { page: true, icon: true, order: true, shown: true, line: true }, `${width}px`);
+  }
+}));

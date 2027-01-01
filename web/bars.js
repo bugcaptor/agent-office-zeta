@@ -11,7 +11,11 @@ const WORD = { [WARN]: '주의', [BAD]: '위험' };
 const Stat = ({ s }) => (s.percent === null ? html`<small>${s.label} 값 없음</small>` : html`<span class=${`mini ${{ [WARN]: 'warn', [BAD]: 'bad' }[s.level] ?? ''}`}>${s.label}${s.volume && html` <span class="volume">${s.volume}</span>`}<i aria-hidden="true"><b style=${{ width: `${s.percent}%` }} /></i> ${s.percent}%${s.free && html` <span>${s.free} 남음</span>`}${WORD[s.level] && html` <em>${WORD[s.level]}</em>`}</span>`);
 const line = (s, l) => `${s.label === 'RAM' ? '메모리' : s.label}${s.full ? ` ${s.full}` : ''} ${s.percent === null ? '값 없음' : s.label === 'RAM' ? `${s.percent}%, ${gb(l.used)} / ${gb(l.total)}GB` : `${s.percent}%${s.free ? `, ${s.free} 남음` : ''}`}${WORD[s.level] ? ` (${WORD[s.level]})` : ''}`;
 
-/** 상단 바. 연결한 컴퓨터마다 CPU, 메모리, 디스크. 급한 기기와 지표가 왼쪽에 오고 여유 있는 지표는 숨긴다. 허브가 화면이 열려 있는 동안 5초마다 알린다. */
+/** 기기에서 진행 중인 작업 수. 꺼진 기기의 수는 지금도 도는지 알 수 없어 세지 않는다. 위험도와는 상관없다. */
+const running = (d) => (d.online && Number.isInteger(d.runningTasks) && d.runningTasks > 0 ? d.runningTasks : 0);
+const Running = ({ n }) => html`<span class="project-count running" role="img" aria-label=${`진행 중인 작업 ${n}개`}><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4l13 8-13 8z" /></svg>${n}</span>`;
+
+/** 상단 바. 연결한 컴퓨터마다 진행 중인 작업 수와 CPU, 메모리, 디스크. 급한 기기와 지표가 왼쪽에 오고 여유 있는 지표는 숨긴다. 허브가 화면이 열려 있는 동안 5초마다 알린다. */
 export function Machines({ state }) {
   const [loads, set] = useState({}), run = useRef(null);
   useBus((e) => { if (e.type === 'load') set(e.loads ?? {}); });
@@ -20,8 +24,8 @@ export function Machines({ state }) {
   // moveBefore가 없는 브라우저는 자리가 바뀌며 옮겨진 링크의 초점을 놓는다. 키보드로 보던 자리를 돌려준다.
   const held = run.current?.contains(document.activeElement) ? document.activeElement : null;
   useLayoutEffect(() => { if (held?.isConnected && document.activeElement !== held) held.focus({ preventScroll: true }); });
-  return html`<header class="strip machines"><${Link} to="/settings" class="brand" title=${`Agent Office Zeta ${state.version}`}><b>Agent Office Zeta</b> <small>${state.version}</small><//><div class="run" ref=${run}>${rows.map(({ d, l, list }) => { const old = d.online && d.version !== state.version; return html`<${Link} key=${d.id} to="/devices" title=${`${d.name} ${d.version ?? ''}\n${say(d, l, list)}${old ? `\n허브(${state.version})와 버전이 다릅니다. 눌러서 업데이트 방법을 보세요` : ''}`}>
-    <i class=${'dot ' + (d.online ? 'done' : 'queued')} /><b>${d.name}</b>${old && html`<small class="warn-text">${d.version}</small>`}${list ? urgent(list.filter((s) => s.level > SAFE || s.percent === null)).map((s) => html`<${Stat} key=${s.key} s=${s} />`) : html`<small>${!d.online ? '꺼짐' : l === undefined ? '재는 중' : '값 없음'}</small>`}<//>`; })}</div></header>`;
+  return html`<header class="strip machines"><${Link} to="/settings" class="brand" title=${`Agent Office Zeta ${state.version}`}><b>Agent Office Zeta</b> <small>${state.version}</small><//><div class="run" ref=${run}>${rows.map(({ d, l, list }) => { const old = d.online && d.version !== state.version, n = running(d); return html`<${Link} key=${d.id} to="/devices" title=${`${d.name} ${d.version ?? ''}\n${n ? `진행 중인 작업 ${n}개\n` : ''}${say(d, l, list)}${old ? `\n허브(${state.version})와 버전이 다릅니다. 눌러서 업데이트 방법을 보세요` : ''}`}>
+    <i class=${'dot ' + (d.online ? 'done' : 'queued')} /><b>${d.name}</b>${n > 0 && html`<${Running} n=${n} />`}${old && html`<small class="warn-text">${d.version}</small>`}${list ? urgent(list.filter((s) => s.level > SAFE || s.percent === null)).map((s) => html`<${Stat} key=${s.key} s=${s} />`) : html`<small>${!d.online ? '꺼짐' : l === undefined ? '재는 중' : '값 없음'}</small>`}<//>`; })}</div></header>`;
 }
 
 /** 모델별 한도는 급할 때만 보인다. 모델 묶음마다 한도가 있는 구독은 가장 많이 쓴 묶음을 고른다. */
