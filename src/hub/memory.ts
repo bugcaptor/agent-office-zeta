@@ -9,12 +9,28 @@ export interface Note { key: string; type: NoteType; description: string; body: 
 export const NOTE_BYTES = 4 * 1024;
 export const RULE_BYTES = 8 * 1024;
 export const INDEX_BYTES = 6 * 1024;
+/** 이때부터 겹치거나 낡은 노트를 살피고, 이때부터 새로 저장하기 전에 정리한다. */
+export const REVIEW_PERCENT = 80;
+export const TIDY_PERCENT = 90;
 const DESCRIPTION = 160;
 
 const KEY = /^[\p{L}\p{N}][\p{L}\p{N}_-]{0,59}$/u;
 const line = (n: Note): string => `- ${n.key} (${n.type}): ${n.description}`;
 const ruleText = (n: Note): string => `### ${n.key}\n${n.body}`;
 const total = (texts: string[]): number => texts.reduce((sum, t) => sum + bytes(t) + 1, 0);
+
+export interface Budget { used: number; limit: number; notes: number }
+/** 저장을 받을지 정하는 계산. 총괄에게 알리는 사용량도 이것으로 센다. */
+const measure = (notes: Note[], rule: boolean): Budget => {
+  const mine = notes.filter((n) => (n.type === 'rule') === rule);
+  return { used: total(mine.map(rule ? ruleText : line)), limit: rule ? RULE_BYTES : INDEX_BYTES, notes: mine.length };
+};
+/** 비율은 버림한다. 80%라고 적혔으면 실제로 80%를 넘은 것이다. */
+const budgetText = ({ used, limit, notes }: Budget): string => {
+  const percent = Math.floor(used * 100 / limit), left = limit - used;
+  return `${used}/${limit} bytes (${percent}%, ${left < 0 ? `${-left} over` : `${left} left`}, ${notes} note${notes === 1 ? '' : 's'}${percent >= TIDY_PERCENT ? '; make room before adding notes' : percent >= REVIEW_PERCENT ? '; review due' : ''})`;
+};
+const usageText = (notes: Note[]): string => `rules ${budgetText(measure(notes, true))}; index of other notes ${budgetText(measure(notes, false))}`;
 
 /** 노트 하나가 파일 하나다. 사람이 편집기로 고친 내용도 다음 턴에 반영된다. */
 export class Memory {
@@ -48,13 +64,12 @@ export class Memory {
     const body = String(p.body ?? old?.body ?? '').trim();
     if (!body) throw new HttpError(400, 'body가 비어 있습니다');
     if (bytes(body) > NOTE_BYTES) throw new HttpError(400, `노트는 ${NOTE_BYTES}바이트까지입니다 (지금 ${bytes(body)}). 나누거나 줄이세요.`);
-    const description = clip(String(p.description ?? old?.description ?? body.split('\n')[0]).replace(/\s+/g, ' ').trim(), DESCRIPTION);
+    // 빈 설명은 읽을 때 본문 첫 줄로 바뀌므로, 저장할 때도 그렇게 세어야 사용량이 맞다.
+    const oneLine = (s: unknown): string => clip(String(s ?? '').replace(/\s+/g, ' ').trim(), DESCRIPTION);
+    const description = oneLine(p.description ?? old?.description) || oneLine(body.split('\n')[0]);
     const note: Note = { key, type, description, body, updatedAt: Date.now() };
-    const others = this.list().filter((n) => n.key !== key);
-    const [size, limit, what] = type === 'rule'
-      ? [total([...others.filter((n) => n.type === 'rule'), note].map(ruleText)), RULE_BYTES, '규칙 전문']
-      : [total([...others.filter((n) => n.type !== 'rule'), note].map(line)), INDEX_BYTES, '기억 목차'];
-    if (size > limit) throw new HttpError(409, `${what}이 ${size}/${limit}바이트가 되어 저장하지 않았습니다. 오래된 노트를 합치거나 지운 뒤 다시 저장하세요.`);
+    const { used, limit } = measure([...this.list().filter((n) => n.key !== key), note], type === 'rule');
+    if (used > limit) throw new HttpError(409, `${type === 'rule' ? '규칙 전문이' : '기억 목차가'} ${used}/${limit}바이트가 되어 저장하지 않았습니다(${used - limit}바이트 초과). 겹치거나 오래된 노트를 합치거나 지운 뒤 다시 저장하세요.`);
     mkdirSync(this.dir, { recursive: true });
     writeAtomic(this.file(key), `---\ntype: ${type}\ndescription: ${description}\n---\n\n${body}\n`);
     return note;
@@ -71,10 +86,13 @@ export class Memory {
     return join(this.dir, found || `${key}.md`);
   }
 
+  /** 총괄에게 알리는 지금 사용량 한 줄 */
+  usage(): string { return usageText(this.list()); }
+
   /** 새 세션의 앞부분에 싣는 스냅샷. 사람이 파일을 늘려 예산을 넘으면 빠진 수를 알린다. */
   snapshot(): string {
-    const notes = this.list();
-    if (!notes.length) return '(empty)';
+    const notes = this.list(), usage = `Usage: ${usageText(notes)}`;
+    if (!notes.length) return `${usage}\n\n(empty)`;
     let left = RULE_BYTES;
     const full: string[] = [], index: string[] = [];
     for (const n of notes.filter((x) => x.type === 'rule')) {
@@ -85,6 +103,7 @@ export class Memory {
     let room = INDEX_BYTES;
     const kept = index.filter((l) => (room -= bytes(l) + 1) >= 0);
     return [
+      usage,
       full.length ? `Rules (complete):\n${full.join('\n')}` : '',
       kept.length ? `Other notes (one line each, read the body with memory.read):\n${kept.join('\n')}` : '',
       kept.length < index.length ? `${index.length - kept.length} more notes do not fit; merge or forget old ones.` : '',

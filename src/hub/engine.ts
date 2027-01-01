@@ -16,7 +16,7 @@ import { Fallback, type Origin } from './fallback.ts';
 import { broken, windowIn } from './failure.ts';
 import { Memory } from './memory.ts';
 import { replyNotice, taskNotice, type Notification } from './notification.ts';
-import { COMPACT_REQUEST, earlierWork, opening, readMessages, renderMessage, SESSION_ENV, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, TASK_RESULT_GUIDE, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, type FolderView } from './prompt.ts';
+import { compactRequest, earlierWork, opening, readMessages, renderMessage, SESSION_ENV, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, TASK_RESULT_GUIDE, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, type FolderView } from './prompt.ts';
 import { Quota } from './quota.ts';
 import { TaskExecution } from './task-execution.ts';
 import { TaskQueue } from './task-queue.ts';
@@ -51,6 +51,8 @@ export const IMAGE_BACKENDS: BackendId[] = ['codex', 'agy', 'openrouter'];
 export const PREVIEW_SCOPE = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const PREVIEW_TTL = 24 * 3_600_000;
 const MAX_DRAFT_BYTES = 20 * 1024 * 1024;
+
+const noteKey = (a: Action): string => String(a.key ?? '').normalize('NFC').trim();
 
 /** 이 턴이 무엇에서 이어졌는지. person: 사람의 말에서 바로 이어진 턴이다. */
 export interface Chain { depth: number; hops: number; person: boolean }
@@ -326,7 +328,7 @@ export class Engine {
     if (choice.compact) { this.compact(projectId); return; } // 요약이 끝나면 tick이 다시 온다
     const policy = !project.solo ? this.worktrees.projectView(projectId) : undefined;
     const settings = settingsBlock(project, folders, policy), marks = memory.marks();
-    const folder = this.chatFolder(project), seen = { env: SESSION_ENV, folder, model: project.model, settings, memory: marks };
+    const folder = this.chatFolder(project), seen = { env: SESSION_ENV, folder, model: project.model, settings, memory: marks, usage: memory.usage() };
     // 실패·중단되어 참고로 다시 실은 말은 사용자의 새 말로 취급하지 않는다. 도는 동안 셸에서 부른 aoz도 이 값을 쓴다.
     const spoke = inputs.some((m) => m.role === 'user'), given = [...late, ...inputs];
     const most = (k: 'depth' | 'hops'): number => (spoke ? 0 : Math.max(0, ...given.map((m) => m.meta[k] ?? 0)));
@@ -339,13 +341,19 @@ export class Engine {
       past = opening(this.store, projectId, ids, small);
       prompt = past.text + turn(inputs, [], late);
     } else {
-      const notes = memory.changes(session!.seen.memory ?? {}).map((c) => `memory ${c}`);
+      const notes = this.memoryNews(session!, memory);
       if (settings !== session!.seen.settings) notes.push(`project settings are now:\n${settings}`);
       notes.push(...started.flatMap((m) => (m.meta.started as { id: number; title: string; folder?: string }[]).map((t) => `you started task ${t.id} ${JSON.stringify(t.title)}${t.folder === undefined ? '' : ` in folder ${JSON.stringify(t.folder)}, picked by priority`}`)));
       prompt = turn(inputs, notes, late);
     }
     this.launch(project, choice.fresh ? null : session!, spoke ? 'chat' : 'event', prompt, system,
       { inputs: ids, chain, late: late.map((m) => m.id), started: started.map((m) => m.id), fresh: choice.fresh, small, opening: bytes(past.text), gap: past.gap, reason: choice.reason, seen });
+  }
+
+  /** 이 세션이 마지막으로 본 뒤 밖에서 바뀐 기억과, 스스로 바꾼 것까지 더해 달라진 사용량. 앞부분의 스냅샷은 고치지 않는다. */
+  private memoryNews(s: Session, memory: Memory, always = false): string[] {
+    const usage = memory.usage();
+    return [...memory.changes(s.seen.memory ?? {}).map((c) => `memory ${c}`), ...(always || usage !== s.seen.usage ? [`memory usage is now: ${usage}`] : [])];
   }
 
   private launch(p: Project, session: Session | null, kind: RunKind, prompt: string, system: string | undefined, meta: any): void {
@@ -624,7 +632,8 @@ export class Engine {
     if (!p || !this.usable(p, s)) throw new HttpError(409, '정리할 대화가 없습니다');
     if (this.devices.holding(p.device_id)) throw new HttpError(409, '대화 기기가 데몬을 업데이트하고 있습니다. 잠시 뒤 다시 시도하세요');
     if (this.conversationRun(projectId)) throw new HttpError(409, '답변 중에는 정리할 수 없습니다');
-    this.launch(p, s, 'compact', COMPACT_REQUEST, undefined, { through: s.last_message_id });
+    const memory = this.memory(projectId);
+    this.launch(p, s, 'compact', compactRequest(this.memoryNews(s, memory, true)), undefined, { through: s.last_message_id, seen: { ...s.seen, memory: memory.marks(), usage: memory.usage() } });
   }
 
   private finishCompact(run: RunRow, e: Extract<RunEvent, { t: 'end' }>): void {
@@ -633,7 +642,7 @@ export class Engine {
     const reply = parseReply(e.ok ? e.text : '');
     if (e.ok) {
       this.store.update('sessions', { project_id: run.project_id }, { last_used_at: Date.now(), context_tokens: run.context,
-        seen: { ...s.seen, orchestrator: this.orchestrator(run) } });
+        seen: { ...s.seen, ...run.meta.seen, orchestrator: this.orchestrator(run) } });
       this.keepMemory(run.project_id, reply);
     }
     if (reply.summary) this.failedCompacts.delete(run.project_id);
@@ -644,18 +653,36 @@ export class Engine {
 
   /** 요약하며 옮긴 기억. 저장하지 못한 것은 요약에도 빠졌을 수 있으므로 내용까지 다음 턴에 알린다. */
   private keepMemory(pid: string, { actions, errors, body }: ReturnType<typeof parseReply>): void {
-    const attempt = (a: Action): string | null => { try { this.memoryAction(pid, a); return null; } catch (e) { return errorText(e); } };
-    const key = (a: Action): string => String(a.key ?? '').normalize('NFC').trim();
-    // 자리를 비우는 명령이 뒤에 올 수 있어, 거절된 것은 끝에 한 번 더 해 본다. 같은 노트를 뒤에서 고쳐 썼으면 그것이 맞다.
-    let again: Action[] = [];
+    const notes = this.memoryBatch(pid), gone: string[] = [];
     for (const a of actions) {
       if (a.do !== 'memory.save' && a.do !== 'memory.forget') continue;
-      if (attempt(a) === null) again = again.filter((x) => key(x) !== key(a)); else if (a.do === 'memory.save') again.push(a);
+      const old = a.do === 'memory.forget' ? this.memory(pid).get(noteKey(a)) : null;
+      if (notes.run(a) === null && old) gone.push(`### ${old.key} (${old.type}): ${old.description}\n${old.body}`);
     }
-    const lost = [...again.flatMap((a) => { const why = attempt(a); return why === null ? [] : [`${brief(a)} was refused: ${why}\n${clip(JSON.stringify(a), 6_000)}`]; }), ...errors, ...(errors.length && /`{3}\s*aoz/i.test(body) ? [clip(body, 6_000)] : [])];
+    const refused = notes.retry().map(({ action, why }) => `${brief(action)} was refused: ${why}\n${clip(JSON.stringify(action), 6_000)}`);
+    // 합쳐 적은 노트가 거절됐는데 원래 노트는 지워졌을 수 있다. 새 세션은 그 본문을 모르므로 함께 넘긴다.
+    const lost = [...refused, ...(refused.length && gone.length ? [`These notes were forgotten in the same summary. If a refused note was meant to replace one, do not lose what it said:\n${gone.join('\n\n')}`] : []), ...errors, ...(errors.length && /`{3}\s*aoz/i.test(body) ? [clip(body, 6_000)] : [])];
     if (!lost.length) return;
     log(`요약 중 기억을 저장하지 못함 ${pid}: ${lost.length}건`);
-    this.store.addMessage({ project_id: pid, role: 'event', state: 3, meta: { kind: 'error' }, body: `While the conversation was being summarized, these notes were NOT saved to memory, even if the summary says they were. Retry only notes that still qualify under the long-term memory policy, shorter or after merging or forgetting old notes.\n\n${lost.join('\n\n')}` });
+    this.store.addMessage({ project_id: pid, role: 'event', state: 3, meta: { kind: 'error' }, body: `While the conversation was being summarized, these notes were NOT saved to memory, even if the summary says they were. Retry only notes that still qualify under the long-term memory policy, once, shorter or after merging or forgetting old notes. If one still does not fit, tell the person it was not saved.\n\n${lost.join('\n\n')}` });
+  }
+
+  /**
+   * 한 답에 적힌 기억 명령을 차례로 한다. 자리를 비우는 명령이 뒤에 올 수 있어, 거절된 저장은 미뤘다가 retry에서 한 번만 더 해 본다.
+   * 같은 노트를 뒤에서 고쳐 쓰거나 지웠으면 그것이 맞다. run은 바로 알릴 오류를 돌려준다.
+   */
+  private memoryBatch(pid: string): { run(a: Action): string | null; retry(): { action: Action; why: string }[] } {
+    const attempt = (a: Action): string | null => { try { this.memoryAction(pid, a); return null; } catch (e) { return errorText(e); } };
+    let again: Action[] = [];
+    return {
+      run: (a) => {
+        again = again.filter((x) => noteKey(x) !== noteKey(a));
+        const why = attempt(a);
+        if (why !== null && a.do === 'memory.save') { again.push(a); return null; }
+        return why;
+      },
+      retry: () => again.splice(0).flatMap((action) => { const why = attempt(action); return why === null ? [] : [{ action, why }]; }),
+    };
   }
 
   // ── 명령
@@ -663,6 +690,7 @@ export class Engine {
   /** 데몬 명령이 없으면 기다리는 일 없이 끝나, 바로 다음 tick이 결과를 본다. 결과를 보러 턴이 이어지면 true다. */
   private async act(pid: string, mid: number, actions: Action[], errors: string[], chain: Chain): Promise<boolean> {
     const results: string[] = errors.map((e) => `action error: ${e}`), { depth } = chain;
+    const notes = this.memoryBatch(pid);
     let reads = false, late = false;
     // 같은 블록의 뒤 명령은 앞에서 붙인 이름으로 새 작업을 가리킨다. 번호는 다음 턴에 알린다.
     const named = new Map<unknown, number>(), started: { id: number; title: string; folder?: string }[] = [], ref = (v: unknown): unknown => named.get(v) ?? v;
@@ -677,12 +705,19 @@ export class Engine {
           if (m) this.store.update('messages', { id: mid }, { meta: { ...m.meta, actions: m.meta.actions.map((x: string, n: number) => (n === i ? `${auto ? brief({ ...a, folder: label }) : x} (task ${id})` : x)), started } });
           continue;
         }
+        if (a.do === 'memory.save' || a.do === 'memory.forget') {
+          const why = notes.run(a);
+          if (why !== null) results.push(`${brief(a)} failed: ${why}`);
+          continue;
+        }
         let r: string | null;
         if (a.do === 'aoz') { late = true; r = await this.command(a, { kind: 'project', project: this.store.project(pid)!, chain }); } else r = this.action(pid, a, chain);
         if (r !== null) { results.push(`${brief(a)} →\n${r}`); reads = true; }
       } catch (e) { results.push(`${brief(a)} failed: ${errorText(e)}`); }
     }
-    if (!results.length || !this.store.project(pid)) return false;
+    if (!this.store.project(pid)) return false;
+    for (const { action, why } of notes.retry()) results.push(`${brief(action)} failed: ${why}`);
+    if (!results.length) return false;
     if (depth >= MAX_READ_TURNS) {
       this.store.addMessage({ project_id: pid, role: 'notice', body: `조회나 오류 처리가 ${MAX_READ_TURNS}번 이어져 멈췄습니다. 계속하려면 메시지를 보내세요.` });
       return false;
@@ -729,7 +764,6 @@ export class Engine {
         const t = this.ownTask(pid, a.task), goal = this.goals.goal(t);
         return `[${goal?.outcome ?? t.status}] ${clip([this.taskWait(t) ?? goal?.reason, goal?.decision?.reason, t.result].filter(Boolean).join('\n') || '(no report yet)', 16_000, '… [cut]')}`;
       }
-      case 'memory.save': case 'memory.forget': this.memoryAction(pid, a); return null;
       case 'memory.read': {
         const m = this.memory(pid), keys = Array.isArray(a.keys) ? a.keys.map(String) : [String(a.key ?? '')];
         return keys.map((k) => { const n = m.get(k); return n ? `### ${k} (${n.type})\n${n.body}` : `### ${k}\n(no such note)`; }).join('\n\n');
@@ -745,12 +779,12 @@ export class Engine {
 
   /** 모델이 스스로 바꾼 기억은 이미 아는 것이므로 바뀐 것으로 다시 알리지 않는다. */
   private memoryAction(pid: string, a: Action): void {
-    const m = this.memory(pid), key = String(a.key ?? '');
+    const m = this.memory(pid), key = noteKey(a);
     if (a.do === 'memory.save') m.save({ key, type: a.type, description: a.description, body: a.body }); else m.forget(key);
     const s = this.store.session(pid);
     if (!s) return;
-    const mark = m.marks()[key.normalize('NFC').trim()];
-    if (mark) s.seen.memory[key.normalize('NFC').trim()] = mark; else delete s.seen.memory[key];
+    const mark = m.marks()[key];
+    if (mark) s.seen.memory[key] = mark; else delete s.seen.memory[key];
     this.store.update('sessions', { project_id: pid }, { seen: s.seen });
   }
 

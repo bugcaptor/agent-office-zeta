@@ -1,5 +1,5 @@
 import { bytes, clip } from '../util.ts';
-import type { Memory } from './memory.ts';
+import { NOTE_BYTES, REVIEW_PERCENT, TIDY_PERCENT, type Memory } from './memory.ts';
 import type { Message, Project, Store, Task } from './store.ts';
 
 export const WINDOW_BYTES = 24 * 1024;
@@ -16,11 +16,15 @@ export interface FolderView { label: string; device: string; platform: string; p
 interface WorktreeSettings { effective: { enabled: boolean; max: number } }
 
 /** 세션을 여는 방식의 판. 아래의 고정된 안내나 실행 환경을 바꾸면 올린다. 다르면 요약과 최근 대화를 들고 새로 연다. */
-export const SESSION_ENV = 4;
+export const SESSION_ENV = 5;
 
 const BLOCK = `To use the daemon, put a fenced block in the final message of your turn, one JSON object per line. The host runs it after your turn ends. Text outside the block is shown to the person; the block is not. Blocks in earlier messages of the same turn do not run. To show one only as an example, wrap it in a fence of four backticks.`;
 
-const MEMORY_GUIDE = `Long-term memory: on your own, save only lasting user preferences, recurring work principles, and corrections that prevent the same mistakes. Do not save individual feature specs, implementation decisions, anything you can look up in code or docs, or temporary status. Honor explicit requests to remember other things, but never save secrets or recreate a note the person deleted. Keep notes small: merge duplicates and forget outdated notes.`;
+const MEMORY_GUIDE = `Long-term memory: on your own, save only lasting user preferences, recurring work principles, and corrections that prevent the same mistakes. Do not save individual feature specs, implementation decisions, anything you can look up in code or docs, or temporary status. Honor explicit requests to remember other things, but never save secrets, and never recreate a note the person deleted (one reported to you as removed) unless they ask for it.
+- Type: use rule only for principles you must follow in every turn. Everything else is a decision, fact or reference, whose body you read when you need it. If a note on the subject exists, correct or extend it under its key instead of adding a similar one.
+- Space: <memory> shows how much of the two budgets is used, and you are told again whenever that changes. It counts UTF-8 bytes; a Korean letter takes 3. One body holds at most ${NOTE_BYTES}. From ${REVIEW_PERCENT}% of a budget, look through its notes for duplicate, similar and outdated ones and merge them. From ${TIDY_PERCENT}%, do that before you add a new note. Do it along with your answer, once; if nothing can go safely, leave the notes as they are.
+- Tidying must not lose meaning. Read a note's full body before you merge, shorten or forget it. Keep what the person asked you to remember and every preference that still holds. Forget a note only when it is outdated or another note fully covers it. Put memory.save of the merged note first and memory.forget of the notes it replaces after it in the same block: a refused save is tried once more after the whole block has run.
+- A save reported to you as failed or refused did not happen. If space was the reason, make room as above and send it once more. If it still does not fit, or only something worth keeping could make room, stop and tell the person what was not saved. Never say it was saved.`;
 
 const COMMON_ACTIONS = `- memory.save {key,type,description,body}: type is rule (always shown to you in full), decision, fact or reference (you see only the description until you read them). Reuse a key to correct a note.
 - memory.read {keys:[...]}, memory.forget {key}
@@ -173,25 +177,30 @@ function lateBlock(late: Message[]): string {
   return `<not_delivered_earlier>\nThe turn that carried these failed or was stopped, or they were not urgent. Take the events in as news. Answer what the person asked here if it still matters, but do not act on a message whose answer the person stopped unless they ask again.\n${parts.join('\n')}\n</not_delivered_earlier>`;
 }
 
+const changedBlock = (notes: string[]): string => (notes.length ? `<changed_since_you_last_saw>\n${notes.join('\n')}\n</changed_since_you_last_saw>` : '');
+
 /** 턴마다 바뀌는 것은 모두 여기, 곧 문맥의 맨 끝에 둔다. */
 export function turn(messages: Message[], notes: string[], late: Message[] = []): string {
   const head = `<now>${stamp(Date.now())} ${Intl.DateTimeFormat().resolvedOptions().timeZone}</now>`;
-  const changed = notes.length ? `<changed_since_you_last_saw>\n${notes.join('\n')}\n</changed_since_you_last_saw>` : '';
-  return [head, changed, lateBlock(late), messages.map((m) => given(m, m.body)).join('\n')].filter(Boolean).join('\n');
+  return [head, changedBlock(notes), lateBlock(late), messages.map((m) => given(m, m.body)).join('\n')].filter(Boolean).join('\n');
 }
 
-export const COMPACT_REQUEST = `<event>
+/** notes: 마지막 턴 뒤에 바뀐 기억과 지금 사용량. 사람이 그사이 지운 노트를 요약하며 되살리지 않게 한다. */
+export const compactRequest = (notes: string[]): string => `${changedBlock(notes)}
+<event>
 The host will soon replace this conversation with a short one while its cache is still warm. Nobody is waiting, and this is not a request from the person. Do not use tools, and do not start, continue or stop tasks.
 
 ${MEMORY_GUIDE}
 
-If anything qualifies, put memory.save in its own aoz block before the summary. Write a summary of at most 2500 characters in the person's language:
+If anything qualifies, or the usage above calls for tidying, put memory.save and memory.forget in their own aoz block before the summary. Lookups do not run now, so merge, shorten or forget only notes whose full body you have already seen. Saves that are refused are reported in the next turn.
+
+Write a summary of at most 2500 characters in the person's language:
 
 \`\`\`summary
 ...
 \`\`\`
 
-It replaces everything before the latest messages, so keep: what the person wants and why, decisions and corrections in force, what was tried and found, open task numbers with their state, exact names, paths, commits and numbers that are still needed, and the next step. If an earlier summary was given, update it rather than starting over. Close the summary block. Leave out what memory already holds and anything finished that no longer matters. Mark what was not verified.
+It replaces everything before the latest messages, so keep: what the person wants and why, decisions and corrections in force, what was tried and found, open task numbers with their state, exact names, paths, commits and numbers that are still needed, the next step, and which memory notes the person deleted. If an earlier summary was given, update it rather than starting over. Close the summary block. Leave out what memory already holds and anything finished that no longer matters. Mark what was not verified.
 </event>`;
 
 /** 작업 세션을 이어 갈 수 없어 새로 열 때, 앞 세션이 한 일을 기록에서 옮긴다. 이번에 보낼 글은 뺀다. 다른 서비스가 한 일은 옮기지 않는다. */
