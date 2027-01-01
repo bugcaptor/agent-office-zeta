@@ -6,6 +6,7 @@ import type { Server as NetServer, Socket } from 'node:net';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { track } from '../cli/orphans.ts';
 import { capture } from '../cli/process.ts';
 import { readConfig, saveConfig } from '../config.ts';
 import { backendId } from '../device/device.ts';
@@ -18,6 +19,7 @@ import { projectDailyCost } from '../usage/daily.ts';
 import { clip, dataDir, errorText, HttpError, imageType, log, VERSION } from '../util.ts';
 import { Access, bare, isLoopback, tailnet, type TailState } from './access.ts';
 import { ChatMedia, sendMedia } from './chat-media.ts';
+import { Dictation } from './dictation.ts';
 import { certificate, front } from './front.ts';
 import { Browsers, COOKIE, lanCert, localName, networks, type LanCert } from './lan.ts';
 
@@ -86,6 +88,7 @@ export class HttpHub {
   private lanTurn: Promise<void> = Promise.resolve();
   private networkChecks = 0;
   private browsers: Browsers;
+  private dictation = new Dictation({ track });
   private repo: string | null = null;
   private wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
   private routes: [string, RegExp, Handler][] = [];
@@ -271,6 +274,7 @@ export class HttpHub {
 
   close(): void {
     this.timers.forEach(clearInterval);
+    this.dictation.close();
     for (const s of this.streams.keys()) s.end();
     for (const c of this.wss.clients) c.terminate();
     for (const { server, sockets } of this.servers.values()) { server.close(); for (const s of sockets) s.destroy(); }
@@ -485,6 +489,10 @@ export class HttpHub {
     on('POST', '/projects/:id/stop', (_r, [pid]) => engine.stopTurn(pid));
     on('POST', '/projects/:id/compact', (_r, [pid]) => engine.compact(pid));
     on('POST', '/projects/:id/fresh', (_r, [pid]) => c.freshSession(pid));
+
+    // 받아쓰기. 음성은 대화에 올린 파일과 달리 어디에도 보관하지 않는다.
+    on('GET', '/dictation', () => this.dictation.view());
+    on('POST', '/dictation', (req) => this.dictation.receive(req));
 
     // 기억
     on('GET', '/projects/:id/memory', (_r, [pid]) => { this.project(pid); return engine.memory(pid).list(); });
