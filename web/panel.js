@@ -1,5 +1,6 @@
 import { ACCESS, api, attempt, canSwitch, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, holdLimit, html, Icon, LABEL, Link, Markdown, money, Portrait, taskDeviceName, taskStatus, toast, tokens, useBusy, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
 import { LeadTab } from '/character.js';
+import { DictationButton, DictationPanel, useDictation } from '/dictation-ui.js';
 import { brainName, ProjectFallback, SwitchCard, SwitchLog } from '/fallback.js';
 import { MediaScope } from '/media.js';
 import { Pane } from '/pane.js';
@@ -85,12 +86,12 @@ function QueueDetails({ task: t, pid, tasks, reload }) {
 
 function TaskView({ pid, id, state, tasks }) {
   const { data, error, reload } = useData(`/tasks/${id}`, (e) => e.type === 'devices' || e.type === 'task-queue' || (e.type === 'task' && e.projectId === pid));
-  const [text, set] = useState(''), [busy, run] = useBusy();
+  const [text, set] = useState(''), [busy, run] = useBusy(), box = useRef(null), dictation = useDictation(box);
   const pane = (body) => html`<${Pane} id=${`${pid}/tasks/${id}`}>${body}<//>`;
   if (!data) return pane(html`<p class=${'pad ' + (error ? 'bad-text' : 'dim')}>${error ?? '불러오는 중'}</p>`);
   const { task: t, log, usage: u } = data, queued = t.status === 'queued', active = t.status === 'running' || queued;
   const online = state.devices.find((d) => d.id === t.device_id)?.online ?? false;
-  const send = (e) => { e.preventDefault(); run(() => api('POST', `/tasks/${id}/send`, { text })).then((ok) => { if (ok) { set(''); reload(); } }); };
+  const send = (e) => { e.preventDefault(); if (dictation.active) return; run(() => api('POST', `/tasks/${id}/send`, { text })).then((ok) => { if (ok) { set(''); reload(); } }); };
   return pane(html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
     <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><div class="task-checkout-row"><h2><span class="task-number">#${t.id}</span> ${t.title}</h2><${TaskCheckout} task=${t} devices=${state.devices} surface="detail" /></div><p class="dim task-meta"><span><i class=${dot(t)} />${taskPhase(t)}, ${t.label}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
       <${ExecutionInfo} task=${t} />
@@ -108,8 +109,9 @@ function TaskView({ pid, id, state, tasks }) {
         ${t.status === 'running' && html`<li class="waiting">일하고 있습니다</li>`}</ol>
       ${!active && t.result && !log.some((l) => l.kind === 'text' && l.body.trim() === t.result.trim()) && html`<details data-row="result"><summary>작업 결과</summary><${Markdown} text=${t.result} /></details>`}
     <//>
-    <form class="stack" data-row="reply" onSubmit=${send}><textarea rows="3" aria-label="이 작업에 이어서 지시" placeholder="이 작업에 이어서 지시" value=${text} onInput=${(e) => set(e.target.value)} />
-      <div class="buttons"><button class="primary" disabled=${!text.trim() || busy || t.worktree?.status === 'integrating'}>${active ? '지시하기' : '이어서 지시'}</button>${(active || t.status === 'blocked') && t.worktree?.status !== 'integrating' && html`<button type="button" class="quiet" onClick=${() => attempt(() => api('POST', `/tasks/${id}/stop`))}>작업 중단</button>`}</div></form></div>`);
+    <form class="stack" data-row="reply" onSubmit=${send}><textarea ref=${box} rows="3" aria-label="이 작업에 이어서 지시" placeholder="이 작업에 이어서 지시" value=${text} onInput=${(e) => set(e.target.value)} />
+      <${DictationPanel} of=${dictation} disabled=${busy} />
+      <div class="buttons"><button class="primary" title=${dictation.active ? '받아쓰기를 마친 뒤 지시할 수 있습니다' : undefined} disabled=${!text.trim() || busy || dictation.active || t.worktree?.status === 'integrating'}>${active ? '지시하기' : '이어서 지시'}</button>${(active || t.status === 'blocked') && t.worktree?.status !== 'integrating' && html`<button type="button" class="quiet" onClick=${() => attempt(() => api('POST', `/tasks/${id}/stop`))}>작업 중단</button>`}<${DictationButton} of=${dictation} disabled=${busy} /></div></form></div>`);
 }
 
 function QueueLog({ body }) {
