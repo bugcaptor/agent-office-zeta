@@ -108,6 +108,7 @@ test('허브와 브라우저가 모두 준비되었을 때만 쓸 수 있다고 
     const before = Object.getOwnPropertyDescriptor(globalThis, key)!;
     Object.defineProperty(globalThis, key, { value, configurable: true });
     assert.match(await localDictationIssue(), expected);
+    assert.match(await localDictationIssue(), /직접 글로 입력하세요/); assert.doesNotMatch(await localDictationIssue(), /키보드/, '음성을 밖으로 보낼 수 있는 받아쓰기를 권하지 않는다');
     const s = f.start();
     assert.deepEqual(s.log, [], '반환하기 전에는 부르지 않는다');
     await settle();

@@ -14,9 +14,9 @@ const REPLY_WAIT = 270_000; // 허브가 4분에 스스로 멈추고 이유를 �
 const MIN_SAMPLES = RATE / 5;
 const SILENCE = 0.001; // 약 -60dBFS. 꺼진 마이크만 걸러 내고 작은 목소리는 허브가 판단하게 둔다.
 
-const KEYBOARD = '기기 키보드의 받아쓰기(마이크 단추)를 쓰거나 글로 입력하세요.';
-const INSECURE = `암호화하지 않은 http 주소에서는 브라우저가 마이크를 허용하지 않습니다. https 주소로 열거나, 데몬이 있는 컴퓨터에서 localhost 주소로 여세요. 또는 ${KEYBOARD}`;
-const UNSUPPORTED = `이 브라우저는 마이크 녹음을 지원하지 않습니다. 최신 Brave, Firefox, Edge로 열거나 ${KEYBOARD}`;
+const TYPE = '직접 글로 입력하세요.';
+const INSECURE = `암호화하지 않은 http 주소에서는 브라우저가 마이크를 허용하지 않습니다. https 주소로 열거나, 데몬이 있는 컴퓨터에서 localhost 주소로 여세요. 또는 ${TYPE}`;
+const UNSUPPORTED = `이 브라우저는 마이크 녹음을 지원하지 않습니다. 최신 Brave, Firefox, Edge로 열거나 ${TYPE}`;
 const UNREACHABLE = '허브에 연결하지 못했습니다. 데몬이 켜져 있는지 확인하고 다시 시도하세요.';
 const UNAVAILABLE = '허브에서 받아쓰기를 사용할 수 없습니다.';
 const OUTDATED = '허브의 데몬이 받아쓰기를 지원하지 않습니다. 데몬을 업데이트하세요.';

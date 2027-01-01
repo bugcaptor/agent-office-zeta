@@ -276,6 +276,7 @@ test('기기 안 처리를 실제로 지원하지 않는 인식기로는 시작�
       if (detected) assert.equal(dictationIssue(), '', name);
       else {
         assert.match(dictationIssue(), /기기 안에서만 처리하는 음성 인식을 지원하지 않습니다/, name);
+        assert.match(dictationIssue(), /이 방식만 막았습니다.*다른 받아쓰기 방식을 쓸 수 있으면/, '허브까지 막힌 것으로 읽히지 않는다');
         assert.equal(await browserDictationIssue(), dictationIssue(), name);
       }
       const s = start();

@@ -113,7 +113,7 @@ export function useDictation(box) {
   };
   const cancel = () => { live.current?.control?.abort(); close(); };
 
-  // 화면을 옮기거나 탭을 숨기거나 입력칸이 사라지면 마이크를 놓는다.
+  // 화면을 옮기거나 탭을 숨기거나 입력칸이 사라지면 마이크를 놓는다. 허브가 변환하는 동안에는 이미 놓았으므로 탭만 숨겼을 때는 이어 간다.
   useLayoutEffect(() => {
     const leave = () => {
       const s = live.current;
@@ -123,7 +123,7 @@ export function useDictation(box) {
       show(settle(s, s.way !== 'hub' || s.phase === 'waiting' ? '화면을 벗어나 받아쓰기를 멈췄습니다.'
         : s.phase === 'processing' ? '화면을 벗어나 허브의 변환을 취소했습니다.' : '화면을 벗어나 녹음을 버렸습니다. 허브로 보내지 않았습니다.'));
     };
-    const hidden = () => { if (document.hidden) leave(); };
+    const hidden = () => { if (document.hidden && !(live.current?.way === 'hub' && live.current.phase === 'processing')) leave(); };
     document.addEventListener('visibilitychange', hidden);
     addEventListener('pagehide', leave);
     return () => { document.removeEventListener('visibilitychange', hidden); removeEventListener('pagehide', leave); leave(); asking.current = null; show((v) => (v?.phase === 'choose' ? null : v)); };
@@ -162,7 +162,7 @@ function Ways({ of: d, disabled }) {
 
 const NOTE = {
   hub: '마치면 허브로 보내 변환합니다. 글은 변환이 끝난 뒤 입력창에 들어가고, 메시지로 자동 전송되지 않습니다.',
-  processing: '녹음은 끝났습니다. 변환한 글은 입력창에 넣습니다. 다른 탭이나 화면으로 옮기면 취소됩니다.',
+  processing: '녹음은 끝났습니다. 변환한 글은 이 입력창에 넣습니다. 다른 탭을 봐도 이어지지만, 이 화면을 벗어나면 취소됩니다.',
   device: '마치면 입력창에 넣습니다. 자동으로 보내지 않습니다.',
 };
 export function DictationPanel({ of: d, disabled }) {
