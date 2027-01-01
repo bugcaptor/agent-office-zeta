@@ -1,16 +1,20 @@
 import type { ChildProcess } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { childEnv, kill, launch, which } from '../cli/process.ts';
 import { HttpError, id, log } from '../util.ts';
 
 const RATE = 16_000, HEADER = 44;
 export const MAX_SECONDS = 120;
 export const MAX_WAV = HEADER + MAX_SECONDS * RATE * 2;
-const PREFIX = 'aoz-dictation-';
+const PREFIX = 'aoz-dictation-', FOLDER = /^aoz-dictation-(\d+)-[A-Za-z0-9]{6}$/;
+/** 이 기능이 만든 임시 폴더라는 표식. 안에 폴더 이름을 적는다. */
+const MARK = '.aoz-dictation';
+/** 임시 폴더에 생기는 파일의 전부 */
+const AUDIO = 'audio.wav', TEXT = 'audio.txt', OURS = new Set([MARK, AUDIO, TEXT]);
 /** 설치를 확인한 결과를 다시 쓰는 시간. 안 될 때는 고친 뒤 곧 알아보도록 짧게 둔다. */
 const FRESH_OK = 10 * 60_000, FRESH_BAD = 20_000;
 
@@ -113,13 +117,14 @@ export class Dictation {
       this.sweep();
       dir = mkdtempSync(join(this.temp, `${PREFIX}${process.pid}-`)); // 만든 사용자만 열 수 있는 폴더다
       this.dirs.add(dir);
-      const audio = join(dir, 'audio.wav');
+      mark(dir);
+      const audio = join(dir, AUDIO);
       await writeFile(audio, wav, { flag: 'wx', mode: 0o600 });
       const end = await this.run(engine.file, engine.args(audio, dir, (wav.length - HEADER) / (RATE * 2)), this.timeout, dir, signal, true);
       if (end === 'stopped') throw new HttpError(503, '음성 변환을 멈췄습니다');
       if (end === 'timeout') throw new HttpError(504, '음성 변환이 너무 오래 걸려 멈췄습니다. 더 짧게 나누어 말해 보세요');
       // 두 CLI 모두 변환하지 못하고도 0으로 끝날 수 있다. 그때는 결과 파일이 없다.
-      const text = end === 0 ? await readFile(join(dir, 'audio.txt'), 'utf8').catch(() => null) : null;
+      const text = end === 0 ? await readFile(join(dir, TEXT), 'utf8').catch(() => null) : null;
       if (text === null) {
         this.probes.clear();
         log(`음성 변환 실패: ${engine.name} 종료`, end);
@@ -203,18 +208,30 @@ export class Dictation {
     this.dirs.delete(dir);
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { log('음성 변환의 임시 폴더를 지우지 못했습니다'); }
   }
-  /** 강제로 꺼진 데몬이 남긴 임시 폴더를 지운다. 살아 있는 다른 데몬의 것은 두고 본다. */
+  /** 강제로 꺼진 데몬이 남긴 임시 폴더를 지운다. 살아 있는 데몬의 것과 우리가 만든 것으로 확인되지 않는 것은 그대로 둔다. */
   private sweep(): void {
     let names: string[];
     try { names = readdirSync(this.temp); } catch { return; }
     for (const name of names) {
-      const pid = Number(new RegExp(`^${PREFIX}(\\d+)-`).exec(name)?.[1]);
-      if (!pid || alive(pid)) continue;
-      try { rmSync(join(this.temp, name), { recursive: true, force: true }); } catch { /* 다른 사용자의 것 */ }
+      const pid = Number(FOLDER.exec(name)?.[1]), dir = join(this.temp, name);
+      try { if (pid && !alive(pid) && leftover(dir)) discard(dir); } catch { /* 그사이 사라졌거나 읽을 수 없는 것 */ }
     }
   }
 }
 
+const mark = (dir: string): void => writeFileSync(join(dir, MARK), basename(dir), { flag: 'wx', mode: 0o600 });
+/** 표식이 있고 우리가 만드는 일반 파일만 든, 내 소유의 진짜 폴더인지 */
+function leftover(dir: string): boolean {
+  const s = lstatSync(dir);
+  if (!s.isDirectory() || (process.getuid && (s.uid !== process.getuid() || (s.mode & 0o777) !== 0o700))) return false;
+  const files = readdirSync(dir, { withFileTypes: true });
+  return files.every((f) => f.isFile() && OURS.has(f.name)) && files.some((f) => f.name === MARK) && readFileSync(join(dir, MARK), 'utf8') === basename(dir);
+}
+/** 아는 파일만 하나씩 지운다. 그사이 다른 것이 생겼으면 폴더를 남기고, 다음에 다시 살피도록 표식을 되돌린다. */
+function discard(dir: string): void {
+  for (const name of [AUDIO, TEXT, MARK]) try { unlinkSync(join(dir, name)); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+  try { rmdirSync(dir); } catch { mark(dir); }
+}
 const present = (file: string): boolean => { try { const s = statSync(file); return s.isFile() && s.size > 0; } catch { return false; } };
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; }

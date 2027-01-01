@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -124,12 +125,40 @@ test('시간 초과, 끊김, 종료에서 CLI를 멈추고 임시 파일을 지�
   // CLI가 제대로 끝나도 띄워 둔 명령은 함께 거둔다.
   s.mode('helper');
   assert.match(await s.make().transcribe(wav()), /둘째 줄/); await clear(4);
+});
 
-  // 강제로 꺼진 데몬의 것만 지운다.
-  const dead = join(s.home, `aoz-dictation-${s.calls()[0].pid}-old`), live = join(s.home, `aoz-dictation-${process.pid}-live`);
-  for (const dir of [dead, live]) { mkdirSync(dir); writeFileSync(join(dir, 'audio.wav'), 'x'); }
+test('죽은 데몬이 만든 것으로 확인된 임시 폴더만 지운다', { timeout: 20_000 }, async (t) => {
+  const s = stage(t), dead = spawnSync(process.execPath, ['-e', '']).pid;
+  assert(gone(dead));
+  const name = (tail: string, pid = dead) => `aoz-dictation-${pid}-${tail}`, at = (n: string) => join(s.home, n);
+  const folder = (n: string, files: Record<string, string> = {}, mark: string | null = n) => {
+    mkdirSync(at(n), { mode: 0o700 });
+    for (const [file, body] of Object.entries({ ...files, ...(mark === null ? {} : { '.aoz-dictation': mark }) })) writeFileSync(join(at(n), file), body);
+    return n;
+  };
+  const wave = { 'audio.wav': 'x' }, ours = [folder(name('aaaaa1'), { ...wave, 'audio.txt': SPOKEN }), folder(name('aaaaa2'))];
+  const kept = [
+    folder(name('bbbbb1', process.pid), wave), // 살아 있는 데몬
+    folder(name('bbbbb2'), wave, null), folder(name('bbbbb3'), wave, name('aaaaa1')), folder(name('bbbbb4'), {}, null), // 표식이 없거나 남의 것
+    folder(name('old'), wave), folder(name('bbbbb5-backup'), wave), folder(`my-${name('bbbbb6')}`, wave), // 이름의 일부만 같다
+    folder(name('bbbbb7'), { ...wave, 'notes.md': '내 글' }),
+  ];
+  const nested = folder(name('bbbbb8'), wave), file = name('bbbbb9');
+  mkdirSync(join(at(nested), 'audio.txt')); writeFileSync(join(at(nested), 'audio.txt', 'deep'), 'x'); writeFileSync(at(file), '파일');
+  kept.push(nested, file);
+  if (!windows) {
+    const loose = folder(name('ccccc1'), wave), inner = folder(name('ccccc2')), target = folder('elsewhere', wave, name('ccccc3'));
+    chmodSync(at(loose), 0o755); symlinkSync(join(at(target), 'audio.wav'), join(at(inner), 'audio.wav')); symlinkSync(at(target), at(name('ccccc3')));
+    kept.push(loose, inner, target, name('ccccc3'));
+  }
+  const look = () => kept.map((n) => [n, statSync(at(n)).isDirectory() ? readdirSync(at(n), { recursive: true }).sort() : readFileSync(at(n), 'utf8')]), before = look();
   s.make();
-  assert(!existsSync(dead)); assert(existsSync(live));
+  for (const n of ours) assert(!existsSync(at(n)), `${n}을 지우지 않았다`);
+  assert.deepEqual(look(), before);
+  // 변환하기 직전에도 같은 기준으로 살핀다.
+  s.install(); folder(ours[0], wave);
+  await s.make().transcribe(wav());
+  assert(!existsSync(at(ours[0]))); assert.deepEqual(look(), before);
 });
 
 test('whisper.cpp와 이미 받아 둔 모델을 먼저 쓰고, 쓸 수 없을 때만 openai-whisper를 쓴다', { timeout: 40_000 }, async (t) => {
