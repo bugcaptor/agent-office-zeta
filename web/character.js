@@ -1,6 +1,7 @@
 import { api, Confirm, Dialog, Field, go, html, Icon, Link, Portrait, toast, useBusy, useData, useRef, useState } from '/lib.js';
 import { NewPortraitEditor, newPortraitScope, PortraitEditor, PortraitPromptFields, toPng } from '/portrait.js';
 import { AdvancedFields, BasicFields, characterForm, imageBase64 } from '/character-fields.js';
+import { ListButton } from '/unread.js';
 
 const MAX_PHOTO = 2 * 1024 * 1024;
 
@@ -10,7 +11,7 @@ export function Characters({ state, id }) {
   if (id === 'new') return html`<${CharacterEditor} key="new" state=${state} />`;
   if (id) return html`<${Editor} key=${id} id=${id} state=${state} />`;
   const leads = (c) => state.projects.filter((p) => p.character_id === c.id && !p.archived && !p.solo).map((p) => p.name);
-  return html`<main class="page"><header class="top"><button class="ghost only-small" aria-label="프로젝트 목록" onClick=${() => go('/')}><${Icon} name="back" /></button><h1>캐릭터</h1>
+  return html`<main class="page"><header class="top"><${ListButton} /><h1>캐릭터</h1>
       <div class="buttons"><${ImportButton} state=${state} /><button class="primary" onClick=${() => go('/characters/new')}><${Icon} name="plus" />새 캐릭터</button></div></header>
     <div class="scroll"><div class="wide stack"><p class="dim">모든 프로젝트가 함께 씁니다. 프로젝트마다 한 명이 총괄을 맡아 대화하고, 작업에는 되도록 서로 다른 얼굴이 붙습니다.</p>
       ${list.length ? html`<ul class="cast">${list.map((c) => html`<li key=${c.id}><${Link} to=${`/characters/${c.id}`}><${Portrait} who=${c} size="card" /><b>${c.name}</b><small>${c.role || '역할 없음'}</small>${leads(c).length > 0 && html`<small class="leads">${leads(c).join(', ')} 총괄</small>`}<//></li>`)}</ul>

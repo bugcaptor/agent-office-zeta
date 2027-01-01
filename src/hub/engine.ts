@@ -609,7 +609,7 @@ export class Engine {
       if (why === 'overflow' && !run.meta.small && run.meta.opening > SMALL_BYTES) { this.smaller.add(pid); return; }
       mark(2, { unanswered: stopped ? 'stopped' : 'failed', ...(why === 'overflow' ? { tooLong: true } : {}) });
       const partial = parseReply(live.text).body;
-      this.store.addMessage({ project_id: pid, role: 'notice', body: `${stopped ? '답변을 중단했습니다.' : why === 'overflow' ? `보낸 내용이 모델의 문맥 한도를 넘어 답변하지 못했습니다. 나눠 보내거나 파일로 두고 읽게 하세요.\n\n${e.error}` : `답변하지 못했습니다: ${e.error}`}${partial ? `\n\n여기까지 받은 글:\n\n${partial}` : ''}`, meta: { runId: run.id, retry: true } });
+      this.store.addMessage({ project_id: pid, role: 'notice', body: `${stopped ? '답변을 중단했습니다.' : why === 'overflow' ? `보낸 내용이 모델의 문맥 한도를 넘어 답변하지 못했습니다. 나눠 보내거나 파일로 두고 읽게 하세요.\n\n${e.error}` : `답변하지 못했습니다: ${e.error}`}${partial ? `\n\n여기까지 받은 글:\n\n${partial}` : ''}`, meta: { runId: run.id, retry: true, ...(stopped ? { quiet: true } : {}) } });
       return;
     }
     mark(1);
@@ -618,7 +618,7 @@ export class Engine {
     for (const i of (run.meta.started ?? []) as number[]) this.store.run("UPDATE messages SET meta=json_remove(meta,'$.started') WHERE id=?", i);
     const reply = parseReply(e.text);
     if (run.meta.fresh) this.failedCompacts.delete(pid);
-    if (run.meta.gap) this.store.addMessage({ project_id: pid, role: 'notice', body: '앞 대화의 오래된 부분을 요약하지 못한 채 새 세션으로 이어 갑니다. 기록은 그대로 남아 있어, 필요하면 찾아 읽습니다.' });
+    if (run.meta.gap) this.store.addMessage({ project_id: pid, role: 'notice', body: '앞 대화의 오래된 부분을 요약하지 못한 채 새 세션으로 이어 갑니다. 기록은 그대로 남아 있어, 필요하면 찾아 읽습니다.', meta: { quiet: true } });
     const messageId = this.store.addMessage({ project_id: pid, role: 'assistant', body: reply.body, meta: { runId: run.id, actions: reply.actions.map(brief) } });
     this.remember(run, messageId);
     // 블록은 마지막 말에 있는 것만 실행한다. 도구를 쓰다가 앞서 적은 것은 실행하지 않았다고 알린다.
@@ -1095,7 +1095,7 @@ export class Engine {
     });
     this.quota.clear(tid);
     this.fallback.done(tid);
-    this.store.addMessage({ project_id: pid, role: 'event', state: 0, meta: { kind: 'task', taskId: tid, status: 'blocked', hops: chain.hops }, body: `task ${tid} blocked: ${error}` });
+    this.store.addMessage({ project_id: pid, role: 'event', state: 0, meta: { kind: 'task', taskId: tid, status: 'blocked', result: this.goals.result(tid), hops: chain.hops }, body: `task ${tid} blocked: ${error}` });
     this.emit({ type: 'task', projectId: pid, id: tid });
     this.emit({ type: 'project', id: pid });
     this.notifyTask(tid, id('note')); // 실행하지 못했으니 앞선 실행의 알림과 겹치지 않게 한다
@@ -1283,7 +1283,7 @@ export class Engine {
       this.goals.save(t.id, { ...state, hostRun: undefined });
       this.goals.setGoal(t.id, { outcome: 'review', runId, reason });
       this.goals.audit(t.id, 'scheduler', reason, runId);
-      this.store.addMessage({ project_id: t.project_id, role: 'event', state: 0, meta: { kind: 'task', taskId: t.id },
+      this.store.addMessage({ project_id: t.project_id, role: 'event', state: 0, meta: { kind: 'task', taskId: t.id, result: this.goals.result(t.id) },
         body: `task ${t.id} interrupted (run ${runId}): ${reason}` });
       return true;
     })) this.notifyTask(t.id);
@@ -1333,7 +1333,7 @@ export class Engine {
     if (!t || t.status === 'queued' || t.status === 'running' || this.goals.lastRun(t.id)?.id !== run.id) return;
     const mins = Math.round((Date.now() - run.started_at) / 60_000), face = this.store.character(t.character_id)?.name;
     const report = [note, clip(result, RESULT_CHARS, `\n… [cut; task.read ${t.id} for the full report]`)].filter(Boolean).join('\n\n');
-    this.store.addMessage({ project_id: t.project_id, role: 'event', state: halted ? 3 : 0, meta: { kind: 'task', taskId: t.id, status, hops: chain.hops },
+    this.store.addMessage({ project_id: t.project_id, role: 'event', state: halted ? 3 : 0, meta: { kind: 'task', taskId: t.id, status, result: this.goals.result(t.id), hops: chain.hops },
       body: `task ${t.id} "${t.title}" (${t.label}) ${status} (run ${run.id}) after ${mins || '<1'} min${e.error && e.text ? ` with error: ${e.error}` : ''}${face ? ` (the person sees this worker as ${JSON.stringify(face)})` : ''}\n${report}` });
     if (!wake) return; // finish() wakes the lead and scheduler after committing the terminal state.
     this.emit({ type: 'project', id: t.project_id });

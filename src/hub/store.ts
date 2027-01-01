@@ -99,6 +99,8 @@ export class Store {
     if (user_version <= 4) this.tx(() => { this.db.exec(DAILY_USAGE); this.db.exec('PRAGMA user_version=5'); });
     if (user_version <= 5) this.tx(() => { this.db.exec('CREATE INDEX runs_task_started ON runs(task_id, started_at)'); this.db.exec('PRAGMA user_version=6'); });
     if (!this.one(`SELECT 1 FROM pragma_table_info('project_folders') WHERE name='position'`)) this.orderFolders();
+    // 읽지 않은 결과를 찾을 때 긴 작업 기록을 훑지 않는다. 이전 데몬도 그대로 쓰므로 스키마 버전은 올리지 않는다.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS task_log_goal ON task_log(id) WHERE kind='goal'`);
   }
 
   /** 이름순으로 보이던 연결 폴더에 그 차례를 적는다. 열 하나를 더할 뿐이라 이전 데몬도 그대로 읽고 쓰므로 스키마 버전은 올리지 않는다. */

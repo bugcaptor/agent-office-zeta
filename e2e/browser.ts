@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { accessSync, constants, readFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync, rmSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { eventually, stopProcess } from './fixture.ts';
 
@@ -37,6 +37,7 @@ export interface Browser {
 
 export async function browser(home: string, origin: string, task: (browser: Browser) => Promise<void>): Promise<void> {
   const profile = join(home, 'chrome');
+  rmSync(join(profile, 'DevToolsActivePort'), { force: true }); // 같은 프로필을 다시 열 때 지난 포트를 읽지 않는다
   const proc = spawn(browserExecutable, ['--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
     '--disable-sync', '--disable-extensions', '--disable-component-update', '--disable-breakpad', '--disable-crash-reporter',
     '--metrics-recording-only', '--use-mock-keychain', '--password-store=basic', '--proxy-server=http://127.0.0.1:1',
@@ -94,4 +95,30 @@ export async function browser(home: string, origin: string, task: (browser: Brow
   } catch (error) {
     throw new Error(`${error}${log ? `\nChrome:\n${log}` : ''}`, { cause: error });
   } finally { socket?.close(); await stopProcess(proc, exited); }
+}
+
+export type Tab = Pick<Browser, 'js' | 'wait' | 'send'> & { close: () => void };
+
+/** 같은 프로필의 다른 탭이나 서비스 워커에 붙는다. */
+export async function attach(url: string): Promise<Tab> {
+  const ws = new WebSocket(url);
+  await eventually(() => ws.readyState === WebSocket.OPEN, '탭 CDP 연결');
+  let serial = 0;
+  const send: Browser['send'] = (method, params = {}) => new Promise((ok, no) => {
+    const id = ++serial, timer = setTimeout(() => no(new Error(`CDP 시간 초과: ${method}`)), 5000);
+    const answer = (event: MessageEvent) => {
+      const msg = JSON.parse(event.data);
+      if (msg.id !== id) return;
+      clearTimeout(timer); ws.removeEventListener('message', answer);
+      if (msg.error) no(new Error(JSON.stringify(msg.error))); else ok(msg.result);
+    };
+    ws.addEventListener('message', answer);
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  const js: Browser['js'] = async (expression) => {
+    const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+    return r.result.value;
+  };
+  return { js, send, wait: async (code, label) => { await eventually(() => js(code), label); }, close: () => ws.close() };
 }

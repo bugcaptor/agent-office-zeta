@@ -62,6 +62,17 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .project-count-tip { display: none; position: absolute; z-index: 2; inset-block-start: 100%; inset-inline-end: 0; padding: .15rem .45rem; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); font-weight: 400; pointer-events: none; }
 .projects a:focus-visible .project-count-tip { display: block; }
 @media (hover: hover) { .project-counts:hover .project-count-tip { display: block; } }
+/* 새 소식. 메시지는 채운 알약, 작업 결과는 테두리와 기호로 나눠 색만으로 구분하지 않는다. */
+.card-side { display: grid; justify-items: end; gap: .15rem; flex: none; } .card-side:empty { display: none; }
+.news { display: inline-flex; align-items: center; gap: .3rem; } .news-messages, .news-results, .news-dot { display: inline-flex; align-items: center; justify-content: center; min-width: 1.35rem; height: 1.35rem; padding: 0 .4rem; border-radius: 1rem; font-size: .78rem; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.news-messages, .news-dot { background: var(--tie); color: var(--on-tie); }
+.news-results { gap: .2rem; border: 1.5px solid var(--teal); background: var(--paper); color: color-mix(in srgb, var(--teal) 84%, var(--ink)); } .news-results.bad { border-color: var(--bad); color: var(--bad); } .projects .news-results b { display: inline; font-weight: 800; line-height: 1; }
+.has-news a > div > b { font-weight: 800; }
+/* 보고 있는 대화에 온 말은 곧 읽은 것이 되므로 깜빡이지 않게 늦게 보인다. */
+.projects a[aria-current] .news { animation: news-in 1.3s step-end both; } @keyframes news-in { from { visibility: hidden; } to { visibility: visible; } }
+button:has(> .news-dot), button:has(> .news-results) { position: relative; } .news-dot { position: absolute; top: -.2rem; left: 60%; min-width: 1.15rem; height: 1.15rem; padding: 0 .3rem; font-size: .7rem; box-shadow: 0 0 0 2px var(--ground); }
+button.ghost > .news-results { position: absolute; top: -.25rem; right: 55%; height: 1.15rem; padding: 0 .3rem; font-size: .7rem; }
+.side .scroll > header > h2 { margin-right: auto; } .side .scroll > header > button:not(.ghost) { min-height: 1.9rem; padding: .1rem .5rem; font-size: .82rem; } .stored-news { color: var(--tie); }
 .stored summary { padding: .5rem 1rem; color: var(--soft); font-size: .88rem; }
 .side > footer { padding: .5rem; border-top: 1px solid var(--line); } .side > footer a { display: flex; align-items: center; gap: .6rem; padding: .5rem .6rem; border-radius: 8px; color: inherit; text-decoration: none; } .side > footer small { margin-left: auto; }
 
@@ -76,6 +87,10 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 .thread { max-width: 48rem; margin: 0 auto; padding: 1.25rem 1rem 1.5rem; display: grid; gap: 1.25rem; } .thread > * { min-width: 0; }
 .chat .thread > .chat-time-divider { display: flex; align-items: center; gap: .65rem; margin-block: -.35rem; color: var(--soft); font-size: .85rem; text-align: center; overflow-wrap: anywhere; overflow-anchor: none; }
 .chat-time-divider::before, .chat-time-divider::after { content: ''; flex: 1; min-inline-size: .5rem; border-block-start: 1px solid var(--line); }
+.chat .thread > .chat-unread-divider { display: flex; align-items: center; gap: .65rem; margin-block: -.35rem; color: var(--tie); font-size: .85rem; font-weight: 700; overflow-anchor: none; outline-offset: 4px; }
+.chat-unread-divider::before, .chat-unread-divider::after { content: ''; flex: 1; border-block-start: 2px solid currentColor; }
+.unread-bar { position: relative; height: 0; z-index: 4; } .unread-bar > div { position: absolute; top: .6rem; left: 50%; translate: -50%; display: flex; border-radius: 10px; box-shadow: 0 .25rem .9rem #0003; } .unread-bar button { min-height: 2.25rem; } .unread-bar button:first-child { border-radius: 10px 0 0 10px; } .unread-bar button:last-child { border-radius: 0 10px 10px 0; border-left: 0; }
+.unread-bar .icon { display: block; width: 1.05rem; height: 1.05rem; } .unread-bar .down .icon { rotate: 180deg; }
 .msg { display: flex; gap: .75rem; align-items: flex-start; } .said { min-width: 0; flex: 1; } .msg footer { font-size: .78rem; color: var(--soft); margin-top: .25rem; }
 .msg.user { flex-direction: column; align-items: flex-end; gap: 0; } .bubble { max-width: 85%; padding: .6rem .9rem; border-radius: 12px 12px 3px 12px; background: var(--tint); white-space: pre-wrap; overflow-wrap: anywhere; }
 .did { display: grid; gap: .2rem; margin-top: .5rem; padding-left: .75rem; border-left: 3px solid var(--teal); font-size: .88rem; color: var(--soft); overflow-wrap: anywhere; }
@@ -221,6 +236,9 @@ button.task-checkout-trigger:is(:hover, :focus-visible) { color: var(--tie); bac
 .tasks .task-checkout { margin-inline-end: .5rem; }
 .list.tasks > .task-divider { border-top: 0; }
 .list.tasks > .task-divider::before { content: '완료된 작업'; display: block; margin: 1.75rem 1rem; padding: .45rem 0; border: dashed var(--soft); border-width: 1px 0; color: var(--soft); font-size: .88rem; font-weight: 650; line-height: 1.4; text-align: center; }
+.tasks > .task-new > .task-checkout-row { box-shadow: inset 4px 0 var(--tie); background: color-mix(in srgb, var(--tint) 45%, transparent); }
+.tasks .task-news { display: inline-block; margin-right: .45rem; line-height: 1.4; padding: 0 .45rem; border: 1px solid currentColor; border-radius: 5px; background: var(--paper); color: color-mix(in srgb, var(--teal) 84%, var(--ink)); font-size: .78rem; font-weight: 700; } .tasks .task-news:is(.task-failed, .task-review) { color: var(--bad); }
+.new-results { border-bottom: 1px solid var(--line); padding-block: .6rem; font-size: .9rem; } .new-results .small { margin-left: auto; } .new-results small { width: 100%; } .tasks.list .new-results a, .new-results a { display: inline; padding: 0; }
 .list .task-meta, .task-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem .5rem; overflow-wrap: anywhere; }
 .task-meta > span { min-width: 0; }
 .task-model { overflow-wrap: anywhere; }

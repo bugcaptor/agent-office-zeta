@@ -1,4 +1,4 @@
-import { api, Dialog, faceOf, go, html, Icon, Link, Portrait, render, Toasts, useBus, useData, useEffect, useRef, useRoute, useState } from '/lib.js';
+import { api, Confirm, Dialog, faceOf, go, html, Icon, Link, Portrait, render, Toasts, useBus, useData, useRef, useRoute, useState } from '/lib.js';
 import { Chat } from '/chat.js';
 import { Panel } from '/panel.js';
 import { Machines, Quota } from '/bars.js';
@@ -10,6 +10,7 @@ import { Usage } from '/usage.js';
 import { useNotifications } from '/notifications.js';
 import { Settings } from '/settings.js';
 import { ProjectForm, Setup } from '/setup.js';
+import { News, readAll, useTitle, useUnread, useUnreadSync } from '/unread.js';
 import { fitMobileViewport } from '/viewport.js';
 
 function App() {
@@ -17,6 +18,8 @@ function App() {
   const { data: state, error, status } = useData('/state', (e) => e.type === 'project' || e.type === 'devices' || e.type === 'task');
   useBus((e) => { if (e.type === 'open') setOnline(true); if (e.type === 'closed') setOnline(false); });
   useNotifications(state?.projects);
+  useUnreadSync(state);
+  useTitle(section === 'p' && state?.projects.find((p) => p.id === id)?.name);
   if (status === 401) return html`<${Login} /><${Toasts} />`;
   if (!state) return html`<div class="splash">${error ?? '불러오는 중'}</div>`;
   if (section === 'setup' || !state.setup) return html`<${Setup} state=${state} kind=${section === 'setup' ? id : undefined} step=${tab} /><${Toasts} />`;
@@ -42,19 +45,21 @@ function ProjectCounts({ running, queued }) {
 function Sidebar({ state, section, current }) {
   const [creating, create] = useState(false), [starting, start] = useState(false), open = state.projects.filter((p) => !p.archived), stored = state.projects.filter((p) => p.archived);
   const shown = open.filter((p) => !p.solo), chats = open.filter((p) => p.solo).sort((a, b) => (b.last?.at ?? 0) - (a.last?.at ?? 0));
+  const unread = useUnread() ?? {}, fresh = Object.keys(unread), storedNews = stored.filter((p) => unread[p.id]).length;
   const down = state.devices.filter((d) => !d.online).length, ill = new Set(troubles(state).map((x) => x.device)).size;
   const card = (p) => {
     const hasTasks = p.runningTasks > 0 || p.queuedTasks > 0;
     const subtitle = p.busy ? '답하는 중' : !hasTasks && ((p.last && plain(p.last.body)) || '아직 대화가 없습니다');
-    return html`<li key=${p.id}><${Link} to=${`/p/${p.id}`} aria-current=${section === 'p' && current === p.id ? 'page' : undefined}>
+    const news = unread[p.id];
+    return html`<li key=${p.id} class=${news ? 'has-news' : undefined}><${Link} to=${`/p/${p.id}`} aria-current=${section === 'p' && current === p.id ? 'page' : undefined}>
       <${Portrait} who=${faceOf(state, p)} /><div><b>${p.name}</b>${subtitle && html`<small>${subtitle}</small>`}</div>
-      ${hasTasks ? html`<${ProjectCounts} running=${p.runningTasks} queued=${p.queuedTasks} />` : p.busy && html`<i class="dot running" aria-hidden="true" />`}
+      <span class="card-side">${news && html`<${News} of=${news} />`}${hasTasks ? html`<${ProjectCounts} running=${p.runningTasks} queued=${p.queuedTasks} />` : p.busy && html`<i class="dot running" aria-hidden="true" />`}</span>
     <//></li>`;
   };
-  return html`<nav class="side" aria-label="프로젝트와 대화"><div class="scroll"><header><h2>프로젝트</h2><button class="ghost" aria-label="새 프로젝트" title="새 프로젝트" onClick=${() => create(true)}><${Icon} name="plus" /></button></header><ul class="projects">${shown.map(card)}</ul>${shown.length === 0 && html`<div class="pad"><button class="primary" onClick=${() => create(true)}>새 프로젝트</button></div>`}
+  return html`<nav class="side" aria-label="프로젝트와 대화"><div class="scroll"><header><h2>프로젝트</h2>${fresh.length > 0 && html`<${Confirm} label="모두 읽음" again="모두 읽음으로 둘까요?" onConfirm=${() => readAll(fresh)} />`}<button class="ghost" aria-label="새 프로젝트" title="새 프로젝트" onClick=${() => create(true)}><${Icon} name="plus" /></button></header><ul class="projects">${shown.map(card)}</ul>${shown.length === 0 && html`<div class="pad"><button class="primary" onClick=${() => create(true)}>새 프로젝트</button></div>`}
       <header><h2>대화</h2><button class="ghost" aria-label="새 대화" title="캐릭터와 새 대화" onClick=${() => start(true)}><${Icon} name="plus" /></button></header>
       ${chats.length ? html`<ul class="projects">${chats.map(card)}</ul>` : html`<p class="hint">캐릭터를 골라 프로젝트 없이 이야기합니다.</p>`}
-      ${stored.length > 0 && html`<details class="stored"><summary>보관함 ${stored.length}</summary><ul class="projects">${stored.map(card)}</ul></details>`}</div>
+      ${stored.length > 0 && html`<details class="stored"><summary>보관함 ${stored.length}${storedNews > 0 && html` <b class="stored-news">새 소식 ${storedNews}</b>`}</summary><ul class="projects">${stored.map(card)}</ul></details>`}</div>
     <footer><${Link} to="/characters" aria-current=${section === 'characters' ? 'page' : undefined}><${Icon} name="person" />캐릭터<small>${state.characters.length || ''}</small><//>
       <${Link} to="/devices" aria-current=${section === 'devices' ? 'page' : undefined}><${Icon} name="device" />기기<small>${ill ? `${ill}대 확인 필요` : down ? `${down}대 꺼짐` : `${state.devices.length}대`}</small><//>
       <${Link} to="/usage" aria-current=${section === 'usage' ? 'page' : undefined}><${Icon} name="chart" />사용량<//>
@@ -70,9 +75,8 @@ function ProjectView({ pid, tab, sub, state }) {
   const { data: view, error, refresh } = useData(`/projects/${pid}/chat-view`, (e) => e.type === 'task-queue' || e.type === 'devices' || (e.type === 'project' && e.id === pid) || (e.type === 'task' && e.projectId === pid),
     120, (path) => api('POST', path, history.current));
   // 좁은 화면에서는 주소에 탭이 있을 때만 옆 패널이 대화를 덮는다.
-  useEffect(() => { document.title = view ? `${view.project.name} - Zeta` : 'Agent Office Zeta'; return () => { document.title = 'Agent Office Zeta'; }; }, [view?.project.name]);
   if (!view) return html`<main class="page"><div class="empty"><p>${error ?? '불러오는 중'}</p></div></main>`;
-  return html`<div class=${'project' + (tab ? ' open' : '')}><${Chat} pid=${pid} view=${view} state=${state} historyRequest=${history} refresh=${refresh} onPanel=${() => go(`/p/${pid}/${view.project.solo ? 'memory' : 'tasks'}`)} />
+  return html`<div class=${'project' + (tab ? ' open' : '')} data-project=${pid}><${Chat} pid=${pid} view=${view} state=${state} historyRequest=${history} refresh=${refresh} onPanel=${() => go(`/p/${pid}/${view.project.solo ? 'memory' : 'tasks'}`)} />
     <${Panel} pid=${pid} tab=${tab ?? (view.project.solo ? 'memory' : 'tasks')} taskId=${tab === 'tasks' ? sub : undefined} taskAnchor=${tab === 'tasks' && !sub ? location.hash.slice(1) : undefined} view=${view} state=${state} onClose=${() => go(`/p/${pid}`)} /></div>`;
 }
 

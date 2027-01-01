@@ -15,6 +15,7 @@ import { Control, type Parts } from '../hub/control.ts';
 import { IMAGE_BACKENDS, PREVIEW_SCOPE, type BusEvent } from '../hub/engine.ts';
 import type { Message, Project, Task } from '../hub/store.ts';
 import { lastTaskExecution, taskDisplay } from '../hub/task-display.ts';
+import { unread } from '../hub/unread.ts';
 import { projectDailyCost } from '../usage/daily.ts';
 import { clip, dataDir, errorText, HttpError, imageType, log, VERSION } from '../util.ts';
 import { Access, bare, isLoopback, tailnet, type TailState } from './access.ts';
@@ -457,6 +458,9 @@ export class HttpHub {
 
     on('GET', '/state', (req) => ({ version: VERSION, pid: process.pid, dataDir: dataDir(), setup: readConfig().setup, here: isLoopback(req.socket.remoteAddress ?? ''), lan: this.viaLan(req), repo: this.repo, entry: join(ROOT, 'bin', 'aoz.mjs'), urls: this.urls(), devices: this.deviceCards(isLoopback(req.socket.remoteAddress ?? '')), link: link.status(), imageBackends: IMAGE_BACKENDS, characters: c.characters.list(),
       projects: store.all<Project>('SELECT * FROM projects ORDER BY created_at').map((p) => this.card(p)) }));
+
+    // 읽은 자리는 브라우저가 들고 있다. 여기서는 그 뒤에 온 것의 번호와 수만 답한다.
+    on('POST', '/unread', async (req) => unread(store, engine.goals, await json(req)));
 
     // 프로젝트
     on('POST', '/chats', async (req) => { const b = await json(req); return c.openChat(c.characters.get(String(b.character_id)), b); });

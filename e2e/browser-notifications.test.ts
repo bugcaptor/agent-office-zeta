@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { browser, el, type Browser } from './browser.ts';
+import { attach, browser, el, type Browser, type Tab } from './browser.ts';
 import { eventually, fixture, project } from './fixture.ts';
 
 /**
@@ -41,8 +41,6 @@ const SHOW = `
 const section = `[...document.querySelectorAll('section')].find(s => s.querySelector('h2')?.textContent === '브라우저 알림')`;
 const main = `${section}?.querySelector('input')`;
 
-type Tab = Pick<Browser, 'js' | 'wait' | 'send'> & { close: () => void };
-
 /** 데몬 앞에 서서 이벤트 흐름만 대신 보낸다. 데몬과 다른 포트지만 화면은 모두 이 주소로 연다. */
 async function front(origin: string) {
   const to = new URL(origin), streams = new Set<ServerResponse>();
@@ -63,30 +61,6 @@ async function front(origin: string) {
     streams: (n: number) => eventually(() => { if (streams.size !== n) throw new Error(`지금 ${streams.size}개`); return true; }, `이벤트 연결 ${n}개`),
     close: () => new Promise<void>((ok) => { server.close(() => ok()); server.closeAllConnections(); }),
   };
-}
-
-/** 같은 프로필의 다른 탭이나 서비스 워커에 붙는다. */
-async function attach(url: string): Promise<Tab> {
-  const ws = new WebSocket(url);
-  await eventually(() => ws.readyState === WebSocket.OPEN, '탭 CDP 연결');
-  let serial = 0;
-  const send: Browser['send'] = (method, params = {}) => new Promise((ok, no) => {
-    const id = ++serial, timer = setTimeout(() => no(new Error(`CDP 시간 초과: ${method}`)), 5000);
-    const answer = (event: MessageEvent) => {
-      const msg = JSON.parse(event.data);
-      if (msg.id !== id) return;
-      clearTimeout(timer); ws.removeEventListener('message', answer);
-      if (msg.error) no(new Error(JSON.stringify(msg.error))); else ok(msg.result);
-    };
-    ws.addEventListener('message', answer);
-    ws.send(JSON.stringify({ id, method, params }));
-  });
-  const js: Browser['js'] = async (expression) => {
-    const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
-    return r.result.value;
-  };
-  return { js, send, wait: async (code, label) => { await eventually(() => js(code), label); }, close: () => ws.close() };
 }
 
 type Scene = { page: Browser; tab: (path: string) => Promise<Tab>; click: (path: unknown) => Promise<{ focused: string[]; opened: string[]; closed: number }> };
@@ -200,7 +174,7 @@ test('알림은 꺼진 채 시작하고 직접 켤 때만 권한을 묻는다', 
   await web.streams(1);
   web.emit({ id: 'off', projectId: a, kind: 'reply' });
   await sleep(300);
-  assert.deepEqual(await page.js(`(async () => [asked, shown.length, (await navigator.serviceWorker.getRegistrations()).length, localStorage.length])()`), [0, 0, 0, 0], '켜기 전에는 묻거나 등록하거나 저장하지 않는다');
+  assert.deepEqual(await page.js(`(async () => [asked, shown.length, (await navigator.serviceWorker.getRegistrations()).length, Object.keys(localStorage).filter(k => k.startsWith('aoz.notifications')).length])()`), [0, 0, 0, 0], '켜기 전에는 묻거나 등록하거나 저장하지 않는다');
 
   const refused = async (answer: string, text: string) => {
     await page.js(set({ 'test.answer': answer }));

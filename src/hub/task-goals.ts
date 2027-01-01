@@ -55,6 +55,8 @@ export class TaskGoals {
     return mine?.outcome === outcome ? mine : { outcome, runId };
   }
   setGoal(id: number, value: Goal) { this.add(id, 'goal', value); }
+  /** 마지막 결과의 번호. 화면이 대화의 보고와 작업 목록의 결과가 같은 것인지 안다. */
+  result(id: number): number | undefined { return this.row(id, 'goal')?.id; }
 
   // Task ids are positive SQLite row ids. Zero is reserved for this hub-wide control.
   pause() { return this.read<{ paused: boolean; actor: Actor; at: number }>(0, 'queue-pause') ?? { paused: false }; }

@@ -1,15 +1,16 @@
-import { ACCESS, api, attempt, Confirm, copy, device, Dialog, duration, Field, go, html, Icon, Limits, toast, useBusy, useData, useEffect, useNow, useState, when } from '/lib.js';
+import { ACCESS, api, attempt, Confirm, copy, device, Dialog, duration, Field, html, Icon, Limits, toast, useBusy, useData, useEffect, useNow, useState, when } from '/lib.js';
 import { CLAUDE_UPDATE, ClaudePermissionSelect, FolderDialog } from '/folders.js';
 import { HealthRow, Trouble } from '/health.js';
 import { Lan } from '/lan.js';
 import { Tailnet } from '/settings.js';
+import { ListButton } from '/unread.js';
 
 const PLATFORM = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' };
 
 export function Devices({ state }) {
   const limits = useData('/limits'), [pairing, setPairing] = useState(false);
   const force = () => attempt(async () => { await api('GET', '/limits?force=1'); await limits.reload(); });
-  return html`<main class="page"><header class="top"><button class="ghost only-small" aria-label="프로젝트 목록" onClick=${() => go('/')}><${Icon} name="back" /></button><h1>기기</h1>
+  return html`<main class="page"><header class="top"><${ListButton} /><h1>기기</h1>
       <div class="buttons"><button onClick=${force}><${Icon} name="refresh" />사용량 새로 읽기</button><button class="primary" onClick=${() => setPairing(true)}><${Icon} name="plus" />기기 추가</button></div></header>
     <div class="scroll"><div class="wide stack">
       ${state.devices.map((d) => html`<${DeviceCard} key=${d.id} d=${d} limits=${limits.data?.filter((l) => l.device === d.id)} />`)}

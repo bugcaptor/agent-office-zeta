@@ -1,10 +1,11 @@
-import { api, attempt, Confirm, copy, Field, go, html, Icon, toast, useBusy, useData, useState } from '/lib.js';
+import { api, attempt, Confirm, copy, Field, go, html, toast, useBusy, useData, useState } from '/lib.js';
 import { ArtifactSettings } from '/artifact-settings.js';
 import { DaemonUpdate } from '/daemon-update.js';
 import { FallbackSettings } from '/fallback.js';
 import { Lan } from '/lan.js';
 import { NotificationSettings } from '/notifications.js';
 import { WorktreePolicy } from '/worktree.js';
+import { ListButton } from '/unread.js';
 
 const TAILSCALE = {
   missing: 'Tailscale이 설치되어 있지 않습니다. tailscale.com에서 설치하고 로그인한 뒤 다시 확인하세요.',
@@ -55,7 +56,7 @@ export function Settings({ state }) {
   const { link } = state, [linking, setLinking] = useState(false);
   const node = `node ${/[^\w/.\\:-]/.test(state.entry) ? `"${state.entry}"` : state.entry}`;
   const ask = `Agent Office Zeta 데몬을 관리해 줘. 먼저 \`${node} guide\`를 실행해 사용법을 읽고, 내가 시키는 일을 그 명령으로 해 줘.\n\n할 일: `;
-  return html`<main class="page"><header class="top"><button class="ghost only-small" aria-label="프로젝트 목록" onClick=${() => go('/')}><${Icon} name="back" /></button><h1>설정</h1></header>
+  return html`<main class="page"><header class="top"><${ListButton} /><h1>설정</h1></header>
     <div class="scroll"><div class="wide narrow stack">
       <section><h2>Tailscale로 접속</h2><${Tailnet} state=${state} /></section>
       <section><h2>LAN에서 접속</h2><${Lan} state=${state} /></section>

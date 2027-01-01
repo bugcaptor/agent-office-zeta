@@ -1,12 +1,13 @@
-import { api, duration, go, hitRate, html, Icon, LABEL, Limits, Link, money, tokens, useData, useState, when } from '/lib.js';
+import { api, duration, hitRate, html, LABEL, Limits, Link, money, tokens, useData, useState, when } from '/lib.js';
 import { accounts } from '/accounts.js';
+import { ListButton } from '/unread.js';
 
 const KIND = { chat: '대화', event: '결과 정리', compact: '요약', task: '작업', image: '그림' };
 const cost = (u) => (u.unpriced === u.runs && u.runs ? '알 수 없음' : `${money(u.cost)}${u.unpriced ? ' 이상' : ''}`);
 
 export function Usage({ state }) {
   const [days, setDays] = useState(7), { data: u, error } = useData(`/usage?days=${days}`), limits = useData('/limits');
-  return html`<main class="page"><header class="top"><button class="ghost only-small" aria-label="프로젝트 목록" onClick=${() => go('/')}><${Icon} name="back" /></button><h1>사용량</h1>
+  return html`<main class="page"><header class="top"><${ListButton} /><h1>사용량</h1>
       <div class="segment" role="group" aria-label="기간">${[[1, '하루'], [7, '7일'], [30, '30일']].map(([d, label]) => html`<button aria-pressed=${days === d} onClick=${() => setDays(d)}>${label}</button>`)}</div></header>
     <div class="scroll"><div class="wide stack">
       <section><h2>구독 한도</h2><div class="backends">${accounts(limits.data, state.devices).map((l) => html`<div key=${l.device + l.backend}><div class="row"><b>${LABEL[l.backend]}</b><small>${state.devices.length > 1 ? [...new Set(l.on)].join(', ') : l.note ?? ''}</small></div>

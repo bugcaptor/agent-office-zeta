@@ -127,6 +127,8 @@ export function visible(t) {
 
 export const LABEL = { claude: 'Claude Code', codex: 'Codex', pi: 'Pi', agy: 'Antigravity', openrouter: 'OpenRouter API' };
 export const STATUS = { queued: '대기', running: '진행 중', done: '완료', failed: '실패', blocked: '권한에 막힘', stopped: '중단' };
+/** 작업의 결과. 상태보다 자세하다. */
+export const OUTCOME = { success: '완료', review: '총괄 판단 대기', partial: '부분 완료', failed: '실패', stopped: '중단', integration: 'Worktree 통합 대기', running: '진행 중', queued: '대기', missing: '없음' };
 /** 구독 사용량이 회복되기를 기다리는 작업은 순서를 기다리는 작업과 나눠 보인다. */
 export const taskStatus = (t) => (t.hold ? '사용량 회복 대기' : STATUS[t.status]);
 export const ACCESS = { read: '읽기만', work: '읽고 고치기', full: '제한 없음' };

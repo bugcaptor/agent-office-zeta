@@ -51,6 +51,12 @@ export function extendHistory(prev, page, direction) {
     knownNewerAfter, newer: knownNewerAfter === lastId(shown) || lastId(prev.latest) > lastId(shown) };
 }
 
+/** 읽지 않은 첫 메시지의 앞뒤 한 쪽씩으로 창을 옮긴다. */
+export function openHistory(prev, before, after) {
+  const shown = before.messages.concat(after.messages), knownNewerAfter = after.more ? lastId(shown) : null;
+  return { ...prev, shown, older: before.more, budget: Math.max(PAGE, shown.length), knownNewerAfter, newer: !!knownNewerAfter || lastId(prev.latest) > lastId(shown) };
+}
+
 export function followLatest(prev) { return initialHistory({ messages: prev.latest, more: prev.latestOlder }); }
 
 /** The daemon appends at UTF-16 offsets. An HTTP snapshot can overlap any queued SSE fragment. */
