@@ -1,5 +1,5 @@
-import { closeSync, constants, createReadStream, createWriteStream, fstatSync, mkdirSync, openSync, renameSync, rmSync } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { constants, createReadStream, createWriteStream, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
@@ -25,6 +25,9 @@ export function matchesMedia(b: Buffer, mime: string): boolean {
   }
 }
 
+/** 이름에 쓸 수 없는 글자를 바꾼다. 형식과 길이는 부르는 쪽이 확인한다. */
+export const mediaName = (name: string): string => name.normalize('NFC').trim().replace(/[^\p{L}\p{N}\p{M} _.,()'&+-]/gu, '_');
+
 const missing = (): HttpError => new HttpError(404, '대화에 올린 파일이 없습니다');
 const mediaDir = (pid: string): string => join(dataDir(), 'projects', pid, 'media');
 const fileAt = (pid: string, key: string, name: string): string => join(mediaDir(pid), `${key}--${name}`);
@@ -32,7 +35,7 @@ const fileAt = (pid: string, key: string, name: string): string => join(mediaDir
 /** 사람이 선택해 전송한 바이트만 보관한다. 작업 폴더/기기/URL에서 파일을 읽지 않는다. */
 export async function sendMedia(req: IncomingMessage, pid: string, originalName: string, stillExists: () => boolean, say: (text: string) => number): Promise<{ id: number }> {
   if (!projectKey.test(pid)) throw missing();
-  const name = originalName.normalize('NFC').trim().replace(/[^\p{L}\p{N}\p{M} _.,()'&+-]/gu, '_');
+  const name = mediaName(originalName);
   const type = mimeOf(name);
   if (!type || !safeName(name)) throw new HttpError(415, '지원하는 미디어 형식과 64자 이하의 파일 이름을 사용하세요');
   const size = Number(req.headers['content-length']);
@@ -68,37 +71,54 @@ export function byteRange(header: string | undefined, size: number): [number, nu
   return start < size && end >= start ? [start, end] : false;
 }
 
-export class ChatMedia {
+/** 연 파일을 보내고 닫는다. 탐색(Range)과 HEAD를 지원한다. download: 저장할 이름 */
+export async function sendFile(req: IncomingMessage, res: ServerResponse, file: FileHandle, size: number, type: string, download?: string): Promise<void> {
+  try {
+    res.setHeader('content-type', type);
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('accept-ranges', 'bytes');
+    // <img>는 SVG 스크립트/외부 리소스를 실행하지 않는다. 직접 탐색도 다운로드 및 sandbox로 막는다.
+    if (type === 'image/svg+xml') res.setHeader('content-security-policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+    if (download) res.setHeader('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(download).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`);
+    else if (type === 'image/svg+xml') res.setHeader('content-disposition', 'attachment');
+    const range = req.method === 'HEAD' || req.headers['if-range'] ? null : byteRange(req.headers.range, size);
+    if (range === false) { res.writeHead(416, { 'content-range': `bytes */${size}` }); res.end(); return; }
+    const [start, end] = range ?? [0, size - 1];
+    res.setHeader('content-length', end - start + 1);
+    if (range) { res.statusCode = 206; res.setHeader('content-range', `bytes ${start}-${end}/${size}`); }
+    if (req.method === 'HEAD') { res.end(); return; }
+    // 탐색을 바꾸거나 창을 닫아 브라우저가 중간에 끊어도 파일 스트림을 닫는다.
+    await pipeline(createReadStream('', { fd: file, start, end }), res).catch(() => {});
+  } finally { await file.close(); }
+}
+
+/** 파일을 직접 보내는 응답 */
+export abstract class MediaReply { abstract reply(req: IncomingMessage, res: ServerResponse): Promise<void>; }
+
+export class ChatMedia extends MediaReply {
   readonly ref: { pid: string; key: string; name: string };
-  constructor(pid: string, key: string, name: string) { this.ref = { pid, key, name }; }
+  constructor(pid: string, key: string, name: string) { super(); this.ref = { pid, key, name }; }
   async reply(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const { pid, key, name } = this.ref;
     if (!projectKey.test(pid) || !mediaKey.test(key) || !safeName(name)) throw missing();
-    const type = mimeOf(name)!;
-    let fd: number;
-    try { fd = openSync(fileAt(pid, key, name), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); } catch { throw missing(); }
-    let streamOwnsFd = false;
-    try {
-      const info = fstatSync(fd), size = info.size;
-      if (!info.isFile() || !size || size > MAX_MEDIA) throw missing();
-      res.setHeader('content-type', type);
-      res.setHeader('cache-control', 'no-store');
-      res.setHeader('accept-ranges', 'bytes');
-      if (type === 'image/svg+xml') {
-        // <img>는 SVG 스크립트/외부 리소스를 실행하지 않는다. 직접 탐색도 다운로드 및 sandbox로 막는다.
-        res.setHeader('content-security-policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
-        res.setHeader('content-disposition', 'attachment');
-      }
-      const range = req.method === 'HEAD' || req.headers['if-range'] ? null : byteRange(req.headers.range, size);
-      if (range === false) { res.writeHead(416, { 'content-range': `bytes */${size}` }); res.end(); return; }
-      const [start, end] = range ?? [0, size - 1];
-      res.setHeader('content-length', end - start + 1);
-      if (range) { res.statusCode = 206; res.setHeader('content-range', `bytes ${start}-${end}/${size}`); }
-      if (req.method === 'HEAD') { res.end(); return; }
-      const stream = createReadStream('', { fd, start, end });
-      streamOwnsFd = true;
-      // 탐색을 바꾸거나 창을 닫아 브라우저가 중간에 끊어도 파일 스트림을 닫는다.
-      await pipeline(stream, res).catch(() => {});
-    } finally { if (!streamOwnsFd) closeSync(fd); }
+    let file: FileHandle;
+    try { file = await open(fileAt(pid, key, name), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); } catch { throw missing(); }
+    let size = 0;
+    try { const info = await file.stat(); if (info.isFile() && info.size <= MAX_MEDIA) size = info.size; } finally { if (!size) await file.close(); }
+    if (!size) throw missing();
+    await sendFile(req, res, file, size, mimeOf(name)!);
+  }
+}
+
+/** 시안. 지운 것과 없는 것은 store가 가려 알린다. */
+export class ArtifactMedia extends MediaReply {
+  private open: () => Promise<{ item: { name: string; mime: string; size: number }; file: FileHandle }>;
+  private name: string;
+  private download: boolean;
+  constructor(open: ArtifactMedia['open'], name: string, download: boolean) { super(); this.open = open; this.name = name; this.download = download; }
+  async reply(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const { item, file } = await this.open();
+    if (item.name !== this.name) { await file.close(); throw new HttpError(404, '시안이 없습니다'); }
+    await sendFile(req, res, file, item.size, item.mime, this.download ? item.name : undefined);
   }
 }

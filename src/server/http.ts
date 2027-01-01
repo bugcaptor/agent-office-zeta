@@ -18,7 +18,8 @@ import { lastTaskExecution, taskDisplay } from '../hub/task-display.ts';
 import { projectDailyCost } from '../usage/daily.ts';
 import { clip, dataDir, errorText, HttpError, imageType, log, VERSION } from '../util.ts';
 import { Access, bare, isLoopback, tailnet, type TailState } from './access.ts';
-import { ChatMedia, sendMedia } from './chat-media.ts';
+import { artifacts } from './artifacts.ts';
+import { ArtifactMedia, ChatMedia, MediaReply, sendMedia } from './chat-media.ts';
 import { Dictation } from './dictation.ts';
 import { certificate, front } from './front.ts';
 import { Browsers, COOKIE, lanCert, localName, networks, type LanCert } from './lan.ts';
@@ -97,7 +98,7 @@ export class HttpHub {
   private measuring = false;
   private requests = 0;
   private responses = 0;
-  inFlight(): boolean { return this.requests > 0 || this.responses > 0 || this.networkChecks > 0 || this.measuring || !!this.tls.busy; }
+  inFlight(): boolean { return this.requests > 0 || this.responses > 0 || this.networkChecks > 0 || this.measuring || artifacts.busy || !!this.tls.busy; }
   private timers: NodeJS.Timeout[] = [];
 
   constructor(parts: Parts, port: number) {
@@ -108,6 +109,16 @@ export class HttpHub {
     this.plain = this.wire(createServer());
     this.define();
     parts.engine.bus.on('event', (e: BusEvent) => this.broadcast(e));
+    artifacts.watch((pid) => !!parts.store.project(pid), (pid) => parts.engine.bus.emit('event', { type: 'project', id: pid }));
+    // 화면과 aoz 명령 어느 쪽으로 프로젝트를 지워도 시안을 함께 지운다.
+    parts.engine.bus.on('event', (e: BusEvent) => { if (e.type === 'project' && !parts.store.project(e.id)) void artifacts.forget(e.id).catch((err) => log('시안 정리:', errorText(err))); });
+    let swept = 0;
+    this.timers.push(setInterval(() => {
+      // 시험 중인 데몬은 되돌릴 수 있으므로 정식으로 켜진 뒤에만 지운다.
+      if (parts.device.updates?.held || parts.device.updates?.once?.draining || Date.now() - swept < 3_600_000) return;
+      swept = Date.now();
+      void artifacts.sweep().catch((err) => log('시안 정리:', errorText(err)));
+    }, 10_000));
     this.timers.push(setInterval(() => { for (const s of this.streams.keys()) s.write(': \n\n'); }, 20_000));
     this.timers.push(setInterval(() => void this.measure(), 5_000));
   }
@@ -346,7 +357,7 @@ export class HttpHub {
         let params: string[];
         try { params = hit.slice(1).map(decodeURIComponent); } catch { throw new HttpError(400, '주소가 올바르지 않습니다'); }
         const value = await handler(req, params, url.searchParams);
-        if (value instanceof ChatMedia) return await value.reply(req, res);
+        if (value instanceof MediaReply) return await value.reply(req, res);
         return this.reply(res, value, method === 'HEAD');
       }
       throw new HttpError(404, '없는 주소입니다');
@@ -485,6 +496,23 @@ export class HttpHub {
       this.project(pid);
       return new ChatMedia(pid, key, name);
     });
+
+    // 작업자가 올린 시안. 올리는 일은 기기 연결로만 한다.
+    on('GET', '/artifacts/settings', (req) => { person(req); return artifacts.settings(); });
+    on('PUT', '/artifacts/settings', async (req) => { person(req); return artifacts.configure(await json(req, 8192)); });
+    on('GET', '/projects/:id/artifacts', (_r, [pid]) => { this.project(pid); return artifacts.list(pid); });
+    on('PATCH', '/projects/:id/artifacts/:key', async (req, [pid, key]) => {
+      person(req);
+      this.project(pid);
+      const { pinned } = await json(req, 1024);
+      if (typeof pinned !== 'boolean') throw new HttpError(400, 'pinned는 true 또는 false입니다');
+      return artifacts.pin(pid, key, pinned);
+    });
+    for (const method of ['GET', 'HEAD']) on(method, '/projects/:id/artifacts/:key/:name', (_r, [pid, key, name], q) => {
+      this.project(pid);
+      return new ArtifactMedia(() => artifacts.handle(pid, key), name, q.get('download') === '1');
+    });
+
     on('POST', '/projects/:id/retry', (_r, [pid]) => engine.retry(pid));
     on('POST', '/projects/:id/stop', (_r, [pid]) => engine.stopTurn(pid));
     on('POST', '/projects/:id/compact', (_r, [pid]) => engine.compact(pid));
