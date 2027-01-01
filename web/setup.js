@@ -1,4 +1,4 @@
-import { api, attempt, Field, go, html, Icon, Portrait, useBusy, useData, useEffect, useState } from '/lib.js';
+import { api, attempt, Field, go, html, Icon, Portrait, useBusy, useData, useState } from '/lib.js';
 import { FolderList, KeyDialog, PairSteps } from '/devices.js';
 import { FolderDialog } from '/folders.js';
 import { Lan } from '/lan.js';
@@ -16,7 +16,7 @@ export function Setup({ state, kind, step }) {
     ${at < 0 ? html`<${Welcome} self=${self} onSkip=${finish} setup=${state.setup} />` : html`
       <ol class="steps">${steps.map(([k, label], i) => html`<li key=${k} aria-current=${i === at ? 'step' : undefined} class=${i < at ? 'past' : ''}>${label}</li>`)}</ol>
       ${page === 'folders' ? html`<${Folders} self=${self} device=${kind === 'device'} />` : page === 'devices' ? html`<${Others} state=${state} />`
-        : page === 'link' ? html`<${Hub} state=${state} />` : html`<${First} self=${self} />`}
+        : page === 'link' ? html`<${Hub} state=${state} />` : html`<${First} self=${self} devices=${state.devices} />`}
       <footer class="buttons"><button class="quiet" onClick=${() => go(at ? `/setup/${kind}/${steps[at - 1][0]}` : '/setup')}>이전</button>
         ${page !== 'project' && html`<button class=${done(page, state, self) ? 'primary' : ''} onClick=${next}>${at + 1 === steps.length ? '마치기' : done(page, state, self) ? '다음' : '나중에 하고 다음'}</button>`}
         ${page === 'project' && html`<button class="quiet" onClick=${finish}>나중에 만들기</button>`}</footer>`}
@@ -65,24 +65,34 @@ function Hub({ state }) {
     : html`<p class="dim">허브로 쓰는 컴퓨터의 화면에서 기기, 기기 추가를 차례로 눌러 주소와 코드를 받으세요. 허브는 이 컴퓨터의 폴더 등록과 작업 실행을 모두 할 수 있으므로 자기 컴퓨터에만 연결하세요.</p><${LinkForm} />`}</section>`;
 }
 
-function First({ self }) {
-  return html`<section><h1>첫 프로젝트를 만들어 보세요</h1><p class="dim">프로젝트 하나에 긴 대화 하나가 이어집니다.</p><${ProjectForm} self=${self} devices=${[self]} onDone=${() => api('POST', '/setup', { done: true })} /></section>`;
+function First({ self, devices }) {
+  return html`<section><h1>첫 프로젝트를 만들어 보세요</h1><p class="dim">프로젝트 하나에 긴 대화 하나가 이어집니다.</p><${ProjectForm} self=${self} devices=${devices} onDone=${() => api('POST', '/setup', { done: true })} /></section>`;
 }
 
 /** 새 프로젝트. 등록한 폴더를 바로 연결한다. */
 export function ProjectForm({ self, devices, state, onDone }) {
   const cast = state?.characters ?? [], free = cast.find((c) => !state.projects.some((p) => !p.solo && p.character_id === c.id)) ?? cast[0];
-  const all = devices.flatMap((d) => d.folders.map((f) => ({ ...f, device: d }))), ready = self.backends.filter((b) => b.ready);
-  const [name, setName] = useState(''), [backend, setBackend] = useState(ready[0]?.id ?? 'claude'), [picked, pick] = useState([]), [lead, setLead] = useState(free?.id ?? ''), [busy, run] = useBusy();
-  useEffect(() => { if (all.length === 1) pick([all[0].id]); }, []);
+  const groups = devices.filter((d) => d.folders.length), ready = self.backends.filter((b) => b.ready);
+  const key = (d, f) => `${d.id} ${f.id}`;
+  const [picked, pick] = useState(() => groups.length === 1 && groups[0].folders.length === 1 ? [key(groups[0], groups[0].folders[0])] : []);
+  const [name, setName] = useState(''), [backend, setBackend] = useState(ready[0]?.id ?? 'claude'), [lead, setLead] = useState(free?.id ?? ''), [busy, run] = useBusy();
   const submit = (e) => { e.preventDefault(); run(async () => {
-    const { id } = await api('POST', '/projects', { name, backend, character_id: lead || null, folders: all.filter((f) => picked.includes(f.id)).map((f) => ({ device_id: f.device.id, folder_id: f.id })) });
+    const folders = groups.flatMap((d) => d.folders.filter((f) => picked.includes(key(d, f))).map((f) => ({ device_id: d.id, folder_id: f.id })));
+    const { id } = await api('POST', '/projects', { name, backend, character_id: lead || null, folders });
     await onDone?.();
     go(`/p/${id}`);
   }); };
   return html`<form class="stack" onSubmit=${submit}><${Field} label="프로젝트 이름"><input required autofocus value=${name} onInput=${(e) => setName(e.target.value)} /><//>
     <${Field} label="대화와 작업을 맡을 AI" hint="나중에 따로 바꿀 수 있습니다."><select value=${backend} onChange=${(e) => setBackend(e.target.value)}>${self.backends.map((b) => html`<option value=${b.id} disabled=${!b.ready}>${b.label}${b.ready ? '' : ' (쓸 수 없음)'}</option>`)}</select><//>
     ${cast.length > 0 && html`<${Field} label="총괄 캐릭터"><select value=${lead} onChange=${(e) => setLead(e.target.value)}>${cast.map((c) => html`<option value=${c.id}>${c.name}</option>`)}<option value="">없음</option></select><//>`}
-    ${all.length > 0 && html`<div class="field" role="group" aria-label="폴더"><span>폴더</span>${all.map((f) => html`<label class="check" key=${f.id}><input type="checkbox" checked=${picked.includes(f.id)} onChange=${(e) => pick(e.target.checked ? [...picked, f.id] : picked.filter((x) => x !== f.id))} /><span>${f.name}<small>${devices.length > 1 ? `${f.device.name}, ` : ''}${f.path}</small></span></label>`)}</div>`}
+    ${groups.length > 0 && html`<div class="field" role="group" aria-label="폴더"><span>폴더</span>
+      ${groups.map((d) => html`<fieldset class="project-folders" key=${d.id}>
+        <legend><${Icon} name="device" />${d.name}${d.online ? '' : ' (꺼짐)'}</legend>
+        ${d.folders.map((f) => {
+          const id = key(d, f);
+          return html`<label class="check" key=${f.id}><input type="checkbox" checked=${picked.includes(id)} onChange=${(e) => pick(e.target.checked ? [...picked, id] : picked.filter((x) => x !== id))} /><span>${f.name}<small>${f.path}</small></span></label>`;
+        })}
+      </fieldset>`)}
+    </div>`}
     <div class="buttons"><button class="primary" disabled=${busy || !name.trim()}>만들기</button></div></form>`;
 }

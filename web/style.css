@@ -214,6 +214,10 @@ button.task-checkout-trigger:is(:hover, :focus-visible) { color: var(--tie); bac
 .drafts .blank { display: grid; align-items: center; text-align: center; padding: .5rem; font-size: .8rem; color: var(--soft); overflow: auto; }
 .drafts .blank.running { animation: pulse 1.8s ease-in-out infinite; } .drafts .blank.failed { color: var(--bad); }
 .drafts .chosen img { box-shadow: 0 0 0 2px var(--tie); }
+.project-folders { gap: .2rem; padding-top: .5rem; overflow-wrap: anywhere; }
+.project-folders legend { display: flex; align-items: center; gap: .4rem; font-size: .95rem; color: var(--tie); }
+.project-folders .check { padding-inline: .4rem; border-radius: 6px; cursor: pointer; }
+.project-folders .check:is(:hover, :focus-within) { background: var(--tint); }
 .linked { display: grid; } .linked small, .folders small { overflow-wrap: anywhere; } .linked:empty { display: none; }
 .linked li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .2rem .6rem; align-items: center; padding: .7rem 0; border-top: 1px solid var(--line); } .linked li > :is(small, input) { grid-column: 1 / -1; }
 .linked .rank { padding: .05rem .45rem; border-radius: 6px; background: var(--tint); color: var(--tie); font-size: .82rem; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
