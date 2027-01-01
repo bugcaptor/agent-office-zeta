@@ -57,6 +57,8 @@ export interface RunSpec {
   workspace?: Workspace;
   /** chat에서만 쓴다. 폴더가 없을 때 CLI가 돌 디렉터리의 이름. */
   projectId?: string;
+  /** 받은 시안을 두는 자리의 이름. API 실행이 그 사본을 읽는다. */
+  delivery?: { pid: string; owner: string };
   /** 이어 갈 세션. 없으면 새로 연다. */
   session?: string;
   system?: string;

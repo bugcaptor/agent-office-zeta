@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Access, LimitWindow, RunEvent, RunFailure, RunSpec, WorkModel } from '../cli/types.ts';
 import { hasTokenCounts, noTokens } from '../cli/types.ts';
+import { deliveryDir } from '../device/transfers.ts';
 import { clip, dataDir, digest, errorText, imageType, writeAtomic } from '../util.ts';
 import { secret } from './secrets.ts';
 import { toolsFor, useTool } from './tools.ts';
@@ -280,7 +281,7 @@ export async function runApi(spec: RunSpec, folder: { path: string; access: Acce
         try {
           const args = JSON.parse(call.function.arguments || '{}');
           emit({ t: 'tool', name: call.function.name, detail: clip(String(args.command ?? args.path ?? args.pattern ?? ''), 200) });
-          result = await useTool(call.function.name, args, folder.path, folder.access, signal, spec.runId, !!spec.worktree);
+          result = await useTool(call.function.name, args, folder.path, folder.access, signal, spec.runId, !!spec.worktree, spec.delivery && deliveryDir(spec.delivery.pid, spec.delivery.owner));
         } catch (e) { result = `오류: ${errorText(e)}`; }
         messages.push({ role: 'tool', tool_call_id: call.id, content: result });
       }

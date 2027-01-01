@@ -81,11 +81,14 @@ function run(command: string, cwd: string, signal: AbortSignal, runId = '', work
   });
 }
 
-export async function useTool(name: string, args: any, root: string, access: Access, signal: AbortSignal, runId?: string, worktree = false): Promise<string> {
+export async function useTool(name: string, args: any, root: string, access: Access, signal: AbortSignal, runId?: string, worktree = false, delivery?: string): Promise<string> {
   if (!toolsFor(access).some((t: any) => t.function.name === name)) throw new Error(`이 폴더의 권한(${access})으로는 쓸 수 없는 도구입니다: ${name}`);
   switch (name) {
     case 'read_file': {
-      const lines = readFileSync(inside(root, args.path), 'utf8').split('\n');
+      // 가져온 시안은 폴더 밖의 이 작업 자리에 있다. 읽기만 한다.
+      let copy: string | undefined;
+      if (delivery && isAbsolute(args.path)) try { copy = inside(delivery, args.path); } catch { /* 폴더 안의 경로로 본다 */ }
+      const lines = readFileSync(copy ?? inside(root, args.path), 'utf8').split('\n');
       const from = Math.max(1, args.offset ?? 1), n = args.limit ?? 1000;
       const more = lines.length - (from - 1 + n);
       return cut(lines.slice(from - 1, from - 1 + n).map((l, i) => `${from + i}\t${l}`).join('\n')) + (more > 0 ? `\n… ${more}줄 더 있음` : '');

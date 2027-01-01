@@ -9,6 +9,7 @@ import { usageCost } from '../usage/daily.ts';
 import { cacheProfile } from '../usage/pricing.ts';
 import { bytes, clip, dataDir, errorText, HttpError, id, imageType, log } from '../util.ts';
 import { parseReply, type Action } from './actions.ts';
+import type { Workplace } from './artifacts.ts';
 import { compactDue, decide, DEFAULT_OPEN_TOKENS, guessTokens, hitChance, roomIn, type Choice, type State } from './continuity.ts';
 import type { Devices } from './devices.ts';
 import { pickFace } from './characters.ts';
@@ -56,7 +57,9 @@ const MAX_DRAFT_BYTES = 20 * 1024 * 1024;
 export interface Chain { depth: number; hops: number; person: boolean }
 const START: Chain = { depth: 0, hops: 0, person: false };
 /** 데몬 명령을 부른 쪽. 무엇까지 할 수 있는지가 다르다. */
-export type Caller = { kind: 'cli' } | { kind: 'project'; project: Project; chain: Chain } | { kind: 'task'; task: Task; chain: Chain };
+export type Caller = { kind: 'cli' } | SessionCaller;
+/** runId: 도는 중에 셸에서 부른 실행. 답 끝의 블록은 실행이 끝난 뒤에 처리하므로 없다. */
+export type SessionCaller = ({ kind: 'project'; project: Project } | { kind: 'task'; task: Task }) & { chain: Chain; runId?: string };
 
 interface Live { seq: number; text: string }
 interface ReportedModel { id: string; seq: number }
@@ -223,6 +226,28 @@ export class Engine {
     });
   }
 
+  /** 세션이 시안을 꺼내고 받을 자리. 세션이 댄 값이 아니라 마지막 실행의 기록으로 정하고, 옮기는 동안에도 다시 확인한다. */
+  workplace(by: SessionCaller): Workplace {
+    const { store } = this, pid = by.kind === 'task' ? by.task.project_id : by.project.id, tid = by.kind === 'task' ? by.task.id : null;
+    const run = by.runId ? store.runRow(by.runId) : store.one<RunRow>(`SELECT * FROM runs WHERE project_id=? AND task_id IS ? AND kind IN ('chat','event','task') ORDER BY rowid DESC LIMIT 1`, pid, tid);
+    if (!run || run.project_id !== pid || run.task_id !== tid) throw new HttpError(409, '이 세션이 돈 기록이 없습니다');
+    const check = (): void => {
+      const p = store.project(pid), now = store.runRow(run.id);
+      if (!p || p.archived || !now) throw new HttpError(409, '프로젝트가 없거나 보관되었습니다');
+      if (now.meta.stopRequested || (by.runId && now.status !== 'running')) throw new HttpError(409, '세션이 멈춰 시안을 옮기지 않았습니다');
+      if (tid === null) { if (p.device_id !== run.device_id) throw new HttpError(409, '대화를 실행하는 기기가 바뀌었습니다'); return; }
+      const t = store.task(tid);
+      if (!t || t.status === 'stopped') throw new HttpError(409, '작업이 멈춰 시안을 옮기지 않았습니다');
+      if (t.device_id !== run.device_id || !this.linkedTask(t, false)) throw new HttpError(403, '작업의 폴더가 이 프로젝트에 연결되어 있지 않습니다');
+    };
+    check();
+    const at = { pid, owner: tid === null ? 'chat' : String(tid), runId: run.id };
+    if (by.kind === 'project') return { pid, deviceId: run.device_id, check, age: Math.max(0, Date.now() - by.project.created_at), at: { ...at, folderId: run.meta.seen?.folder ?? undefined } };
+    const t = store.task(tid!)!, w = this.worktrees.record(t.id);
+    return { pid, deviceId: run.device_id, check, age: Math.max(0, Date.now() - t.created_at),
+      at: { ...at, folderId: t.folder_id, worktree: run.meta.worktree, scratch: w?.resultRun === run.id ? w.result?.retainedScratch : undefined } };
+  }
+
   // ── 대화
 
   /** 대화가 도는 폴더. 대화 기기에 있는 첫 연결 폴더다. 없으면 기기가 대화용 디렉터리를 쓴다. */
@@ -358,7 +383,7 @@ export class Engine {
     this.begin({
       row: { project_id: p.id, task_id: null, kind, backend: p.backend, model: p.model, device_id: p.device_id, idle_ms: session ? Date.now() - session.last_used_at : null, native_id: session?.native_id ?? null,
         meta: { ...meta, chatLaunch: { model: p.model, effort: p.effort } } },
-      spec: { backend: p.backend, model: p.model ?? undefined, effort: p.effort ?? undefined, mode: 'chat', projectId: p.id, folderId: this.chatFolder(p) ?? undefined, session: session?.native_id, system, prompt },
+      spec: { backend: p.backend, model: p.model ?? undefined, effort: p.effort ?? undefined, mode: 'chat', projectId: p.id, delivery: { pid: p.id, owner: 'chat' }, folderId: this.chatFolder(p) ?? undefined, session: session?.native_id, system, prompt },
     });
     this.emit({ type: 'project', id: p.id });
   }
@@ -1160,7 +1185,7 @@ export class Engine {
         this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
           meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: { ...chain, hops: Math.max(chain.hops, ...inbox.map((m) => m.hops)) }, inboxThrough, given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, repo: plan.repo, folderPath: plan.folderPath, workspace: plan.workspace } });
         this.setTaskChain(t.id);
-        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, session: now.native_id ?? undefined, worktree: plan.spec, ...(plan.workspace && !plan.spec ? { workspace: plan.workspace } : {}), system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
+        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, delivery: { pid, owner: String(t.id) }, session: now.native_id ?? undefined, worktree: plan.spec, ...(plan.workspace && !plan.spec ? { workspace: plan.workspace } : {}), system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
           prompt: `${TASK_RESULT_GUIDE}\n\n${paths?.length ? `Expected edit scope (repo-relative): ${JSON.stringify(paths)}\n\n` : ''}${now.native_id && plan.spec ? `${WORKTREE_WORKER}\n\n` : ''}${now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}`}${events ? `\n\nMessages from other sessions:\n${events}` : ''}` };
       });
       if (!spec) continue;
@@ -1406,7 +1431,7 @@ export class Engine {
 }
 
 function brief(a: Action): string {
-  if (a.do === 'aoz') { const p = (a.args ?? {}) as any; return clip(`aoz ${a.run ?? ''} ${p.to ?? p.project ?? p.task ?? p.folder ?? p.device ?? p.name ?? p.path ?? p.command ?? ''}`.trim(), 140); }
+  if (a.do === 'aoz') { const p = (a.args ?? {}) as any; return clip(`aoz ${a.run ?? ''} ${p.to ?? p.project ?? p.task ?? p.folder ?? p.device ?? p.name ?? p.path ?? p.file ?? p.id ?? p.command ?? ''}`.trim(), 140); }
   const v = a.do === 'task.start' ? `${a.folder ?? '(auto)'}: ${a.title ?? ''}` : a.task ?? a.key ?? a.query ?? (Array.isArray(a.keys) ? a.keys.join(', ') : a.from !== undefined ? `${a.from}-${a.to}` : '');
   return clip(`${a.do} ${v}`.trim(), 140);
 }

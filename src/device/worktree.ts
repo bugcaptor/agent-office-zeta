@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inheritedGitRedirect, which } from '../cli/process.ts';
 import type { DefaultCheckout, WorktreeResult, WorktreeSpec } from '../cli/types.ts';
@@ -514,6 +514,20 @@ export class DeviceWorktrees {
       },
       fail: (reason) => ({ ...metadata, status: 'error', reason }),
     };
+  }
+
+  /** 이 작업이 소유한 체크아웃의 경로. 작업자가 댄 경로가 아니라 기록으로 찾는다. */
+  async checkout(folderId: string, folderPath: string, spec: WorktreeSpec): Promise<string> {
+    validateWorktreeSpec(spec);
+    const repo = await primary(folderPath, spec.repo);
+    const j = this.readJournal(join(this.journals(repo), `${spec.key}.json`), repo, folderId, spec);
+    if (!j || j.phase === 'creating' || j.phase === 'integrated') throw new Error('The task has no worktree checkout');
+    return (await this.owned(repo, join(worktreeRoot(repo), spec.key), j)).root;
+  }
+  /** 앞서 만든 확인용 폴더인지 본다. 기기가 알려 준 것을 허브가 돌려준 값이다. */
+  scratch(path: unknown): string | undefined {
+    if (typeof path !== 'string' || !/^verify-[\w-]{6}$/.test(basename(path))) return undefined;
+    try { return dirname(path) === join(realpathSync(this.home()), 'worktrees') && stat(path)?.isDirectory() ? path : undefined; } catch { return undefined; }
   }
 
   private async complete(repo: Repo, j: Journal, file: string, path: string, result: WorktreeResult, target: string, authorize?: () => void): Promise<WorktreeResult> {

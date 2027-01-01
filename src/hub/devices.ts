@@ -86,6 +86,7 @@ export class Devices {
     if (this.holding(id) && STARTS.has(method)) throw new HttpError(409, HOLDING);
     if ((method === 'workspace.inspect' || (method === 'run.start' && (params as RunSpec)?.workspace !== undefined)) && remote.info.workspaceLeases !== 1)
       throw new HttpError(409, '작업 범위를 확인하려면 실행 기기의 AOZ를 업데이트하세요');
+    if (method.startsWith('artifact.') && remote.info.artifacts !== 1) throw new HttpError(409, '시안을 주고받으려면 실행 기기의 AOZ를 업데이트하세요');
     if (method === 'run.start' && (params as RunSpec)?.worktree !== undefined && remote.info.worktrees !== true)
       throw new HttpError(409, 'Worktree를 사용하려면 실행 기기의 AOZ를 업데이트하세요');
     // 옛 기기는 설정을 무시하고 Claude full을 항상 bypass로 연다.
