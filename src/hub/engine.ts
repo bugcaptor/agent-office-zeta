@@ -14,7 +14,7 @@ import type { Devices } from './devices.ts';
 import { pickFace } from './characters.ts';
 import { Fallback, type Origin } from './fallback.ts';
 import { broken, windowIn } from './failure.ts';
-import { Memory } from './memory.ts';
+import { Memory, type Applied, type Change } from './memory.ts';
 import { replyNotice, taskNotice, type Notification } from './notification.ts';
 import { compactRequest, earlierWork, opening, readMessages, renderMessage, SESSION_ENV, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, TASK_RESULT_GUIDE, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, type FolderView } from './prompt.ts';
 import { Quota } from './quota.ts';
@@ -51,8 +51,6 @@ export const IMAGE_BACKENDS: BackendId[] = ['codex', 'agy', 'openrouter'];
 export const PREVIEW_SCOPE = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const PREVIEW_TTL = 24 * 3_600_000;
 const MAX_DRAFT_BYTES = 20 * 1024 * 1024;
-
-const noteKey = (a: Action): string => String(a.key ?? '').normalize('NFC').trim();
 
 /** 이 턴이 무엇에서 이어졌는지. person: 사람의 말에서 바로 이어진 턴이다. */
 export interface Chain { depth: number; hops: number; person: boolean }
@@ -653,36 +651,34 @@ export class Engine {
 
   /** 요약하며 옮긴 기억. 저장하지 못한 것은 요약에도 빠졌을 수 있으므로 내용까지 다음 턴에 알린다. */
   private keepMemory(pid: string, { actions, errors, body }: ReturnType<typeof parseReply>): void {
-    const notes = this.memoryBatch(pid), gone: string[] = [];
-    for (const a of actions) {
-      if (a.do !== 'memory.save' && a.do !== 'memory.forget') continue;
-      const old = a.do === 'memory.forget' ? this.memory(pid).get(noteKey(a)) : null;
-      if (notes.run(a) === null && old) gone.push(`### ${old.key} (${old.type}): ${old.description}\n${old.body}`);
-    }
-    const refused = notes.retry().map(({ action, why }) => `${brief(action)} was refused: ${why}\n${clip(JSON.stringify(action), 6_000)}`);
-    // 합쳐 적은 노트가 거절됐는데 원래 노트는 지워졌을 수 있다. 새 세션은 그 본문을 모르므로 함께 넘긴다.
-    const lost = [...refused, ...(refused.length && gone.length ? [`These notes were forgotten in the same summary. If a refused note was meant to replace one, do not lose what it said:\n${gone.join('\n\n')}`] : []), ...errors, ...(errors.length && /`{3}\s*aoz/i.test(body) ? [clip(body, 6_000)] : [])];
+    const { refused, kept } = this.changeMemory(pid, actions.filter(isNote), errors.length > 0), full = (c: Change): string => clip(JSON.stringify(c), 6_000);
+    // 손대지 않은 노트는 그대로 있으므로 이름만 적는다. 고쳐 쓰려던 글은 요약에도 빠졌을 수 있어 함께 적는다.
+    const lost = [...refused.map(({ change, why }) => `${brief(change)} was refused: ${why}\n${full(change)}`), ...keptText(kept), ...kept.filter((c) => c.do === 'memory.save').map(full),
+      ...errors, ...(errors.length && /`{3}\s*aoz/i.test(body) ? [clip(body, 6_000)] : [])];
     if (!lost.length) return;
     log(`요약 중 기억을 저장하지 못함 ${pid}: ${lost.length}건`);
     this.store.addMessage({ project_id: pid, role: 'event', state: 3, meta: { kind: 'error' }, body: `While the conversation was being summarized, these notes were NOT saved to memory, even if the summary says they were. Retry only notes that still qualify under the long-term memory policy, once, shorter or after merging or forgetting old notes. If one still does not fit, tell the person it was not saved.\n\n${lost.join('\n\n')}` });
   }
 
-  /**
-   * 한 답에 적힌 기억 명령을 차례로 한다. 자리를 비우는 명령이 뒤에 올 수 있어, 거절된 저장은 미뤘다가 retry에서 한 번만 더 해 본다.
-   * 같은 노트를 뒤에서 고쳐 쓰거나 지웠으면 그것이 맞다. run은 바로 알릴 오류를 돌려준다.
-   */
-  private memoryBatch(pid: string): { run(a: Action): string | null; retry(): { action: Action; why: string }[] } {
-    const attempt = (a: Action): string | null => { try { this.memoryAction(pid, a); return null; } catch (e) { return errorText(e); } };
-    let again: Action[] = [];
-    return {
-      run: (a) => {
-        again = again.filter((x) => noteKey(x) !== noteKey(a));
-        const why = attempt(a);
-        if (why !== null && a.do === 'memory.save') { again.push(a); return null; }
-        return why;
-      },
-      retry: () => again.splice(0).flatMap((action) => { const why = attempt(action); return why === null ? [] : [{ action, why }]; }),
-    };
+  /** 모델이 스스로 바꾼 기억은 이미 아는 것이므로 바뀐 것으로 다시 알리지 않는다. 손대지 않은 것은 그대로 둔다. */
+  private changeMemory(pid: string, changes: Change[], broken: boolean): Applied {
+    const m = this.memory(pid), done = m.apply(changes, broken), s = this.store.session(pid);
+    if (!s || !done.changed.length) return done;
+    const marks = m.marks();
+    for (const key of done.changed) if (marks[key]) s.seen.memory[key] = marks[key]; else delete s.seen.memory[key];
+    this.store.update('sessions', { project_id: pid }, { seen: s.seen });
+    return done;
+  }
+
+  /** 이 대화의 기억을 바꾸는 명령. aoz로 적었어도 함께 반영해야 저장이 안 됐을 때 원래 노트를 지킨다. */
+  private ownNote(pid: string, a: Action): Change | null {
+    if (isNote(a)) return a;
+    const name = a.do === 'aoz' ? /^(?:aoz\s+)?memory\s+(save|forget)$/.exec(String(a.run ?? '').trim())?.[1] : undefined;
+    if (!name) return null;
+    const args = a.args as Record<string, unknown> | undefined, to = String(args?.project ?? '').normalize('NFC').trim();
+    // 이름이 겹치면 어느 것인지 알 수 없으므로 데몬 명령이 거절하게 둔다.
+    const named = this.store.all<Project>('SELECT * FROM projects').filter((p) => p.name.normalize('NFC').toLowerCase() === to.toLowerCase());
+    return to === pid || (named.length === 1 && named[0].id === pid) ? { do: `memory.${name}` as Change['do'], key: args!.key, type: args!.type, description: args!.description, body: args!.body } : null;
   }
 
   // ── 명령
@@ -690,7 +686,7 @@ export class Engine {
   /** 데몬 명령이 없으면 기다리는 일 없이 끝나, 바로 다음 tick이 결과를 본다. 결과를 보러 턴이 이어지면 true다. */
   private async act(pid: string, mid: number, actions: Action[], errors: string[], chain: Chain): Promise<boolean> {
     const results: string[] = errors.map((e) => `action error: ${e}`), { depth } = chain;
-    const notes = this.memoryBatch(pid);
+    const notes = actions.map((a) => this.ownNote(pid, a));
     let reads = false, late = false;
     // 같은 블록의 뒤 명령은 앞에서 붙인 이름으로 새 작업을 가리킨다. 번호는 다음 턴에 알린다.
     const named = new Map<unknown, number>(), started: { id: number; title: string; folder?: string }[] = [], ref = (v: unknown): unknown => named.get(v) ?? v;
@@ -705,9 +701,11 @@ export class Engine {
           if (m) this.store.update('messages', { id: mid }, { meta: { ...m.meta, actions: m.meta.actions.map((x: string, n: number) => (n === i ? `${auto ? brief({ ...a, folder: label }) : x} (task ${id})` : x)), started } });
           continue;
         }
-        if (a.do === 'memory.save' || a.do === 'memory.forget') {
-          const why = notes.run(a);
-          if (why !== null) results.push(`${brief(a)} failed: ${why}`);
+        if (notes[i]) {
+          // 뒤의 명령까지 보아야 지워도 되는지 안다. 앞의 조회는 바꾸기 전의 것을 읽는다.
+          if (i !== notes.findLastIndex(Boolean) || !this.store.project(pid)) continue;
+          const { refused, failed, kept } = this.changeMemory(pid, notes.filter((x) => x !== null), errors.length > 0);
+          results.push(...[...refused, ...failed].map(({ change, why }) => `${brief(change)} failed: ${why}`), ...keptText(kept));
           continue;
         }
         let r: string | null;
@@ -715,9 +713,7 @@ export class Engine {
         if (r !== null) { results.push(`${brief(a)} →\n${r}`); reads = true; }
       } catch (e) { results.push(`${brief(a)} failed: ${errorText(e)}`); }
     }
-    if (!this.store.project(pid)) return false;
-    for (const { action, why } of notes.retry()) results.push(`${brief(action)} failed: ${why}`);
-    if (!results.length) return false;
+    if (!results.length || !this.store.project(pid)) return false;
     if (depth >= MAX_READ_TURNS) {
       this.store.addMessage({ project_id: pid, role: 'notice', body: `조회나 오류 처리가 ${MAX_READ_TURNS}번 이어져 멈췄습니다. 계속하려면 메시지를 보내세요.` });
       return false;
@@ -775,17 +771,6 @@ export class Engine {
       }
       default: throw new Error(`unknown action "${a.do}"`);
     }
-  }
-
-  /** 모델이 스스로 바꾼 기억은 이미 아는 것이므로 바뀐 것으로 다시 알리지 않는다. */
-  private memoryAction(pid: string, a: Action): void {
-    const m = this.memory(pid), key = noteKey(a);
-    if (a.do === 'memory.save') m.save({ key, type: a.type, description: a.description, body: a.body }); else m.forget(key);
-    const s = this.store.session(pid);
-    if (!s) return;
-    const mark = m.marks()[key];
-    if (mark) s.seen.memory[key] = mark; else delete s.seen.memory[key];
-    this.store.update('sessions', { project_id: pid }, { seen: s.seen });
   }
 
   search(pid: string, query: string, limit: number): string {
@@ -1425,3 +1410,6 @@ function brief(a: Action): string {
   const v = a.do === 'task.start' ? `${a.folder ?? '(auto)'}: ${a.title ?? ''}` : a.task ?? a.key ?? a.query ?? (Array.isArray(a.keys) ? a.keys.join(', ') : a.from !== undefined ? `${a.from}-${a.to}` : '');
   return clip(`${a.do} ${v}`.trim(), 140);
 }
+
+const isNote = (a: Action): a is Action & Change => a.do === 'memory.save' || a.do === 'memory.forget';
+const keptText = (kept: Change[]): string[] => (kept.length ? [`not done: ${kept.map(brief).join('; ')}. Existing notes are changed or forgotten only when every memory action in the message can be read and every save succeeds, so these notes are still as they were. Send the changes again together with the corrected save, or alone if they have nothing to do with it`] : []);
