@@ -1,4 +1,4 @@
-import { attempt, go, html, toast, useBus, useBusy, useEffect, useState } from '/lib.js';
+import { attempt, go, html, toast, useBus, useBusy, useEffect, useLayoutEffect, useState } from '/lib.js';
 
 // 설정과 이미 처리한 id는 이 브라우저에만 있고 같은 주소의 탭이 함께 쓴다.
 const KEY = 'aoz.notifications', SEEN = 'aoz.notifications.seen', VIEW = 'aoz.view ', WORKER = '/notification-worker.js';
@@ -47,7 +47,7 @@ for (const type of ['focus', 'blur', 'pageshow']) addEventListener(type, changed
 document.addEventListener('visibilitychange', changed);
 narrow.addEventListener('change', changed);
 addEventListener('storage', (e) => { if (e.key === KEY || e.key === null) changed(); });
-navigator.permissions?.query({ name: 'notifications' }).then((s) => { s.onchange = changed; }, () => {});
+navigator.permissions?.query({ name: 'notifications' }).then((s) => { s.onchange = changed; changed(); }, () => {});
 
 // ── 알림을 눌렀을 때
 // 대화 입력은 프로젝트마다 저장되지만 다른 입력은 화면을 옮기면 사라진다. 처음 값과 달라진 입력이 남아 있으면 옮기지 않는다.
@@ -84,15 +84,25 @@ async function worker() {
     check();
   });
 }
-async function show(title, body, id, path) {
+// 같은 주소의 모든 탭에서 등록과 해제를 직렬화한다. 등록을 기다리는 사이에도 사용자가 끌 수 있다.
+const workerLock = (fn) => navigator.locks.request(KEY + '.worker', fn);
+function withWorker(use) {
+  return workerLock(async () => {
+    if (!enabled()) return;
+    const reg = await worker().catch(() => null);
+    if (enabled()) return use(reg);
+  });
+}
+function show(title, body, id, path) {
   const options = { body, tag: `aoz:${id}`, icon: '/default-avatar.jpg', lang: 'ko', data: { path } };
-  const reg = await worker().catch(() => null);
-  if (reg) return reg.showNotification(title, options);
-  const n = new Notification(title, options);
-  n.onclick = () => {
-    n.close(); window.focus();
-    if (writing() && !shown().includes(path)) window.open(path, '_blank', 'noopener'); else arrive(path);
-  };
+  return withWorker((reg) => {
+    if (reg) return reg.showNotification(title, options);
+    const n = new Notification(title, options);
+    n.onclick = () => {
+      n.close(); window.focus();
+      if (writing() && !shown().includes(path)) window.open(path, '_blank', 'noopener'); else arrive(path);
+    };
+  });
 }
 /** 모든 탭이 같은 이벤트를 받는다. 먼저 잠금을 얻은 탭만 id를 적고 띄울지 정한다. */
 async function receive({ id, projectId, kind, taskId }, projects) {
@@ -126,10 +136,14 @@ async function enable() {
 }
 async function disable() {
   save({ on: false });
-  const reg = await navigator.serviceWorker?.getRegistration(WORKER);
-  if (!reg || new URL((reg.active ?? reg.waiting ?? reg.installing).scriptURL).pathname !== WORKER) return;
-  for (const n of await reg.getNotifications()) n.close();
-  await reg.unregister();
+  await workerLock(async () => {
+    if (read().on) return;
+    const reg = await navigator.serviceWorker?.getRegistration(WORKER);
+    const script = (reg?.active ?? reg?.waiting ?? reg?.installing)?.scriptURL;
+    if (!script || new URL(script).pathname !== WORKER) return;
+    try { for (const n of await reg.getNotifications()) n.close(); }
+    finally { await reg.unregister(); }
+  });
 }
 const apple = /iPhone|iPad/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 const BLOCKED = {
@@ -140,12 +154,12 @@ const BLOCKED = {
 
 export function NotificationSettings() {
   const [, draw] = useState(0), [busy, run] = useBusy(), [asked, setAsked] = useState(null), [direct, setDirect] = useState(false);
-  useEffect(() => { const f = () => draw((n) => n + 1); watchers.add(f); return () => watchers.delete(f); }, []);
+  useLayoutEffect(() => { const f = () => draw((n) => n + 1); watchers.add(f); return () => watchers.delete(f); }, []);
   const can = support(), prefs = read(), on = enabled();
   useEffect(() => {
     if (!on) return;
     let here = true;
-    worker().then(() => here && setDirect(false), () => here && setDirect(true));
+    withWorker((reg) => here && setDirect(!reg)).catch(() => here && setDirect(true));
     return () => { here = false; };
   }, [on]);
   const toggle = (e) => {

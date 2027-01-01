@@ -153,6 +153,46 @@ const STILL = '/app.webmanifest';
 /** 설정 화면을 거치지 않고 켠 상태 */
 const granted = { 'test.permission': 'granted', 'aoz.notifications': JSON.stringify({ on: true }) };
 
+test('설정이 나타나는 순간의 권한 변경과 첫 등록 중 알림 끄기를 놓치지 않는다', { timeout: 60_000 }, (t) => scene(t, async ({ page, web, a }) => {
+  await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const permission = {};
+    const query = navigator.permissions.query.bind(navigator.permissions);
+    navigator.permissions.query = (d) => d.name === 'notifications' ? Promise.resolve(permission) : query(d);
+    new MutationObserver((_, observer) => {
+      if (!(${main})) return;
+      observer.disconnect();
+      localStorage['test.permission'] = 'denied';
+      permission.onchange();
+    }).observe(document, { childList: true, subtree: true });
+  ` });
+  await page.open('/settings');
+  await says(page, '알림을 막고 있습니다');
+  await web.streams(1);
+  // 첫 등록을 멈춰 둔 채 새 답변을 받은 다음 사용자가 끈 뒤에만 등록을 마친다.
+  await page.js(`(() => {
+    localStorage['test.answer'] = 'granted';
+    const register = navigator.serviceWorker.register.bind(navigator.serviceWorker);
+    const gate = new Promise(resolve => { window.resumeRegistration = resolve; });
+    navigator.serviceWorker.register = async (...args) => {
+      window.registering = true;
+      await gate;
+      const reg = await register(...args);
+      window.registered = true;
+      return reg;
+    };
+  })()`);
+  await toggle(page, ON);
+  await page.wait('window.registering', '첫 등록 시작');
+  web.emit({ id: 'during-registration', projectId: a, kind: 'reply' });
+  await page.wait(`localStorage['aoz.notifications.seen']?.includes('during-registration')`, '등록 중 답변 수신');
+  await toggle(page, ON);
+  await page.wait(`JSON.parse(localStorage['aoz.notifications']).on === false`, '등록 중 알림 끄기');
+  await page.js('resumeRegistration()');
+  await page.wait(`window.registered && !${main}.disabled && !${main}.checked`, '등록 뒤 해제 완료');
+  assert.equal(await page.js('navigator.serviceWorker.getRegistrations().then(r => r.length)'), 0);
+  assert.equal(await count(page), 0);
+}));
+
 test('알림은 꺼진 채 시작하고 직접 켤 때만 권한을 묻는다', { timeout: 60_000 }, (t) => scene(t, async ({ page, web, a, tab }) => {
   await page.open('/settings');
   await page.wait(`${main} && !${main}.checked && !${main}.disabled`, '꺼진 기본값');
