@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { track } from '../cli/orphans.ts';
 import { childEnv, kill } from '../cli/process.ts';
 import type { Access } from '../cli/types.ts';
+import { ownedDir } from '../device/transfers.ts';
 
 const MAX_OUTPUT = 30_000;
 const SKIP = new Set(['.git', 'node_modules', 'target', 'dist', 'build', '.venv', '__pycache__']);
@@ -87,7 +88,7 @@ export async function useTool(name: string, args: any, root: string, access: Acc
     case 'read_file': {
       // 가져온 시안은 폴더 밖의 이 작업 자리에 있다. 읽기만 한다.
       let copy: string | undefined;
-      if (delivery && isAbsolute(args.path)) try { copy = inside(delivery, args.path); } catch { /* 폴더 안의 경로로 본다 */ }
+      if (delivery && isAbsolute(args.path)) try { const dir = ownedDir(delivery); if (dir) copy = inside(dir, args.path); } catch { /* 폴더 안의 경로로 본다 */ }
       const lines = readFileSync(copy ?? inside(root, args.path), 'utf8').split('\n');
       const from = Math.max(1, args.offset ?? 1), n = args.limit ?? 1000;
       const more = lines.length - (from - 1 + n);

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { eventually, fixture, pretend, project, root, type Daemon } from './fixture.ts';
 import { useTool } from '../src/api/tools.ts';
-import { CHUNK, deliveryDir, Transfers, type Place } from '../src/device/transfers.ts';
+import { CHUNK, deliveryDir, KEEP_DAYS, Transfers, type Place } from '../src/device/transfers.ts';
 
 const timeout = 90_000, windows = process.platform === 'win32';
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
@@ -225,11 +225,16 @@ test('옛 버전, 잘못된 조각, 끊김과 중단은 이유를 알리고 반�
   assert.equal((await hub.api('GET', `/tasks/${stop.id}`)).task.status, 'stopped');
 });
 
-test('기기는 옮기는 동안 바뀐 파일과 권한, 원래 있던 파일을 가려내고 조각을 치운다', async (t) => {
-  const f = fixture(t), before = process.env.AOZ_HOME, clock = Date.now;
-  process.env.AOZ_HOME = join(f.home, 'data');
+/** 이 프로세스에서 기기 쪽만 돌린다. 데이터 폴더와 시계는 끝나면 되돌린다. */
+function device(t: TestContext) {
+  const f = fixture(t), before = process.env.AOZ_HOME, clock = Date.now, data = join(f.home, 'data');
+  process.env.AOZ_HOME = data;
   t.after(() => { Date.now = clock; if (before === undefined) delete process.env.AOZ_HOME; else process.env.AOZ_HOME = before; });
-  const work = join(f.home, 'work'), file = join(work, 'a.png'), desk = new Transfers(), pid = 'prj_0123456789ab';
+  return { f, clock, data };
+}
+
+test('기기는 옮기는 동안 바뀐 파일과 권한, 원래 있던 파일을 가려내고 조각을 치운다', async (t) => {
+  const { f, clock } = device(t), work = join(f.home, 'work'), file = join(work, 'a.png'), desk = new Transfers(), pid = 'prj_0123456789ab';
   mkdirSync(work); writeFileSync(file, Buffer.concat([PNG, Buffer.alloc(2 * CHUNK)]));
   let allowed = true;
   const place: Place = { folder: work, extra: [deliveryDir(pid, '7')], check: () => { if (!allowed) throw new Error('권한 없음'); } };
@@ -287,4 +292,89 @@ test('기기는 옮기는 동안 바뀐 파일과 권한, 원래 있던 파일�
   await eventually(() => !readdirSync(dir).some((n) => n.endsWith('.part')), '모두 닫기');
   assert.equal(open.length, 4);
   assert.ok(!existsSync(join(f.home, 'evil.png')));
+});
+
+test('오래된 사본의 정리는 받은 그대로인 사본과 남은 조각만 지우고, 나머지는 모두 남긴다', async (t) => {
+  const { f, clock, data } = device(t), desk = new Transfers(), pid = 'prj_0123456789ab', dir = deliveryDir(pid, '7');
+  const receive = async (name: string, owner = '7'): Promise<string> => {
+    const { id } = await desk.receive({ extra: [], check: () => {} }, { pid, owner, name, size: PNG.length });
+    await desk.write(id, 0, PNG.toString('base64'));
+    return (await desk.finish(id)).path;
+  };
+  const same = await receive('same.png'), chat = await receive('chat.png', 'chat'), marked = await receive('marked.png');
+  chmodSync(marked, 0o644); // 내용은 그대로다
+  const edited = await receive('edited.png'), swapped = await receive('swapped.png'), linked = await receive('linked.png'), renamed = await receive('renamed.png');
+  const times = lstatSync(edited);
+  writeFileSync(edited, Buffer.from(PNG).fill(7, 60)); utimesSync(edited, times.atime, times.mtime); // 크기와 시각까지 같은 수정
+  copyFileSync(swapped, `${swapped}.new`); renameSync(`${swapped}.new`, swapped);
+  linkSync(linked, join(f.home, 'kept.png'));
+  renameSync(renamed, join(dir, 'mine.png'));
+
+  // 사용자가 넣은 것. 이름과 자리가 AOZ의 것과 비슷해도 기록에 없다.
+  const root = join(data, 'transfers'), users = [join(dir, 'user.png'), join(dir, '.0123456789abcdef.part'), join(root, pid, '8', 'user.png'), join(root, pid, '임의', 'user.png'), join(root, 'prj_ffffffffffff', '1', 'user.png'), join(root, 'memo.txt'), join(dir, 'sub', 'user.png')];
+  for (const file of users) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, PNG); utimesSync(file, 1, 1); }
+
+  // 앞선 데몬이 받다가 꺼졌다. 지금 데몬이 받는 조각은 그대로 둔다.
+  await new Transfers().receive({ extra: [], check: () => {} }, { pid, owner: '7', name: 'cut.png', size: 99 });
+  const left = readdirSync(dir).filter((n) => n.endsWith('.part') && !users.includes(join(dir, n)));
+  assert.equal(left.length, 1);
+  const live = await desk.receive({ extra: [], check: () => {} }, { pid, owner: '7', name: 'live.png', size: PNG.length });
+  await desk.sweep();
+  assert.ok(!existsSync(join(dir, left[0])));
+  for (const file of [same, chat, marked, edited]) assert.ok(existsSync(file), '기한 전에는 지우지 않는다');
+  await desk.write(live.id, 0, PNG.toString('base64'));
+  const fresh = (await desk.finish(live.id)).path;
+
+  const later = clock() + (KEEP_DAYS + 1) * 86_400_000;
+  Date.now = () => later;
+  const recent = await receive('recent.png');
+  await desk.sweep();
+  for (const file of [same, chat, marked, fresh]) assert.ok(!existsSync(file), file);
+  for (const file of [edited, swapped, linked, join(dir, 'mine.png'), join(f.home, 'kept.png'), recent, ...users]) assert.ok(existsSync(file), file);
+  assert.deepEqual(JSON.parse(readFileSync(join(data, 'transfers.json'), 'utf8')).map((r: any) => r.name), ['recent.png'], '남긴 것은 더 보지 않는다');
+
+  // 손대거나 깨진 기록으로는 자리 밖을 지우지 못한다.
+  const victim = join(f.home, 'victim.png'), ino = (p: string) => String(lstatSync(p, { bigint: true }).ino), hash = createHash('sha256').update(PNG).digest('hex');
+  writeFileSync(victim, PNG);
+  const forged = { pid, owner: '7', name: 'x.png', ino: ino(victim), at: 1, size: PNG.length, hash };
+  writeFileSync(join(data, 'transfers.json'), JSON.stringify([{ ...forged, name: '../../../../victim.png' }, { ...forged, pid: '../..', owner: '7' }, { ...forged, owner: '..' }, { ...forged, name: '../../../../victim.png', hash: undefined }, null, 3]));
+  await desk.sweep();
+  writeFileSync(join(data, 'transfers.json'), '{');
+  await desk.sweep();
+  assert.ok(existsSync(victim) && existsSync(recent));
+});
+
+test('AOZ의 자리가 링크로 바뀌면 그 너머로 올리지도 받지도 지우지도 않는다', { skip: windows && '링크를 만들 권한이 필요하다' }, async (t) => {
+  const { f, clock, data } = device(t), desk = new Transfers(), pid = 'prj_0123456789ab', dir = deliveryDir(pid, '7'), out = join(f.home, 'out');
+  const work = join(f.home, 'work'), place = (...extra: string[]): Place => ({ folder: work, extra, check: () => {} });
+  const get = async (name: string) => { const { id } = await desk.receive(place(), { pid, owner: '7', name, size: PNG.length }); await desk.write(id, 0, PNG.toString('base64')); return desk.finish(id); };
+  mkdirSync(work); mkdirSync(out);
+  const { path } = await get('a.png');
+  await desk.close((await desk.send(place(dir), { file: path, age: 1000 })).id);
+
+  // 같은 파일을 밖으로 옮기고 그 자리를 링크로 바꾼다. 마지막 폴더와 그 위의 폴더를 모두 본다.
+  for (const level of [dir, dirname(dir), join(data, 'transfers')]) {
+    const moved = join(out, 'moved');
+    renameSync(level, moved); symlinkSync(moved, level);
+    await assert.rejects(desk.send(place(dir), { file: path, age: 1000 }), /링크나 다른 것으로 바뀌어/, level);
+    await assert.rejects(desk.send(place(dir), { file: realpathSync(path), age: 1000 }), /링크나 다른 것으로 바뀌어/);
+    await assert.rejects(get('b.png'), /링크나 다른 것으로 바뀌어/);
+    await assert.rejects(useTool('read_file', { path }, work, 'work', new AbortController().signal, undefined, false, dir), /폴더 밖/);
+    const saved = readFileSync(join(data, 'transfers.json'));
+    Date.now = () => clock() + (KEEP_DAYS + 1) * 86_400_000;
+    await desk.sweep();
+    Date.now = clock;
+    assert.ok(existsSync(path), '링크 너머의 파일은 지우지 않는다');
+    writeFileSync(join(data, 'transfers.json'), saved);
+    rmSync(level); renameSync(moved, level);
+  }
+  // 대화의 빈 폴더와 확인용 폴더도 같고, 데이터 폴더 밖은 자리가 될 수 없다.
+  for (const name of ['chat', 'worktrees']) {
+    mkdirSync(join(data, name)); writeFileSync(join(out, 'x.png'), PNG); symlinkSync(out, join(data, name, 'here'));
+    await assert.rejects(desk.send({ extra: [join(data, name, 'here')], check: () => {} }, { file: 'x.png', age: 1000 }), /링크나 다른 것으로 바뀌어/);
+  }
+  await assert.rejects(desk.send(place(out), { file: join(out, 'x.png'), age: 1000 }), /AOZ가 만든 폴더가 아닙니다/);
+  // 데이터 폴더 자체를 다른 드라이브로 이어 둔 것은 사용자의 설정이다.
+  renameSync(data, join(f.home, 'disk')); symlinkSync(join(f.home, 'disk'), data);
+  await desk.close((await desk.send(place(dir), { file: (await get('c.png')).path, age: 1000 })).id);
 });

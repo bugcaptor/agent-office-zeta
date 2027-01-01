@@ -564,7 +564,7 @@ export const OPS: Record<string, Op> = {
   } },
   'artifact put': { open: true, doc: '이 세션이 만든 시안 파일 하나를 프로젝트에 등록한다. 작업 폴더(Worktree면 그 체크아웃과 확인용 폴더)나 artifact get으로 받은 자리의 파일만 되고, 링크와 원래 있던 파일은 안 된다. 나온 id와 마크다운을 보고서나 대화에 쓴다', args: { file: { doc: '파일 경로. 상대 경로는 작업 폴더 기준이다', type: 'path', required: true }, name: { doc: '보일 파일 이름. 없으면 원래 이름' } },
     run: async (c, a, by) => { const w = c.p.engine.workplace(session(by)), made = await putArtifact(c.p.devices, w, a.file, a.name); c.changed(w.pid); return made; } },
-  'artifact get': { open: true, doc: '등록된 시안을, 어느 기기에서 만들었든 이 세션이 도는 기기의 새 파일로 가져와 그 경로(path)를 알린다. 있는 파일은 덮지 않는다. 고친 결과는 artifact put으로 새로 등록한다', args: { id: { doc: 'artifact list의 id나 시안의 주소', required: true } },
+  'artifact get': { open: true, doc: '등록된 시안을, 어느 기기에서 만들었든 이 세션이 도는 기기의 새 파일로 가져와 그 경로(path)를 알린다. 있는 파일은 덮지 않는다. 고치려면 작업 폴더로 복사해서 고치고, 결과는 artifact put으로 새로 등록한다', args: { id: { doc: 'artifact list의 id나 시안의 주소', required: true } },
     run: (c, a, by) => { const w = c.p.engine.workplace(session(by)); return getArtifact(c.p.devices, w, artifactKey(w.pid, a.id)); } },
 
   'character list': { open: true, doc: '모든 프로젝트가 함께 쓰는 캐릭터', run: (c) => c.characters.list().map((x) => ({ id: x.id, name: x.name, role: x.role, photo: !!x.avatar, leads: (c.characters.view(x.id) as any).leads })) },

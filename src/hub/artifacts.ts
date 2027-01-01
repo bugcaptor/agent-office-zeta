@@ -81,7 +81,7 @@ export async function getArtifact(devices: Devices, w: Workplace, key: string): 
     await flush();
     w.check();
     const { path } = await call('artifact.finish', { id });
-    return { ...artifactView(item), path, note: '이 세션만 쓰는 사본입니다. 고치려면 작업 폴더로 복사하거나 그대로 고친 뒤 artifact put으로 새로 등록하세요. 오래 두면 지워집니다' };
+    return { ...artifactView(item), path, note: '보기와 복사에만 쓰는 사본입니다. 고치려면 작업 폴더로 복사해 그 파일을 고치고 artifact put으로 새로 등록하세요. 그대로 둔 사본은 나중에 지워집니다' };
   } finally {
     stream.destroy();
     if (id !== undefined) void call('artifact.close', { id }).catch(() => {});
