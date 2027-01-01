@@ -1,17 +1,27 @@
 import { accounts } from '/accounts.js';
-import { duration, html, LABEL, Link, money, useBus, useData, useEffect, useState } from '/lib.js';
+import { duration, html, LABEL, Link, money, useBus, useData, useEffect, useLayoutEffect, useRef, useState } from '/lib.js';
+import { BAD, SAFE, stats, urgent, WARN, worst } from '/machine-stats.js';
 
 const tone = (v) => (v >= 90 ? 'bad' : v >= 75 ? 'warn' : '');
 const Mini = ({ label, value }) => html`<span class=${'mini ' + tone(value)}>${label}<i aria-hidden="true"><b style=${{ width: `${Math.min(100, value)}%` }} /></i>${value}%</span>`;
 const gb = (n) => (n / 2 ** 30).toFixed(n < 100 * 2 ** 30 ? 1 : 0);
 
-/** 상단 바. 연결한 컴퓨터마다 CPU와 메모리. 허브가 화면이 열려 있는 동안 5초마다 알린다. */
+const WORD = { [WARN]: '주의', [BAD]: '위험' };
+/** 상단 바의 지표 하나. 주의와 위험은 색과 함께 글자로도 알린다. */
+const Stat = ({ s }) => (s.percent === null ? html`<small>${s.label} 값 없음</small>` : html`<span class=${`mini ${{ [WARN]: 'warn', [BAD]: 'bad' }[s.level] ?? ''}`}>${s.label}${s.volume && html` <span class="volume">${s.volume}</span>`}<i aria-hidden="true"><b style=${{ width: `${s.percent}%` }} /></i> ${s.percent}%${s.free && html` <span>${s.free} 남음</span>`}${WORD[s.level] && html` <em>${WORD[s.level]}</em>`}</span>`);
+const line = (s, l) => `${s.label === 'RAM' ? '메모리' : s.label}${s.full ? ` ${s.full}` : ''} ${s.percent === null ? '값 없음' : s.label === 'RAM' ? `${s.percent}%, ${gb(l.used)} / ${gb(l.total)}GB` : `${s.percent}%${s.free ? `, ${s.free} 남음` : ''}`}${WORD[s.level] ? ` (${WORD[s.level]})` : ''}`;
+
+/** 상단 바. 연결한 컴퓨터마다 CPU, 메모리, 디스크. 급한 기기와 지표가 왼쪽에 오고 여유 있는 지표는 숨긴다. 허브가 화면이 열려 있는 동안 5초마다 알린다. */
 export function Machines({ state }) {
-  const [loads, set] = useState({});
-  useBus((e) => { if (e.type === 'load') set(e.loads); });
-  const say = (d, l) => (!d.online ? '꺼져 있습니다' : l ? `CPU ${l.cpu}%\n메모리 ${gb(l.used)} / ${gb(l.total)}GB` : l === null ? '값이 없습니다. 이 기기의 데몬이 옛 버전이면 새로 받으세요' : '재는 중입니다');
-  return html`<header class="strip machines"><${Link} to="/settings" class="brand" title=${`Agent Office Zeta ${state.version}`}><b>Agent Office Zeta</b> <small>${state.version}</small><//><div class="run">${state.devices.map((d) => { const l = d.online ? loads[d.id] : null; const old = d.online && d.version !== state.version; return html`<${Link} key=${d.id} to="/devices" title=${`${d.name} ${d.version ?? ''}\n${say(d, l)}${old ? `\n허브(${state.version})와 버전이 다릅니다. 눌러서 업데이트 방법을 보세요` : ''}`}>
-    <i class=${'dot ' + (d.online ? 'done' : 'queued')} /><b>${d.name}</b>${old && html`<small class="warn-text">${d.version}</small>`}${l ? html`<${Mini} label="CPU" value=${l.cpu} /><${Mini} label="RAM" value=${Math.round((l.used / l.total) * 100)} />` : html`<small>${d.online ? (l === null ? '값 없음' : '재는 중') : '꺼짐'}</small>`}<//>`; })}</div></header>`;
+  const [loads, set] = useState({}), run = useRef(null);
+  useBus((e) => { if (e.type === 'load') set(e.loads ?? {}); });
+  const say = (d, l, list) => (!d.online ? '꺼져 있습니다' : list ? list.map((s) => line(s, l)).join('\n') : l === undefined ? '재는 중입니다' : '값이 없습니다. 이 기기의 데몬이 옛 버전이면 새로 받으세요');
+  const rows = urgent(state.devices.map((d) => { const l = d.online ? loads[d.id] : null, list = stats(l); return { d, l, list, level: worst(list) }; }));
+  // moveBefore가 없는 브라우저는 자리가 바뀌며 옮겨진 링크의 초점을 놓는다. 키보드로 보던 자리를 돌려준다.
+  const held = run.current?.contains(document.activeElement) ? document.activeElement : null;
+  useLayoutEffect(() => { if (held?.isConnected && document.activeElement !== held) held.focus({ preventScroll: true }); });
+  return html`<header class="strip machines"><${Link} to="/settings" class="brand" title=${`Agent Office Zeta ${state.version}`}><b>Agent Office Zeta</b> <small>${state.version}</small><//><div class="run" ref=${run}>${rows.map(({ d, l, list }) => { const old = d.online && d.version !== state.version; return html`<${Link} key=${d.id} to="/devices" title=${`${d.name} ${d.version ?? ''}\n${say(d, l, list)}${old ? `\n허브(${state.version})와 버전이 다릅니다. 눌러서 업데이트 방법을 보세요` : ''}`}>
+    <i class=${'dot ' + (d.online ? 'done' : 'queued')} /><b>${d.name}</b>${old && html`<small class="warn-text">${d.version}</small>`}${list ? urgent(list.filter((s) => s.level > SAFE || s.percent === null)).map((s) => html`<${Stat} key=${s.key} s=${s} />`) : html`<small>${!d.online ? '꺼짐' : l === undefined ? '재는 중' : '값 없음'}</small>`}<//>`; })}</div></header>`;
 }
 
 /** 모델별 한도는 급할 때만 보인다. 모델 묶음마다 한도가 있는 구독은 가장 많이 쓴 묶음을 고른다. */
