@@ -1,0 +1,122 @@
+// 브라우저에 든 음성 인식으로 한국어를 받아쓴다. 소리를 저장하거나 우리 서버로 보내지 않는다.
+// 화면을 모르는 모듈이다. 탭 숨김과 화면 전환에서 멈추는 일, 글을 넣는 일은 부르는 쪽이 한다.
+
+const STOP_WAIT = 5000; // 멈추라고 한 뒤 브라우저가 마지막 결과와 종료를 알릴 때까지 기다리는 시간
+const KEYBOARD = '기기 키보드의 받아쓰기(마이크 단추)를 쓰거나 글로 입력하세요.';
+const SILENT = '들린 말이 없습니다. 마이크가 켜져 있는지 확인하고 다시 시도하세요.';
+const UNCLEAR = '말을 알아듣지 못했습니다. 마이크 가까이에서 다시 말해 보세요.';
+const PENDING = '마지막 말을 확정하지 못하고 음성 인식이 끝났습니다. 입력된 내용을 확인하세요.';
+const NOT_STARTED = `음성 인식을 시작하지 못했습니다. 잠시 뒤 다시 시도하거나 ${KEYBOARD}`;
+const DENIED = `마이크를 쓸 수 없게 막혀 있습니다. 주소창 옆의 사이트 설정과 운영체제 설정에서 마이크를 허용한 뒤 다시 시도하거나 ${KEYBOARD}`;
+const ERRORS = {
+  'not-allowed': DENIED,
+  'service-not-allowed': `이 브라우저나 기기가 음성 인식을 허용하지 않습니다. iPhone, iPad, Mac이라면 설정에서 받아쓰기를 켜고 Safari로 여세요. 또는 ${KEYBOARD}`,
+  'audio-capture': '마이크를 찾지 못했거나 소리를 받지 못했습니다. 마이크 연결과 다른 앱의 사용 여부를 확인하세요.',
+  network: `음성 인식 서비스에 연결하지 못했습니다. 인터넷 연결을 확인하세요. 브라우저가 이 서비스를 막기도 하므로 계속 실패하면 Chrome, Edge, Safari로 열거나 ${KEYBOARD}`,
+  'language-not-supported': `이 브라우저는 한국어 음성 인식을 지원하지 않습니다. ${KEYBOARD}`,
+  'no-speech': SILENT,
+  aborted: '음성 인식이 중단되었습니다. 다른 탭이나 앱이 마이크를 쓰는지 확인하고 다시 시도하세요.',
+};
+
+const recognizer = () => globalThis.SpeechRecognition ?? globalThis.webkitSpeechRecognition;
+const attempt = (fn) => { try { fn(); } catch { /* 이미 끝난 인식기다 */ } };
+
+/** 받아쓸 수 있으면 빈 문자열, 아니면 이유와 대안. 마이크 권한은 시작해야 알 수 있다. */
+export function dictationIssue() {
+  if (!globalThis.isSecureContext) return `암호화하지 않은 http 주소에서는 브라우저가 마이크를 허용하지 않습니다. https 주소로 열거나, 데몬이 있는 컴퓨터에서 localhost 주소로 여세요. 또는 ${KEYBOARD}`;
+  if (!recognizer()) return `이 브라우저는 음성 인식을 지원하지 않습니다. 최신 Chrome, Edge, Safari로 열거나 ${KEYBOARD}`;
+  return '';
+}
+
+/**
+ * 결과 목록에는 세션의 모든 결과가 들어 있다. 같은 결과가 다시 오거나 고쳐져도 겹치지 않도록 매번 처음부터 읽는다.
+ * single은 한 마디만 듣는 방식이다. Android는 이때도 앞말을 포함한 결과를 새 항목으로 쌓을 때가 있어 긴 쪽만 남긴다.
+ */
+function read(results, single) {
+  let final = '', interim = '';
+  for (const result of Array.from(results)) {
+    const text = result[0]?.transcript ?? '', words = text.trim();
+    if (!result.isFinal) interim += text; // 임시 결과는 낱말 중간에서 나뉠 수 있어 그대로 잇는다.
+    else if (single && words.startsWith(final)) final = words;
+    else if (words) final = final ? `${final} ${words}` : words;
+  }
+  interim = interim.trim();
+  if (single && interim.startsWith(final)) interim = interim.slice(final.length).trim();
+  return [final, interim];
+}
+
+let current = null; // 마이크는 하나이므로 한 번에 한 세션만 연다.
+
+/** 사용자가 누른 그 자리에서 바로 부른다. 기다렸다가 부르면 브라우저가 마이크를 막을 수 있다. */
+export function startDictation({ onStart, onText, onEnd }) {
+  const session = {};
+  let engine, timer, started = false, stopping = false, ended = false, unclear = false, final = '', interim = '';
+
+  /** 먼저 모두 정리한다. 그래야 늦은 이벤트가 들어오지 않고 onEnd 안에서 새로 시작할 수 있다. */
+  function close() {
+    ended = true;
+    clearTimeout(timer);
+    if (engine) engine.onstart = engine.onresult = engine.onnomatch = engine.onerror = engine.onend = null;
+    if (current === session) current = null;
+  }
+  function finish(message, kill) {
+    if (ended) return;
+    close();
+    if (kill && engine) attempt(() => engine.abort());
+    onEnd(message);
+  }
+  // 부른 쪽이 반환값을 받기 전에 onEnd가 불리지 않게 한 박자 늦춘다.
+  const fail = (message) => queueMicrotask(() => finish(message, true));
+  const handle = {
+    stop() {
+      if (ended || stopping) return;
+      stopping = true;
+      if (!engine) return; // 시작하지 못한 세션이다. 실패 안내가 곧 간다.
+      timer = setTimeout(() => finish(interim ? PENDING : '', true), STOP_WAIT);
+      attempt(() => engine.stop());
+    },
+    abort() {
+      if (ended) return;
+      close();
+      if (engine) attempt(() => engine.abort());
+    },
+  };
+
+  const issue = current ? '이미 다른 받아쓰기가 진행 중입니다. 먼저 끝낸 뒤 다시 시작하세요.' : dictationIssue();
+  if (issue) { fail(issue); return handle; }
+  current = session;
+
+  const begin = () => {
+    if (started || ended) return;
+    started = true;
+    // 권한을 묻는 사이에 멈췄다면 듣는 중으로 알리지 않는다. 시작 전의 stop을 무시하는 브라우저에는 다시 알린다.
+    if (stopping) attempt(() => engine.stop()); else onStart();
+  };
+  try {
+    const Recognition = recognizer();
+    engine = new Recognition();
+    engine.lang = 'ko-KR';
+    engine.interimResults = true;
+    // Android Chrome은 이어 듣기에서 앞말을 되풀이해 쌓는다. 한 마디를 듣고 끝낸다.
+    engine.continuous = !/Android/i.test(globalThis.navigator?.userAgent ?? '');
+    engine.onstart = begin;
+    engine.onresult = (e) => {
+      begin();
+      if (ended) return; // onStart 안에서 취소할 수 있다.
+      [final, interim] = read(e.results, !engine.continuous);
+      onText(final, interim);
+    };
+    engine.onnomatch = () => { unclear = true; };
+    engine.onerror = ({ error }) => {
+      // 말한 뒤의 침묵과 멈추는 중의 중단은 실패가 아니다.
+      const quiet = (error === 'no-speech' && (stopping || final)) || (error === 'aborted' && stopping);
+      if (quiet) finish(interim ? PENDING : '', true);
+      else finish(error === 'no-speech' && unclear ? UNCLEAR : Object.hasOwn(ERRORS, error) ? ERRORS[error] : `${NOT_STARTED} (${error})`, true);
+    };
+    engine.onend = () => finish(interim ? PENDING : final ? '' : unclear ? UNCLEAR : stopping ? '' : started ? SILENT : NOT_STARTED);
+    engine.start();
+  } catch (err) {
+    fail(err?.name === 'NotAllowedError' ? DENIED : NOT_STARTED);
+  }
+  return handle;
+}
