@@ -13,6 +13,7 @@ import { backendId } from '../device/device.ts';
 import { readCharacters, zip, zipName } from '../hub/character.ts';
 import { Control, type Parts } from '../hub/control.ts';
 import { IMAGE_BACKENDS, PREVIEW_SCOPE, type BusEvent } from '../hub/engine.ts';
+import { Issues } from '../hub/issues.ts';
 import { listProjects, orderProjects } from '../hub/projects.ts';
 import type { Message, Project, Task } from '../hub/store.ts';
 import { lastTaskExecution, taskDisplay } from '../hub/task-display.ts';
@@ -549,6 +550,16 @@ export class HttpHub {
       this.project(pid);
       return new ArtifactMedia(() => artifacts.handle(pid, key), name, q.get('download') === '1');
     });
+
+    // 이슈. 적어 둘 뿐 작업을 배정하거나 에이전트를 부르지 않는다. 목록과 본문은 여기서만 주고 프로젝트 응답에는 넣지 않는다.
+    const issues = new Issues(store), issue = (key: string): number => (/^\d+$/.test(key) ? Number(key) : NaN);
+    on('GET', '/projects/:id/issues', (_r, [pid], q) => {
+      const many = (name: string): string[] => q.getAll(name).flatMap((v) => v.split(',')).filter(Boolean);
+      return { issues: issues.list(pid, { q: q.get('q') ?? '', type: many('type'), priority: many('priority'), status: many('status') }) };
+    });
+    on('POST', '/projects/:id/issues', async (req, [pid]) => { person(req); const made = issues.create(pid, await json(req)); c.changed(pid); return made; });
+    on('GET', '/projects/:id/issues/:key', (_r, [pid, key]) => issues.get(pid, issue(key)));
+    on('PATCH', '/projects/:id/issues/:key', async (req, [pid, key]) => { person(req); const now = issues.update(pid, issue(key), await json(req)); c.changed(pid); return now; });
 
     on('POST', '/projects/:id/retry', (_r, [pid]) => engine.retry(pid));
     on('POST', '/projects/:id/stop', (_r, [pid]) => engine.stopTurn(pid));

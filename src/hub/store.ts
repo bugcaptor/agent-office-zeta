@@ -54,6 +54,13 @@ CREATE TABLE usage_parts(run_id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER 
 const CHARACTERS = `CREATE TABLE characters(id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT '', look TEXT NOT NULL DEFAULT '', avatar TEXT, created_at INTEGER NOT NULL);`;
 /** LAN에서 등록한 브라우저 */
 const BROWSERS = 'CREATE TABLE browsers(id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, last_ip TEXT NOT NULL);';
+/** 이슈와 연결한 작업. 프로젝트나 작업을 지우면 외래 키로 함께 지워지므로, 이슈를 모르는 이전 데몬이 지워도 남지 않는다. */
+const ISSUES = `CREATE TABLE IF NOT EXISTS issues(id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, body TEXT NOT NULL,
+  type TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS issues_project ON issues(project_id, id);
+CREATE TABLE IF NOT EXISTS issue_tasks(issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  PRIMARY KEY(issue_id, task_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS issue_tasks_task ON issue_tasks(task_id);`;
 const SCHEMA = `${CHARACTERS}
 ${BROWSERS}
 CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, instructions TEXT NOT NULL DEFAULT '', device_id TEXT NOT NULL,
@@ -107,6 +114,8 @@ export class Store {
     this.db.exec(`CREATE INDEX IF NOT EXISTS task_log_goal ON task_log(id) WHERE kind='goal'`);
     // 배정할 때마다 승인한 통합을 찾는다. 위와 같은 까닭으로 따로 둔다.
     this.db.exec(`CREATE INDEX IF NOT EXISTS task_log_worktree ON task_log(task_id) WHERE kind='worktree'`);
+    // 표를 더할 뿐이라 이전 데몬도 그대로 쓴다. 스키마 버전은 올리지 않는다.
+    this.tx(() => this.db.exec(ISSUES));
   }
 
   /** 이름순으로 보이던 연결 폴더에 그 차례를 적는다. 열 하나를 더할 뿐이라 이전 데몬도 그대로 읽고 쓰므로 스키마 버전은 올리지 않는다. */
