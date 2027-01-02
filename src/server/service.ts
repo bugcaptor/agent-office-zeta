@@ -125,8 +125,8 @@ ExecStart=${command.map((c, n) => (n ? q(c).replaceAll('$', '$$$$') : q(c))).joi
 Environment=${q(`PATH=${searchPath()}`)}
 Environment=${q(`AOZ_HOME=${dataDir()}`)}
 Restart=${onceRoot ? 'always' : 'on-failure'}
-RestartSec=${onceRoot ? 1 : 3}
-
+RestartSec=3
+${onceRoot ? 'TimeoutStopSec=20\n' : ''}
 [Install]
 WantedBy=default.target
 `,

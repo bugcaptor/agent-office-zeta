@@ -1,7 +1,9 @@
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { which } from '../cli/process.ts';
 
 /** Linux의 로그인 서비스. systemd는 서비스를 멈출 때 그 cgroup의 프로세스를 모두 끝낸다. 떨어진 자식도 마찬가지이므로,
  * 데몬을 멈추고 바꾸는 프로세스는 사용자 관리자가 만든 별도 scope에서 돌린다. 관리자 권한은 쓰지 않는다. */
@@ -28,10 +30,15 @@ export function serviceCgroup(text?: string): string | null {
   return at && !/^user@\d+\.service$/.test(at[2]) ? at[1] : null;
 }
 
-const SCOPE = ['--user', '--scope', '--quiet', '--collect'];
+/** 버전마다 아는 옵션이 다르고, 모르는 옵션이 있으면 systemd-run은 아무것도 실행하지 않는다.
+ * 254부터는 명령의 $를 바꿔 넣을 수 있어 끈다. 그전의 scope는 바꾸지 않는다.
+ * 로그아웃할 때 백업에서 되돌리는 중일 수 있으므로 끝낼 시간을 준다. */
+export const scopeArgs = (version: number, unit: string): string[] => ['--user', '--scope', '--quiet', ...(version >= 236 ? ['--collect'] : []), ...(version >= 254 ? ['--expand-environment=no'] : []),
+  '--property=TimeoutStopSec=60', `--unit=${unit}`];
+const scope = (kind: string): string[] => scopeArgs(Number(/^systemd (\d+)/.exec(ask('systemd-run', ['--version']).out)?.[1] ?? 0), `agent-office-zeta-${kind}-${randomBytes(8).toString('hex')}`);
 /** 데몬이 꺼져도 남을 프로세스의 명령. scope에서는 systemd-run이 같은 프로세스로 명령을 이어 실행하므로 pid와 IPC가 그대로다. */
 export const apart = (file: string, args: string[]): [file: string, args: string[]] =>
-  (serviceCgroup() ? ['systemd-run', [...SCOPE, '--description=Agent Office Zeta update', '--', file, ...args]] : [file, args]);
+  (serviceCgroup() ? ['systemd-run', [...scope('update'), '--description=Agent Office Zeta update', '--', file, ...args]] : [file, args]);
 
 /** 사용자 관리자를 쓸 수 없으면 그 까닭 */
 export function managerProblem(): string | null {
@@ -41,12 +48,12 @@ export function managerProblem(): string | null {
   return `이 계정의 systemd 사용자 관리자에 연결하지 못했습니다 (${r.why}). su나 sudo가 아니라 이 계정으로 직접 로그인한 터미널(SSH 포함)에서 실행하세요. WSL은 /etc/wsl.conf의 [boot]에 systemd=true가 필요하고, systemd 없이 도는 컨테이너에서는 aoz serve만 쓸 수 있습니다.`;
 }
 function scopeProblem(): string | null {
-  const r = ask('systemd-run', [...SCOPE, '--', 'cat', '/proc/self/cgroup']);
+  const r = ask('systemd-run', [...scope('check'), '--', 'cat', '/proc/self/cgroup']);
   if (r.ok && !serviceCgroup(r.out)) return null;
-  return `데몬과 따로 도는 업데이트 프로세스를 만들 수 없습니다 (systemd-run --user --scope: ${r.ok ? '서비스의 cgroup을 벗어나지 못함' : r.missing ? '명령이 없음' : r.why}). systemd 236 이상의 사용자 관리자가 필요합니다.`;
+  return `데몬과 따로 도는 업데이트 프로세스를 만들 수 없습니다 (systemd-run --user --scope: ${r.ok ? '서비스의 cgroup을 벗어나지 못함' : r.missing ? '명령이 없음' : r.why}). 이 계정의 사용자 버스가 켜져 있어야 합니다.`;
 }
 function show(unit: string): Record<string, string> | null {
-  const r = ask('systemctl', ['--user', 'show', unit, '--property=MainPID,Restart,DropInPaths']);
+  const r = ask('systemctl', ['--user', 'show', unit, '--property=MainPID,Restart,DropInPaths,ActiveState']);
   return r.ok ? Object.fromEntries(r.out.trim().split('\n').map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)])) : null;
 }
 
@@ -63,6 +70,7 @@ export function enrollProblem(file: string): string | null {
     try { text = readFileSync(extra, 'utf8'); } catch { /* 볼 수 없으면 아래에서 거부한다 */ text = 'Type='; }
     if (/^\s*(?:ExecStart|Restart|Type)\s*=/m.test(text)) return `서비스의 시작 방식을 바꾼 추가 설정이 있어 등록할 수 없습니다. ExecStart, Restart, Type 줄을 지운 뒤 다시 켜세요: ${extra}`;
   }
+  if (!npmScript() && !which('npm')) return 'npm을 찾지 못해 업데이트를 준비할 수 없습니다. Node.js와 함께 npm을 설치하고, npm이 되는 터미널에서 aoz install을 다시 실행하세요.';
   return scopeProblem();
 }
 /** 업데이트는 데몬이 스스로 끝난 뒤 서비스 관리자가 새 커밋을 켜 주어야 이어진다. */
@@ -73,6 +81,25 @@ export function updateProblem(): string | null {
   if (Number(unit?.MainPID) === process.pid && unit!.Restart !== 'always')
     return `systemd가 정상 종료한 데몬을 다시 켜지 않는 설정입니다 (${name}, Restart=${unit!.Restart}). 이 컴퓨터에서 aoz update once-install <등록 경로>로 서비스를 다시 등록하세요.`;
   return scopeProblem();
+}
+
+/** 그 데몬을 켠 사용자 서비스의 이름. 사용자 관리자의 서비스가 아니면 null */
+export function unitOf(pid: number): string | null {
+  if (!LINUX) return null;
+  try { const group = serviceCgroup(readFileSync(`/proc/${pid}/cgroup`, 'utf8')); return group?.includes('/user@') ? basename(group) : null; } catch { return null; }
+}
+/** 켜지지 않는 커밋이 재시작 한도를 채우면 systemd는 되돌린 커밋도 켜지 않는다. 포기한 서비스만 다시 켠다.
+ * 사람이 멈춘 서비스는 failed가 아니라 inactive이므로 건드리지 않는다. */
+export function revive(unit: string): boolean {
+  if (show(unit)?.ActiveState !== 'failed') return false;
+  ask('systemctl', ['--user', 'reset-failed', unit]);
+  return ask('systemctl', ['--user', '--no-block', 'start', unit]).ok;
+}
+
+/** 지금 도는 Node.js에 딸린 npm. mise, asdf 같은 도구의 npm은 사용자의 설정을 읽는 대리 명령이라, 설정을 가린 업데이트에서는 돌지 않는다. */
+export function npmScript(): string | null {
+  const file = join(dirname(dirname(process.execPath)), 'lib/node_modules/npm/bin/npm-cli.js');
+  return LINUX && existsSync(file) ? file : null;
 }
 
 /** 여러 배포판은 사용자마다 따로 둔 그룹에 쓰기를 열어 둔다(umask 002). 다른 계정이 들어올 수 없는 폴더 안에서는

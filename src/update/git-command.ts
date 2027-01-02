@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
+import { npmScript as besideNode } from './systemd.ts';
 
 // A transport/installer may start helpers. Its small IPC guardian survives an abrupt
 // parent exit just long enough to terminate the whole process group, even on macOS.
@@ -14,7 +15,8 @@ function npmScript(): string {
   if (!found) process.exit(1);
   return found;
 }
-const [file, given] = windows && program === 'npm' ? [process.execPath, [npmScript(), ...args]] : [program, args];
+const script = program !== 'npm' ? null : windows ? npmScript() : besideNode();
+const [file, given] = script ? [process.execPath, [script, ...args]] : [program, args];
 // Windows has no process groups, and a detached program would open a console window for each of its own helpers.
 const child = spawn(file, given, { detached: !windows, stdio: 'inherit', windowsHide: true });
 const stop = (): void => {

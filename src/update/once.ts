@@ -11,7 +11,7 @@ import { stageGitRelease, verifiedGitRelease, type GitRelease } from './git-rele
 import { GitRepository, resolveGitSource, type GitCandidate, type GitSource } from './git.ts';
 import { lockPort, owned, patient, portOK, privateDir, removeTree, unlockPort, wait, WINDOWS, windowsPrivate } from './platform.ts';
 import { bounded, compare, durable, stable } from './release.ts';
-import { apart, closeData, LINUX, managerEnv, serviceCgroup, updateProblem } from './systemd.ts';
+import { apart, closeData, LINUX, managerEnv, revive, serviceCgroup, unitOf, updateProblem } from './systemd.ts';
 
 export const ONCE_MARKER = '.aoz-once-v1';
 
@@ -96,13 +96,32 @@ function era(root: string, a: Attempt, kind: 'started' | 'drained'): number | nu
 }
 export function markOnceDrained(boot: OnceBoot, id: string): void { durable(join(work(boot.root, id), 'drained.json'), process.pid); }
 
+/** Whether no updater or recovery is alive. Either holds the guard for its whole life, and the system frees it when the process dies. */
+const updaterGone = (config: Config): Promise<boolean> => guard(config).then(unlockPort).then(() => true, () => false);
+/** Calls back once if the updater of this attempt died. It records its result before it lets go of the guard, so a journal that
+ * still has the attempt after the guard came free has lost its owner. Looks twice, seconds apart; only on Linux. */
+export function watchUpdater(root: string, config: Config, id: string, gone: () => void): () => void {
+  let seen = 0, stopped = !LINUX;
+  const look = async (): Promise<void> => {
+    if (stopped) return;
+    let lost = false;
+    try { lost = await updaterGone(config) && onceState(root).attempt?.id === id; } catch { /* look again */ }
+    if (stopped) return;
+    seen = lost ? seen + 1 : 0;
+    if (seen >= 2) { stopped = true; gone(); } else timer = setTimeout(look, 2000).unref();
+  };
+  let timer = setTimeout(look, 2000).unref();
+  return () => { stopped = true; clearTimeout(timer); };
+}
+
 /** systemd ends an update along with the login session or the machine, and a headless Linux box has nobody to run once-recover.
- * The updater holds the guard for as long as it lives, so a live one is never disturbed. False if the data could not be restored. */
+ * False if the data could not be restored. */
 async function resumeAfterCut(root: string, config: Config): Promise<boolean> {
   const { active, attempt } = onceState(root);
-  if (!active || !attempt || !await guard(config).then(unlockPort).then(() => true, () => false)) return true;
+  if (!active || !attempt || !await updaterGone(config)) return true;
   try { await recoverOnce(root); log('중단된 업데이트를 되돌렸습니다'); return true; }
-  catch (e) { log('중단된 업데이트를 되돌리지 못했습니다. once-recover를 직접 실행하세요:', errorText(e)); return false; }
+  // Someone else is recovering it right now. Look again on the next turn.
+  catch (e) { if (e instanceof HttpError) return true; log('중단된 업데이트를 되돌리지 못했습니다. once-recover를 직접 실행하세요:', errorText(e)); return false; }
 }
 
 /** Stable service entry, not a polling updater. The service manager only restarts this entry.
@@ -130,7 +149,8 @@ export async function onceServe(path: string): Promise<void> {
           try { const s = onceState(root); if (s.attempt?.id === trial.id && s.attempt.phase === 'trial') return; } catch { /* stay closed */ }
           process.exit(1);
         }, 150);
-        (globalThis as Record<symbol, OnceBoot>)[BOOT] = { root, config, release, trial: trial?.id ?? null, attach: () => { if (timer) clearInterval(timer); } };
+        const unwatch = trial && watchUpdater(root, config, trial.id, () => process.exit(1)); // the next start rolls it back
+        (globalThis as Record<symbol, OnceBoot>)[BOOT] = { root, config, release, trial: trial?.id ?? null, attach: () => { if (timer) clearInterval(timer); if (unwatch) unwatch(); } };
         process.env.AOZ_HOME = config.data;
         process.argv.splice(1, Infinity, entry, 'serve', '--port', String(config.port));
         lock.unref(); // lock belongs to this process until DB close and exit
@@ -193,10 +213,15 @@ async function undo(root: string, config: Config, why: string): Promise<void> {
   } else save(root, { ...s, attempt: null, result });
 }
 
-export async function recoverOnce(path: string): Promise<OnceView> {
-  const { root, config } = installation(path), lock = await guard(config);
+export async function recoverOnce(path: string, unstarted?: string): Promise<OnceView> {
+  const { root, config } = installation(path);
+  // On Linux the daemon also tries the guard for a moment to see whether the updater is alive.
+  let lock: Server | undefined;
+  for (let n = 0; !lock; n++) lock = await guard(config).catch(async (e) => { if (!LINUX || n >= 5) throw e; await wait(100); return undefined; });
   try {
-    const id = onceState(root).attempt?.id;
+    const now = onceState(root).attempt, id = now?.id;
+    // The daemon itself may only drop an attempt that has not touched the data, which it still has open.
+    if (unstarted && (id !== unstarted || (now!.phase !== 'preparing' && now!.phase !== 'draining'))) return onceInfo(root);
     await undo(root, config, '중단된 일회성 업데이트를 정리했습니다.');
     if (id) removeTree(work(root, id));
     return onceInfo(root);
@@ -214,6 +239,14 @@ export async function stopOnce(root: string, config: Config, unregister: () => v
   } finally { await unlockPort(lock); }
 }
 
+/** The service that runs the daemon being replaced, so that it can be started again after systemd gave up on it. */
+let unit: string | null = null, revived = 0, looked = 0;
+function keepServed(): void {
+  if (!unit || revived >= 3 || Date.now() - looked < 1000) return;
+  looked = Date.now();
+  if (revive(unit)) revived++;
+}
+
 async function trialHealth(root: string, config: Config, a: Attempt, signal?: AbortSignal): Promise<void> {
   const end = Date.now() + START_MS;
   const target = a.target!.tip;
@@ -221,6 +254,7 @@ async function trialHealth(root: string, config: Config, a: Attempt, signal?: Ab
     cancelled(signal);
     const pid = era(root, a, 'started'), h = pid ? await health(config) : null;
     if (pidOK(pid) && h?.pid === pid && h.sha === target.sha && h.version === target.version && h.trial === a.id && h.ready && h.held) return;
+    if (!pid) keepServed();
     if (pidOK(pid)) {
       const free = await lockPort(config.lease).catch(() => null);
       if (free) { await unlockPort(free); throw new Error('건강 확인 전에 시험 데몬이 종료되었습니다'); }
@@ -313,6 +347,7 @@ async function checkAdmitted(root: string, config: Config, signal: AbortSignal):
     if (h?.ready && !h.held && h.sha === active.tip.sha && h.version === active.tip.version) {
       try { if (h.pid === read<{ pid: number }>(join(config.data, 'daemon.json')).pid) return; } catch { /* restarting */ }
     }
+    keepServed();
     await wait(200);
   }
   // Never restore a snapshot after a durable promotion: the new daemon may already have served work.
@@ -349,6 +384,7 @@ export async function onceWorker(path: string, sha?: string): Promise<void> {
       throw new Error('가동 중인 일회성 업데이트 지원 데몬을 확인하지 못했습니다');
     if (!process.connected) throw new Error('예약 요청 데몬과 연결이 끊겼습니다');
     const a: Attempt = { id: nonce(), phase: 'preparing', target: null, sha: sha ?? null, oldPid: running.pid };
+    unit = unitOf(running.pid);
     mkdirSync(work(root, a.id), { mode: 0o700 });
     save(root, { ...s, attempt: a });
     accepted = true;

@@ -100,16 +100,61 @@ node $AOZ daemon update-status
 Linux는 `aoz install`이 만든 systemd 사용자 서비스(`~/.config/systemd/user/agent-office-zeta.service`)만 등록한다. 관리자 권한은 쓰지 않는다.
 
 - **새로 설치**: `install.sh`를 실행한 뒤 웹 설정이나 `aoz update register`로 등록한다.
-- **쓰던 설치**: 하던 일을 마치고 받은 폴더에서 `git pull`과 `sh install.sh`를 한 번 실행한 뒤 등록한다. 데이터, 포트, 기기 연결은 그대로다.
+- **쓰던 설치**: [아래](#쓰던-linux-설치에-처음-적용)의 순서를 한 번만 따른다.
 - **예전에 `once-init`으로 직접 등록한 설치**: 새 버전을 받은 폴더에서 `node bin/aoz.mjs update once-install "$ROOT"`로 서비스를 다시 등록한다. 직접 만든 다른 이름의 서비스가 있으면 먼저 끈다. 고정 시작 프로그램은 예전 것이 그대로 쓰이므로, 아래의 저절로 되돌리기까지 쓰려면 등록을 풀고 처음부터 다시 등록한다.
 - **처음부터 직접 등록**: `aoz uninstall`로 멈추고, 위의 Windows 절차와 같은 순서로 `once-init`과 `once-install`을 실행한다.
 
-systemd는 서비스를 멈출 때 그 cgroup의 프로세스를 모두 끝내고, 떨어져 나간 자식도 가리지 않는다. 그래서 등록과 업데이트를 맡는 프로세스는 `systemd-run --user --scope`로 데몬의 서비스와 다른 scope에서 돈다. 그 프로세스는 자기가 서비스의 cgroup 안에 있으면 아무것도 하지 않고 그만둔다. 등록한 서비스는 `Restart=always`로 바뀐다. 데몬이 업데이트하려고 스스로 끝나면 systemd가 새 커밋을 켜야 하기 때문이다.
+systemd는 서비스를 멈출 때 그 cgroup의 프로세스를 모두 끝내고, 떨어져 나간 자식도 가리지 않는다. 그래서 등록과 업데이트를 맡는 프로세스는 `systemd-run --user --scope`로 데몬의 서비스와 다른 scope에서 돈다. 그 프로세스는 자기가 서비스의 cgroup 안에 있으면 아무것도 하지 않고 그만둔다. 등록한 서비스는 `Restart=always`, `RestartSec=3`, `TimeoutStopSec=20`으로 바뀌고 재시작 횟수에 한도를 두지 않는다. `on-failure`로는 데몬이 업데이트하려고 정상 종료한 뒤 새 커밋이 켜지지 않는다. 추가 설정으로 한도를 둔 서비스에서 켜지지 않는 커밋이 한도를 채우면, 업데이트 프로세스가 되돌린 뒤 `reset-failed`와 `start`로 다시 켠다. 사람이 멈춘 서비스는 켜지 않는다.
 
-- **끊겼을 때**: 로그아웃, 재부팅, 정전으로 업데이트와 데몬이 함께 끊기면 다음에 켜질 때 저절로 되돌린다. 백업한 뒤였으면 데이터도 백업으로 되돌린다. 업데이트를 다시 시도하지는 않는다. 업데이트 프로세스만 죽고 데몬은 살아 있으면 `systemctl --user restart agent-office-zeta`나 `once-recover`로 정리한다. 되돌리지 못하면 멈춰서 기다리며 까닭을 로그에 남긴다.
+등록하거나 업데이트하기 전에 사용자 버스와 `systemd-run`을 실제로 불러 보고, 안 되면 데몬을 멈추지 않고 까닭을 알린다. systemd 버전이 아는 옵션만 쓰며, 명령의 `$`를 바꿔 넣는 버전(254부터)에서는 그 기능을 끈다.
+
+- **끊겼을 때**: 로그아웃, 재부팅, 정전으로 업데이트와 데몬이 함께 끊기면 그때 또는 다음에 켜질 때 저절로 되돌린다. 업데이트 프로세스만 죽었으면 살아 있는 데몬이 몇 초 안에 알아챈다. 아직 데몬을 멈추기 전이었으면 미뤄 둔 일을 이어서 하고, 새 커밋을 시험하던 중이었으면 시험 데몬이 스스로 끝나고 다시 켜질 때 백업으로 되돌린다. 업데이트를 다시 시도하지는 않는다.
+- **한 번만 되돌리기**: 업데이트와 복구는 같은 잠금을 끝까지 잡고, 죽으면 운영체제가 푼다. 잠금이 풀렸는데 끝내지 못한 기록이 남았을 때만 주인이 죽은 것으로 본다. `once-recover`를 함께 실행해도 한쪽만 되돌린다. 되돌리지 못하면 멈춰서 기다리며 까닭을 로그에 남긴다.
 - **등록하다 끊겼을 때**: 다음에 로그인하거나 재부팅하면 저절로 되돌리거나 남은 일을 마친다. 바로 하려면 `systemctl --user start agent-office-zeta`를 실행한다.
 - **로그아웃**: linger를 켜지 않으면 로그아웃할 때 데몬과 업데이트가 함께 꺼진다. 허브에서 업데이트할 서버는 `loginctl enable-linger`를 해 둔다.
 - **그룹 쓰기**: umask가 002인 배포판에서는 데이터 폴더 안에 그룹이 쓸 수 있는 파일이 생긴다. 데이터 폴더 자체가 다른 계정에 닫혀 있으면(기본 0700) 백업하기 전에 그 안의 그룹·다른 계정 쓰기 권한을 닫는다. 데이터 폴더나 그 바로 위 폴더에 다른 계정이 쓸 수 있으면 등록하지 않는다.
+
+### 쓰던 Linux 설치에 처음 적용
+
+이전 버전의 데몬은 등록을 받지 못하므로 새 코드로 한 번 바꿔 켜야 한다. 이때 한 번은 데몬이 꺼지므로 그 기기에 도는 작업과 대화가 없을 때 한다. 다른 허브에 연결된 기기면 **허브를 먼저 업데이트**한다.
+
+1. 그 계정으로 직접 로그인한 터미널(SSH 포함)에서 확인한다. Node.js를 mise나 nvm으로 깔았으면 그 `node`와 `npm`이 잡히는 셸이어야 한다.
+
+   ```sh
+   systemctl --user is-active agent-office-zeta    # active
+   loginctl show-user "$USER" -p Linger            # 서버면 yes. 아니면 loginctl enable-linger
+   node --version; npm --version
+   ```
+
+2. 데이터를 따로 보관한다. 처음 바꾸는 이 단계는 업데이트 기능의 자동 백업 밖에 있다. 멈춘 뒤에 복사해야 온전하다.
+
+   ```sh
+   systemctl --user stop agent-office-zeta
+   cp -a ~/.agent-office-zeta ~/.agent-office-zeta-before-update
+   cp -a ~/.config/systemd/user/agent-office-zeta.service ~/agent-office-zeta.service.before
+   ```
+
+3. 받은 폴더에서 새 코드로 바꿔 켠다. 기본 포트(7790)가 아니면 `--port`를 붙인다. 데이터, 기기 연결, 대기 중인 일은 그대로다.
+
+   ```sh
+   cd ~/agent-office-zeta
+   git rev-parse HEAD                  # 되돌릴 때 쓸 커밋
+   git pull --ff-only && sh install.sh --no-open
+   ```
+
+4. 등록한다. 여기서부터는 실패하면 데이터와 이전 서비스로 저절로 돌아온다.
+
+   ```sh
+   aoz update register                       # 저장소, 브랜치, 커밋을 확인
+   aoz update register --commit <전체 SHA>
+   aoz daemon update-status                  # phase가 updated이고 currentSha가 그 커밋
+   ```
+
+5. 허브에서 `daemon update-status`로 그 기기가 보이는지 확인한다. 보관한 사본에는 대화가 들어 있으니 확인한 뒤 지운다.
+
+3번에서 켜지지 않으면 `journalctl --user -u agent-office-zeta`로 까닭을 본 뒤 `git checkout <이전 커밋>`, `sh install.sh --no-open`으로 돌아간다. 새 데몬이 이미 데이터를 연 뒤라 이전 코드가 켜지지 않으면, 멈추고 2번의 사본을 되돌린다.
+
+서비스는 `aoz install`을 실행한 Node.js의 경로를 기억한다. mise나 nvm에서 그 버전을 지우면 데몬이 켜지지 않는다. 새 버전으로 옮길 때는 지우기 전에, 새 `node`가 잡히는 셸에서 `aoz update once-install <ROOT>`를 실행한다. 업데이트에 쓰는 npm은 그 Node.js에 딸린 것을 먼저 쓰므로 mise의 대리 명령(shim)이 PATH에 있어도 된다.
 
 등록할 수 없는 환경이면 까닭을 화면과 명령에서 알려 준다.
 
@@ -120,7 +165,8 @@ systemd는 서비스를 멈출 때 그 cgroup의 프로세스를 모두 끝내�
 | `su`나 `sudo`로 바꾼 계정 | 그 계정으로 직접 로그인한 터미널(SSH 포함)에서 실행한다 |
 | root, 시스템 서비스(`/etc/systemd/system`), 터미널에서 켠 `aoz serve` | 끄고, 일반 사용자로 `aoz install`을 실행한 뒤 등록한다 |
 | 추가 설정(`systemctl --user edit`)으로 ExecStart, Restart, Type을 바꾼 서비스 | 그 줄을 지우고 다시 켠 뒤 등록한다 |
-| systemd 236보다 낮은 버전 | 지원하지 않는다. 시험한 버전은 249, 252, 255, 261이다 |
+| 오래된 systemd | 등록할 때 실제로 되는지 확인한다. 시험한 버전은 249, 255, 263이다 |
+| npm이 없는 Node.js | npm을 함께 설치하고 `aoz install`을 다시 실행한다 |
 
 ## 이후 일회성 요청·확인
 

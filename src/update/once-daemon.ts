@@ -1,5 +1,5 @@
 import { HttpError, log, VERSION } from '../util.ts';
-import { onceState, onceView, scheduleOnce, type OnceBoot, type OnceView } from './once.ts';
+import { onceState, onceView, recoverOnce, scheduleOnce, watchUpdater, type OnceBoot, type OnceView } from './once.ts';
 
 interface Hooks {
   blocker(): string | null;
@@ -21,6 +21,7 @@ export class OnceDaemon {
   private trial: string | null;
   private timer: NodeJS.Timeout | undefined;
   private scheduling = false;
+  private owner: { id: string; stop: () => void } | undefined;
   private current: OnceView;
 
   private readonly boot: OnceBoot;
@@ -42,7 +43,19 @@ export class OnceDaemon {
   startupReady(): void { this.ready = true; this.observe(); }
   stop(): void { this.unwatch(); this.held = true; this.ready = false; }
   private watch(): void { this.timer ??= setInterval(() => this.observe(), 150); }
-  private unwatch(): void { clearInterval(this.timer); this.timer = undefined; }
+  private unwatch(): void { clearInterval(this.timer); this.timer = undefined; this.owner?.stop(); this.owner = undefined; }
+  /** An updater that was killed leaves a trial that nobody will judge, or a daemon that refuses new work for good. */
+  private guardOwner(id: string): void {
+    if (this.owner?.id === id) return;
+    this.owner?.stop();
+    const { root, config } = this.boot;
+    this.owner = { id, stop: watchUpdater(root, config, id, () => {
+      log('업데이트 프로세스가 도중에 끝나 이전 상태로 되돌립니다');
+      // A trial has the data open. It leaves, and the next start restores the backup before running anything.
+      if (this.trial) { this.stop(); this.hooks.close(); }
+      else recoverOnce(root, id).catch((e) => { log('중단된 업데이트를 정리하지 못했습니다:', e); if (this.owner?.id === id) this.owner = undefined; });
+    }) };
+  }
 
   async schedule(sha?: unknown): Promise<OnceView> {
     if (!this.ready || this.held || this.draining || this.scheduling) throw new HttpError(409, '데몬이 시작 중이거나 일회성 업데이트가 이미 진행 중입니다');
@@ -63,6 +76,7 @@ export class OnceDaemon {
       const s = onceState(this.boot.root), a = s.attempt, phase = this.current.phase;
       this.current = onceView(s);
       if (this.current.phase !== phase && !this.held) this.hooks.changed();
+      if (a && (this.trial || a.oldPid === process.pid)) this.guardOwner(a.id);
       if (this.trial && a?.id === this.trial && a.phase === 'trial') return;
       if (this.trial ? a || s.active?.tip.sha !== this.boot.release.tip.sha : s.active?.tip.sha !== this.boot.release.tip.sha) {
         this.stop(); this.hooks.close(); return;

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { serviceCgroup } from '../src/update/systemd.ts';
+import { scopeArgs, serviceCgroup } from '../src/update/systemd.ts';
 import { service } from '../src/server/service.ts';
 import { eventually, fixture, freePort, project, root, type Daemon } from './fixture.ts';
 
@@ -25,7 +25,14 @@ test('Linux 서비스 파일: 등록한 데몬은 스스로 끝나도 늘 다시
   assert.doesNotMatch(plain, /StartLimit/);
   assert.match(once, /"update" "once-serve" "\/r\/once"$/m);
   assert.match(once, /^StartLimitIntervalSec=0\n\n\[Service\]$/m);
-  assert.match(once, /^Restart=always\nRestartSec=1$/m);
+  assert.match(once, /^Restart=always\nRestartSec=3\nTimeoutStopSec=20$/m);
+});
+
+test('systemd-run에는 그 버전이 아는 옵션만 준다', () => {
+  const at = (v: number) => scopeArgs(v, 'aoz-x').filter((a) => /collect|expand/.test(a));
+  assert.deepEqual([at(0), at(235), at(236), at(253)], [[], [], ['--collect'], ['--collect']]);
+  for (const v of [254, 262]) assert.deepEqual(at(v), ['--collect', '--expand-environment=no']);
+  assert.deepEqual(scopeArgs(249, 'aoz-x').slice(-2), ['--property=TimeoutStopSec=60', '--unit=aoz-x']);
 });
 
 /** 진짜 systemd 사용자 관리자에서 등록부터 해제까지 지난다. 이 계정의 agent-office-zeta 서비스를 만들고 지우므로,
@@ -37,6 +44,7 @@ const CODE = ['bin', 'src', 'web', 'package.json', 'package-lock.json'];
 test('Linux: systemd 서비스로 켠 데몬을 등록하고, 업데이트하고, 실패와 끊김에서 되돌린다', { timeout: 900_000, skip }, async (t) => {
   const f = fixture(t), ctl = (...args: string[]) => spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8' });
   rmSync(join(f.bin, 'git')); // 로컬 저장소에서 가져올 수 있어야 한다
+  f.shim('npm'); // mise의 대리 명령처럼 PATH의 npm은 돌지 않는다. Node.js에 딸린 것을 써야 한다.
   // 서비스의 환경에는 시험의 변수가 없다.
   const claude = join(f.bin, 'claude');
   writeFileSync(claude, readFileSync(claude, 'utf8').replace('\n', `\nexport AOZ_FIXTURE_GATES='${f.gates}'\n`), { mode: 0o700 });
@@ -132,6 +140,8 @@ test('Linux: systemd 서비스로 켠 데몬을 등록하고, 업데이트하고
   const worker = Number(execFileSync('pgrep', ['-f', 'once-worker'], { encoding: 'utf8' }).trim().split('\n')[0]), group = readFileSync(`/proc/${worker}/cgroup`, 'utf8');
   assert.match(group, /\.scope$/m);
   assert.equal(serviceCgroup(group), null);
+  assert.match(group, /agent-office-zeta-update-[0-9a-f]{16}\.scope/);
+  assert.match(ctl('show', /([^/\n]+\.scope)/.exec(group)![1], '-p', 'TimeoutStopUSec').stdout, /=1min$/m);
   const queued = await start('after');
   assert.equal(await status(running), 'running');
   assert.equal(await status(queued), 'queued');
@@ -151,15 +161,14 @@ test('Linux: systemd 서비스로 켠 데몬을 등록하고, 업데이트하고
   await serving(third);
   assert.deepEqual(await names(), ['리눅스']);
 
-  // 업데이트 프로세스가 죽으면 기다리다가, 복구 명령 뒤에 이어서 일한다.
+  // 데몬을 멈추기 전에 업데이트 프로세스만 죽으면, 데몬이 알아채고 미뤄 둔 일을 저절로 잇는다.
   writeFileSync(source, good);
-  const fourth = push('다시 고친 커밋'), cut = await update(fourth);
+  const fourth = push('다시 고친 커밋'), pid = main(), cut = await update(fourth);
   execFileSync('pkill', ['-KILL', '-f', 'once-worker']);
-  assert.equal(info().id, cut.id);
   const waiting = await start('after');
   assert.equal(await status(waiting), 'queued');
-  assert.equal(JSON.parse(ok(aoz('update', 'once-recover', once))).phase, 'error');
-  await eventually(async () => await status(waiting) === 'done', '복구한 뒤 이어서 일함', 30_000);
+  await eventually(async () => await status(waiting) === 'done', '저절로 이어서 일함', 30_000);
+  assert.deepEqual([info().id, info().phase, main()], [cut.id, 'error', pid]);
 
   // 로그아웃이나 정전으로 업데이트와 데몬이 함께 끊겼으면, 다시 켜질 때 저절로 되돌린다. 백업한 뒤였으면 데이터까지 되돌린다.
   const halted = await update(fourth);
@@ -169,12 +178,22 @@ test('Linux: systemd 서비스로 켠 데몬을 등록하고, 업데이트하고
   assert.deepEqual([info().id, info().phase], [halted.id, 'error']);
   writeFileSync(source, `await new Promise((ok) => setTimeout(ok, 600_000));\n${good}`);
   const stuck = await update(push('켜지다 멈춘 커밋'));
-  await eventually(() => info().phase === 'trial' && existsSync(join(once, 'work', stuck.id, 'started.json')), '시험 데몬이 뜸', 90_000);
-  execFileSync('pkill', ['-KILL', '-f', 'once-worker']);
-  ctl('restart', 'agent-office-zeta');
+  const trying = (at: string) => eventually(() => info().phase === 'trial' && existsSync(join(once, 'work', at, 'started.json')), '시험 데몬이 뜸', 90_000);
+  const killUpdater = () => execFileSync('pkill', ['-KILL', '-f', 'once-worker']);
+  await trying(stuck.id);
+  killUpdater(); // 시험 데몬은 살아 있다. 스스로 끝나고 systemd가 다시 켤 때 되돌린다.
   await serving(third);
   assert.deepEqual([info().id, info().phase], [stuck.id, 'rolled-back']);
   assert.deepEqual(await names(), ['리눅스']);
+  // 여러 곳에서 한꺼번에 되돌려도 한 번만 되돌리고 데이터는 온전하다.
+  const crowd = await update(push('여럿이 되돌릴 커밋'));
+  await trying(crowd.id);
+  killUpdater();
+  const entry = join(setup, 'bin/aoz.mjs'), many = Array.from({ length: 4 }, () => new Promise<void>((done) => spawn(process.execPath, [entry, 'update', 'once-recover', once], { env, stdio: 'ignore' }).once('exit', () => done())));
+  ctl('restart', 'agent-office-zeta');
+  await Promise.all(many);
+  await serving(third);
+  assert.deepEqual([info().id, info().phase, await names()], [crowd.id, 'rolled-back', ['리눅스']]);
   // 시험 데몬이 뜨기 직전에 끊겼으면 확인할 사람이 없는 시험 데몬을 켜지 않는다.
   const early = await update(push('또 멈춘 커밋'));
   for (const end = Date.now() + 90_000; JSON.parse(readFileSync(join(once, 'state.json'), 'utf8')).attempt?.phase !== 'trial';) assert.ok(Date.now() < end, '시험 단계');
@@ -185,7 +204,20 @@ test('Linux: systemd 서비스로 켠 데몬을 등록하고, 업데이트하고
   await serving(third);
   assert.deepEqual([info().id, info().phase], [early.id, 'rolled-back']);
   writeFileSync(source, good);
-  const fifth = push('또 고친 커밋');
+
+  // 재시작 한도가 있는 서비스는 시험 데몬이 죽으면 systemd가 포기한다. 되돌린 커밋을 업데이트 프로세스가 다시 켠다.
+  const unit = readFileSync(unitFile, 'utf8');
+  writeFileSync(unitFile, unit.replace('StartLimitIntervalSec=0', 'StartLimitIntervalSec=900\nStartLimitBurst=1'));
+  ctl('daemon-reload'); ctl('restart', 'agent-office-zeta');
+  await serving(third);
+  writeFileSync(source, `${good}\nthrow new Error('켜지지 않는 커밋');\n`);
+  const limited = await settled((await update(push('한도를 채우는 커밋'))).id);
+  assert.equal(limited.phase, 'rolled-back', JSON.stringify(limited));
+  await serving(third);
+  writeFileSync(unitFile, unit);
+  ctl('daemon-reload');
+  writeFileSync(source, good);
+  const sixth = push('한도 뒤의 커밋');
 
   // 데몬이 죽어도 systemd가 다시 켜고, 다음 업데이트가 된다.
   const died = main();
@@ -196,8 +228,8 @@ test('Linux: systemd 서비스로 켠 데몬을 등록하고, 업데이트하고
   // 스스로 끝난 데몬을 다시 켜지 않는 서비스면 멈추기 전에 거부하고, once-install로 고친다.
   writeFileSync(unitFile, readFileSync(unitFile, 'utf8').replace('Restart=always', 'Restart=on-failure'));
   ctl('daemon-reload');
-  assert.match((await update(fifth, 409)).error, /once-install/);
-  assert.deepEqual([info().id, info().phase], [early.id, 'rolled-back']);
+  assert.match((await update(sixth, 409)).error, /once-install/);
+  assert.deepEqual([info().id, info().phase], [limited.id, 'rolled-back']);
   ok(aoz('update', 'once-install', once));
   await serving(third);
 
@@ -206,10 +238,10 @@ test('Linux: systemd 서비스로 켠 데몬을 등록하고, 업데이트하고
   await api('POST', '/link', { url: hub.origin, code });
   const self = (await api('GET', '/state')).devices[0].id, ask = (op: string, more = {}) => hub.api('POST', '/control', { op, params: { device: self, ...more } });
   await eventually(async () => (await ask('daemon update-status')).currentSha === third, '허브에 연결', 30_000);
-  const last = await settled((await ask('daemon update', { sha: fifth })).id);
+  const last = await settled((await ask('daemon update', { sha: sixth })).id);
   assert.equal(last.phase, 'updated', JSON.stringify(last));
-  await serving(fifth);
-  await eventually(async () => { const s = await ask('daemon update-status'); return s.online && s.phase === 'updated' && s.currentSha === fifth; }, '허브가 결과를 봄', 30_000);
+  await serving(sixth);
+  await eventually(async () => { const s = await ask('daemon update-status'); return s.online && s.phase === 'updated' && s.currentSha === sixth; }, '허브가 결과를 봄', 30_000);
   assert.deepEqual(await names(), ['리눅스']);
 
   ok(aoz('update', 'once-uninstall', once));
