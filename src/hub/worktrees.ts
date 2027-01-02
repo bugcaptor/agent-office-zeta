@@ -34,8 +34,8 @@ function resourceOverlap(aDevice: string, a: Claim, bDevice: string, b: Claim) {
     (!a.workspace && !a.repo) || (!b.workspace && !b.repo);
 }
 
-/** 공용 타입이 합쳐지기 전에도 읽는다. 이 값을 알리지 않는 기기는 원본 작업과 Worktree를 함께 잠근다. */
-const parallel = (d: DeviceView | null) => (d as { worktreeParallel?: unknown } | null)?.worktreeParallel === 1;
+/** 이 값을 알리지 않는 기기는 원본 작업과 Worktree를 함께 잠근다. 모르는 값도 지원하지 않는 것으로 본다. */
+const parallel = (d: DeviceView | null) => d?.worktreeParallel === 1;
 /** 같은 원본 체크아웃인 것을 확인했고, 적어 둔 수정 범위가 겹치지 않는 원본 작업과 Worktree 작업인지 */
 function apart(main: Pick<WorktreePlan, 'workspace' | 'paths'>, tree: { workspace?: Workspace; spec: WorktreeSpec }): boolean {
   const a = main.workspace, b = tree.workspace;
@@ -121,7 +121,9 @@ export class Worktrees {
     const { branch, path, base, baseBranch, head, changedPaths } = r.result ?? {};
     return { status, reason: reason ?? r.result?.reason, paths, dependsOn, requested, branch, path, base, baseBranch, head, changedPaths, integratedHead: r.integratedHead,
       integration: r.approval && { state: r.status === 'integrating' ? 'running' : 'waiting', head: r.approval.head, approvedBy: r.approval.actor, approvedAt: r.approval.at, reason: r.reason },
-      repo: r.spec?.repo, retainedScratch: r.result?.retainedScratch, canIntegrate: this.integrable(this.store.task(id), r) };
+      repo: r.spec?.repo, retainedScratch: r.result?.retainedScratch,
+      /** 승인이 있어야 통합한다. 이미 승인했으면 다시 승인할 것이 없다 */
+      canIntegrate: !r.approval && this.integrable(this.store.task(id), r) };
   }
   /** 기기가 커밋과 깨끗한 상태를 확인했으면 합칠 수 있다. 작업자의 말로 막지 않는다. */
   private integrable(t: Task | null, r: Record | null): boolean {
@@ -160,15 +162,22 @@ export class Worktrees {
   private target(t: Place, r: Record): Claim {
     return { repo: r.spec?.repo, workspace: r.workspace, folderPath: this.devices.get(t.device_id)?.folders.find((f) => f.id === t.folder_id)?.path };
   }
-  private integrations(): Pending[] { return this.pending().filter((i) => i.record.status === 'integrating'); }
+  private integrations(list = this.pending()): Pending[] { return list.filter((i) => i.record.status === 'integrating'); }
   /** 저장소가 비기를 기다리는 승인. 기기나 프로젝트 때문에 시작할 수 없는 것은 다른 일을 막지 않는다. */
-  private approvals(): Pending[] { return this.pending().filter((i) => i.record.status === 'waiting' && !this.hold(this.store.task(i.id)!, true)); }
+  private approvals(list = this.pending()): Pending[] { return list.filter((i) => i.record.status === 'waiting' && !this.hold(this.store.task(i.id)!, true)); }
   private overlaps(t: Place, p: Claim, q: Place, other: Claim) { return this.sameFolder(t, q) || resourceOverlap(t.device_id, p, q.device_id, other); }
   private runOverlaps(row: RunRow, i: Place, target: Claim) {
     const q = row.task_id === null ? null : this.store.task(row.task_id);
     return (!!q && this.sameFolder(i, q)) || resourceOverlap(i.device_id, target, row.device_id, row.meta);
   }
   private active(): RunRow[] { return this.store.all(`SELECT * FROM runs WHERE kind='task' AND status='running'`); }
+  /** 조회 결과나 추가 지시를 받아 이어질 원본 작업의 마지막 실행. 도는 중은 아니어도 고치던 원본이 남아 있다. 사람이 보류하거나 보관한 것은 뺀다. */
+  private unfinished(): RunRow[] {
+    // CROSS JOIN으로 차례를 정한다. 몇 안 되는 대기 작업에서 시작해야 긴 작업 기록을 훑지 않는다.
+    return this.store.all<RunRow>(`SELECT r.* FROM tasks t JOIN projects p ON p.id=t.project_id AND p.archived=0 CROSS JOIN task_log l ON l.task_id=t.id AND l.kind='queue-state'
+      CROSS JOIN runs r ON r.id=CASE WHEN json_valid(l.body) AND json_extract(l.body,'$.held') IS NULL THEN coalesce(json_extract(l.body,'$.hostRun'),json_extract(l.body,'$.continues')) END
+      WHERE t.status IN ('blocked','queued') AND r.status<>'running'`).filter((row) => !row.meta.worktree);
+  }
   private sameFolder(t: Place, q: Place) { return t.device_id === q.device_id && t.folder_id === q.folder_id; }
   plan(t: Task, device: DeviceView | null): WorktreePlan {
     const f = device?.folders.find((x) => x.id === t.folder_id), folderPath = f?.path;
@@ -233,9 +242,12 @@ export class Worktrees {
       }
       return BUSY;
     }
-    if (this.integrations().some((i) => this.overlaps(t, p, i, i))) return 'Git 통합 완료 대기';
+    const pending = this.pending();
+    if (this.integrations(pending).some((i) => this.overlaps(t, p, i, i))) return 'Git 통합 완료 대기';
     // 승인한 통합보다 늦게 온 작업이 계속 앞서면 통합이 끝내 시작하지 못한다. 이미 도는 원본 작업을 기다리는 동안에는 Worktree만 더 시작한다.
-    const first = this.approvals().filter((i) => i.id !== t.id && this.overlaps(t, p, i, i)).find((i) => !p.spec || !active.some((row) => !row.meta.worktree && this.runOverlaps(row, i, i)));
+    // 이어질 원본 작업을 기다리는 통합은 아무것도 막지 않는다. 그 작업이 먼저 이어져야 통합할 수 있다.
+    const waiting = this.approvals(pending).filter((i) => i.id !== t.id && this.overlaps(t, p, i, i)), unfinished = waiting.length ? this.unfinished() : [];
+    const first = waiting.find((i) => !unfinished.some((row) => this.runOverlaps(row, i, i)) && (!p.spec || !active.some((row) => !row.meta.worktree && this.runOverlaps(row, i, i))));
     if (first) return `먼저 승인한 ${taskNumber(first.id)}의 Git 통합 완료 대기`;
     return;
   }
@@ -298,11 +310,11 @@ export class Worktrees {
   /** 이 통합이 기다려야 하는 까닭. 원본과 저장소를 함께 쓰는 실행, 진행 중인 통합, 먼저 승인한 통합이 끝나야 한다. */
   private occupied(t: Task, r: Record): string | undefined {
     const target = this.target(t, r), order = r.approval?.order ?? Infinity;
-    const runs = this.active().filter((row) => this.runOverlaps(row, t, target));
+    const runs = [...this.active(), ...this.unfinished()].filter((row) => this.runOverlaps(row, t, target));
     if (runs.length) return `${runs.map((row) => `${row.meta.worktree ? 'Worktree' : '원본'} 작업 ${taskNumber(row.task_id!)}`).join(', ')} 완료 대기`;
     const other = (i: Pending) => i.id !== t.id && this.overlaps(t, target, i, i);
     // 이미 시작한 통합의 결과 확인은 그 결과를 기다리는 승인보다 먼저다.
-    const before = this.integrations().find(other) ?? (r.status === 'integrating' ? undefined : this.approvals().find((i) => other(i) && i.record.approval!.order < order));
+    const pending = this.pending(), before = this.integrations(pending).find(other) ?? (r.status === 'integrating' ? undefined : this.approvals(pending).find((i) => other(i) && i.record.approval!.order < order));
     if (before) return `먼저 승인한 ${taskNumber(before.id)}의 Git 통합 완료 대기`;
   }
   private waitFor(id: number, r: Record, approval: Approval, why: string): boolean {
@@ -376,9 +388,10 @@ export class Worktrees {
       // The device joins or replays the same approval, so an unanswered call is safe to repeat.
       const again = code === 503 || code === 504;
       if (again) this.retry.set(t.id, Date.now() + RETRY_MS);
-      this.save(t.id, { ...done, ...(again ? { approval } : {}), status, retryIntegration: status === 'failed', reason: status === 'failed' ? errorText(e)
-        : `기기의 통합 결과 확인 필요: ${errorText(e)}. ${again ? '연결되면 같은 승인으로 저절로 확인합니다.' : '다시 통합을 요청해 상태를 확인하세요.'}` });
-      throw e;
+      const reason = status === 'failed' ? errorText(e)
+        : `기기의 통합 결과 확인 필요: ${errorText(e)}. ${again ? '연결되면 같은 승인으로 저절로 확인합니다. 다시 승인하지 않아도 됩니다.' : '다시 통합을 요청해 상태를 확인하세요.'}`;
+      this.save(t.id, { ...done, ...(again ? { approval } : {}), status, retryIntegration: status === 'failed', reason });
+      throw again ? new HttpError(code, reason) : e;
     } finally { this.merging.delete(t.id); this.reset(t.device_id); changed(); this.wake(); }
     return this.view(t.id);
   }

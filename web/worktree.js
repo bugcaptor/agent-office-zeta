@@ -1,4 +1,4 @@
-import { api, Confirm, Field, html, useBusy, useData, useState } from '/lib.js';
+import { api, Confirm, Field, html, useBusy, useData, useState, when } from '/lib.js';
 import { taskNumber } from '/task-number.js';
 
 const STATUS = {
@@ -6,9 +6,12 @@ const STATUS = {
   ready: '통합 준비됨', dirty: '커밋되지 않은 변경 있음', failed: '실패', stopped: '중단',
   integrating: '통합 중', conflict: '통합 충돌', integrated: '통합됨',
 };
-export const worktreeStatus = (w) => !w.requested && w.status === 'serial' ? '조건 충족' : STATUS[w.status] ?? w.status;
+// 승인 없이 통합 중으로 남은 것은 기기가 결과를 정하지 못한 통합이다.
+export const worktreeStatus = (w) => w.integration?.state === 'waiting' ? '승인됨, 통합 대기' : w.status === 'integrating' && !w.integration ? '통합 결과 확인 필요' :
+  !w.requested && w.status === 'serial' ? '조건 충족' : STATUS[w.status] ?? w.status;
 export const worktreeLabel = (w) => w.requested ? 'Git worktree' : '선행 작업';
 const onOff = (value) => value ? '켜짐' : '꺼짐';
+const approver = (by) => by === 'browser' ? '웹 사용자' : by === 'cli' ? 'CLI' : '프로젝트 총괄';
 const source = (value) => value === 'project' ? '프로젝트 설정' : '전역 설정';
 
 export function WorktreePolicy({ pid }) {
@@ -27,7 +30,7 @@ export function WorktreePolicy({ pid }) {
     setEdits({});
   }, '정책을 저장했습니다');
   return wrap(html`
-    <p class="dim">독립 작업을 요청하면 조건을 만족할 때만 별도 Git worktree에서 실행합니다. 끝난 작업은 총괄이 확인하고 원래 브랜치에 통합합니다.</p>
+    <p class="dim">독립 작업을 요청하면 조건을 만족할 때만 별도 Git worktree에서 실행합니다. 끝난 작업은 총괄이 확인하고 원래 브랜치에 통합합니다. 원본에서 하는 작업과 함께 실행하며, 원본을 쓰는 중에 승인한 통합은 끝난 뒤 저절로 시작합니다.</p>
     <div class="two">
       <${Field} label="worktree 사용"><select disabled=${busy} value=${form.enabled === null ? 'inherit' : form.enabled ? 'on' : 'off'} onChange=${(e) => change('enabled', e.target.value === 'inherit' ? null : e.target.value === 'on')}>
         ${pid && html`<option value="inherit">전역 설정 따르기 (${onOff(data.global.enabled)})</option>`}
@@ -44,14 +47,17 @@ export function WorktreePolicy({ pid }) {
 
 export function TaskWorktree({ id, worktree: w, reload }) {
   const [busy, run] = useBusy();
-  const integrate = async () => { await run(() => api('POST', `/tasks/${id}/integrate`, { head: w.head })); await reload(); };
+  const post = (body) => async () => { await run(() => api('POST', `/tasks/${id}/integrate`, body)); await reload(); };
+  const approved = w.integration, waiting = approved?.state === 'waiting';
   const facts = [
     ['저장소', w.repo], ['worktree 경로', w.path], ['작업 브랜치', w.branch], ['기준 브랜치', w.baseBranch], ['기준 커밋', w.base],
-    ['확인한 커밋', w.head], ['통합 커밋', w.integratedHead !== w.head ? w.integratedHead : null], ['바뀐 경로', w.changedPaths?.join(', ')], ['작업 범위', w.paths?.join(', ')], ['선행 작업', w.dependsOn?.map(taskNumber).join(', ')],
+    ['확인한 커밋', w.head], ['승인한 커밋', approved?.head], ['통합 커밋', w.integratedHead !== w.head ? w.integratedHead : null], ['바뀐 경로', w.changedPaths?.join(', ')], ['작업 범위', w.paths?.join(', ')], ['선행 작업', w.dependsOn?.map(taskNumber).join(', ')],
   ].filter(([, value]) => value);
   return html`<section class="stack" data-row="worktree"><h3>${worktreeLabel(w)} · ${worktreeStatus(w)}</h3>
     ${w.reason && html`<p class="dim">${w.reason}</p>`}
     ${facts.length > 0 && html`<dl class="facts">${facts.map(([label, value]) => html`<dt>${label}</dt><dd><code>${value}</code></dd>`)}</dl>`}
-    ${w.canIntegrate && html`<div class="buttons"><${Confirm} key=${w.head} type="button" disabled=${busy} label="원래 브랜치에 통합" again="통합 확인" onConfirm=${integrate} /></div>`}
+    ${approved && html`<p class="dim">승인: ${approver(approved.approvedBy)}, ${when(approved.approvedAt)}. 다시 승인하지 않아도 됩니다.${waiting ? ' 이어서 지시하면 승인을 거둡니다.' : ''}</p>`}
+    ${waiting && html`<div class="buttons"><${Confirm} key="cancel" type="button" disabled=${busy} label="통합 승인 거두기" again="승인 거두기 확인" onConfirm=${post({ cancel: true })} /></div>`}
+    ${w.canIntegrate && html`<div class="buttons"><${Confirm} key=${w.head} type="button" disabled=${busy} label=${w.status === 'integrating' ? '통합 결과 다시 확인' : '원래 브랜치에 통합'} again="통합 확인" onConfirm=${post({ head: w.head })} /></div>`}
   </section>`;
 }

@@ -283,8 +283,10 @@ export class Control {
     return { ...this.taskView(t, run), ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
   }
 
-  async integrateTask(t: Task, head: unknown, actor: Actor = 'browser') {
-    await this.p.engine.integrateWorktree(t, head, actor);
+  /** cancel: 통합하지 않고, 기다리는 승인만 거둔다 */
+  async integrateTask(t: Task, a: { head?: unknown; cancel?: unknown }, actor: Actor = 'browser') {
+    if (a.cancel !== undefined && typeof a.cancel !== 'boolean') throw new HttpError(400, 'cancel은 true 또는 false입니다');
+    if (a.cancel) this.p.engine.withdrawIntegration(t, actor); else await this.p.engine.integrateWorktree(t, a.head, actor);
     return this.taskView(this.task(t.id));
   }
 
@@ -513,12 +515,7 @@ export const OPS: Record<string, Op> = {
       const p = c.project(a.project);
       return c.taskResult(c.p.engine.startTask(p.id, taskStartArgs(a), hopsOf(by), actor(by)), a.wait, a.timeout);
     } },
-  'task integrate': { doc: '작업 브랜치의 커밋을 원래 브랜치에 통합한다. 원본이나 저장소를 쓰는 작업이 있으면 승인한 커밋을 적어 두고, 끝나면 저절로 통합한다', args: { task: taskArg, head: { doc: '통합할 작업 커밋의 전체 해시. 주면 지금 커밋과 같을 때만 통합한다' }, cancel: { doc: '기다리는 통합 승인을 거둔다. 작업과 커밋은 그대로 둔다', type: 'boolean' } }, run: (c, a, by) => {
-    const t = ownTask(c, a.task, by);
-    if (!a.cancel) return c.integrateTask(t, a.head, actor(by));
-    c.p.engine.withdrawIntegration(t, actor(by));
-    return c.taskView(c.task(t.id));
-  } },
+  'task integrate': { doc: '작업 브랜치의 커밋을 원래 브랜치에 통합한다. 원본이나 저장소를 쓰는 작업이 있으면 승인한 커밋을 적어 두고, 끝나면 저절로 통합한다. 다시 승인하지 않아도 된다', args: { task: taskArg, head: { doc: '통합할 작업 커밋의 전체 해시. 주면 지금 커밋과 같을 때만 통합한다' }, cancel: { doc: '기다리는 통합 승인을 거둔다. 작업과 커밋은 그대로 둔다', type: 'boolean' } }, run: (c, a, by) => c.integrateTask(ownTask(c, a.task, by), a, actor(by)) },
   'task send': { doc: '작업에 지시를 더한다. 끝난 작업은 같은 세션에서 이어 한다', args: { task: taskArg, text: { doc: '할 말. -이면 표준 입력', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a, by) => {
     const t = ownTask(c, a.task, by);
     c.p.engine.sendTask(t, a.text, hopsOf(by), actor(by));

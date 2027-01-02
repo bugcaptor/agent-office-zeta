@@ -122,7 +122,8 @@ export class Engine {
     this.goals = new TaskGoals(store);
     this.worktrees = new Worktrees(store, devices, () => this.pumpAll());
     this.worktrees.hold = (t, auto) => this.paused ? '데몬 업데이트 또는 신규 배정 정지가 끝나기를 대기' : auto && !this.linkedTask(t, false) ? '프로젝트 보관 해제 또는 폴더 연결 대기' :
-      !this.devices.online(t.device_id) ? '실행 기기 연결 대기' : !this.accepts(t.device_id) ? '실행 기기가 새 일을 받기를 대기' : undefined;
+      !this.devices.online(t.device_id) ? '실행 기기 연결 대기' : !this.accepts(t.device_id) ? '실행 기기가 새 일을 받기를 대기' :
+      !this.devices.get(t.device_id)?.worktrees ? '실행 기기의 AOZ 업데이트 대기' : undefined;
     this.fallback.onReady = (projectId) => this.pump(projectId);
     this.quota.onChange = this.fallback.onChange = (projectId, id) => this.emit({ type: 'task', projectId, id });
     devices.onEvent = (device, runId, seq, event) => {
@@ -914,7 +915,7 @@ export class Engine {
   private requeue(t: Task): void {
     this.feedWorktree(t);
     this.store.update('tasks', { id: t.id }, { status: 'queued', updated_at: Date.now() });
-    this.goals.save(t.id, {});
+    this.goals.save(t.id, { continues: this.goals.state(t.id).hostRun });
   }
   private fed(t: Task): void {
     this.pump(t.project_id);
@@ -960,7 +961,9 @@ export class Engine {
     const before = this.store.tx(() => {
       const now = this.store.task(t.id)!, runId = this.goals.lastRun(t.id)?.id, why = clip(reason?.trim() || '총괄이 완료로 정함', 2_000);
       if (now.status === 'queued' || now.status === 'running') throw new HttpError(409, '아직 끝나지 않은 작업입니다');
-      if (this.worktrees.view(t.id)?.canIntegrate) throw new HttpError(409, '통합할 커밋이 있습니다. task integrate로 통합하고, 쓰지 않을 변경이면 task stop으로 끝내세요');
+      const w = this.worktrees.view(t.id);
+      if (w?.integration) throw new HttpError(409, '승인한 통합이 끝나면 저절로 완료됩니다. 통합하지 않으려면 승인을 거두거나 task stop으로 끝내세요');
+      if (w?.canIntegrate) throw new HttpError(409, '통합할 커밋이 있습니다. task integrate로 통합하고, 쓰지 않을 변경이면 task stop으로 끝내세요');
       this.goals.setGoal(t.id, { outcome: 'success', runId, decision: { actor, at: Date.now(), reason: why } });
       this.goals.save(t.id, {});
       this.goals.audit(t.id, actor, `완료로 정함: ${why}`, runId);
@@ -1236,7 +1239,7 @@ export class Engine {
         const edit = config && JSON.parse(config.body);
         const preserveSession = !!now.native_id && edit?.resumed === true && edit.to.backend === now.backend && edit.to.model === now.model;
         this.store.update('tasks', { id: t.id, status: 'queued' }, { status: 'running', next_prompt: null, updated_at: Date.now() });
-        this.goals.save(t.id, { ...taskState, hostRun: undefined, told: undefined });
+        this.goals.save(t.id, { ...taskState, hostRun: undefined, continues: undefined, told: undefined });
         this.worktrees.begin(now, plan);
         this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
           meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: { ...chain, hops: Math.max(chain.hops, ...inbox.map((m) => m.hops)) }, inboxThrough, given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, repo: plan.repo, folderPath: plan.folderPath, workspace: plan.workspace } });
@@ -1303,7 +1306,7 @@ export class Engine {
     const again = !!t.next_prompt && runOk && !stopped && !host;
     if (again) this.worktrees.beforeFeed({ ...t, status: 'blocked' });
     this.goals.setGoal(t.id, goal);
-    this.goals.save(t.id, { ...state, hostRun: host ? run.id : undefined });
+    this.goals.save(t.id, { ...state, hostRun: host ? run.id : undefined, continues: again ? run.id : undefined });
     const status: Task['status'] = again ? 'queued' : goal.outcome === 'success' ? 'done' : goal.outcome === 'failed' || goal.outcome === 'stopped' ? goal.outcome : 'blocked';
     this.store.update('tasks', { id: t.id }, { status, native_id: broken && !run.meta.preserveSession ? null : usableSession, model: t.model ?? run.model, result, updated_at: Date.now() });
     if (again) return;
@@ -1358,6 +1361,7 @@ export class Engine {
         this.feedWorktree(t);
         if (answered) this.appendTask(t, 'host', `<event>\n${clip(results.join('\n\n'), 32_000)}\n</event>`, { ...chain, depth: chain.depth + 1 });
         this.store.update('tasks', { id: tid }, { status: 'queued' });
+        this.goals.save(tid, { ...this.goals.state(tid), continues: runId });
         this.goals.audit(tid, 'worker-host', '같은 실행이 요청한 조회 결과로 재대기', runId);
         return t;
       }
@@ -1366,6 +1370,7 @@ export class Engine {
     });
     if (task) { this.emit({ type: 'task', projectId: task.project_id, id: tid }); this.pump(task.project_id); return null; }
     if (task === undefined) return null;
+    this.integrateApproved(); // 이 작업이 이어질 줄 알고 기다리던 통합
     return results.length ? `\n(host: stopped after ${MAX_READ_TURNS} lookups in a row)` : `\n(host: message sent to ${sent.join(', ')}. Replies are saved as information and do not requeue this task.)`;
   }
 

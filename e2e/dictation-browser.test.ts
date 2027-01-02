@@ -351,6 +351,7 @@ test('작업의 후속 지시에도 두 방식으로 넣고 지시하기를 눌�
   await choose(TASK, LISTEN);
   assert.equal(await b.js(`!!${el(`${CHAT} .dictation`)}`), false, '대화 입력창에는 나오지 않는다');
   // 마이크는 하나다. 다른 입력창에서 시작하면 먼저 것을 지킨다.
+  await b.wait('!!sr.made[0]', '인식 시작');
   await b.js('sr.made[0].onstart()');
   await choose(CHAT, RECORD); await status(CHAT, '이미 다른 받아쓰기가 진행 중입니다'); await press(`${CHAT} .dictation button`, '닫기');
   await b.js(`hear(['기기로 지시', true])`);
@@ -374,7 +375,7 @@ test('작업의 후속 지시에도 두 방식으로 넣고 지시하기를 눌�
   await visit(`/p/${pid}/tasks/${id}`, TASK);
   await b.js('sr.made.length = 0');
   await draft(TASK, 'Fixture job: second\n', 20);
-  await choose(TASK, LISTEN); await b.js(`sr.made[0].onstart(); hear(['보낼 지시', true]); sr.made[0].onend()`); await closed(TASK);
+  await choose(TASK, LISTEN); await b.wait('!!sr.made[0]', '인식 시작'); await b.js(`sr.made[0].onstart(); hear(['보낼 지시', true]); sr.made[0].onend()`); await closed(TASK);
   await press(`${TASK} button.primary`, '이어서 지시');
   await b.wait(`${el(`${TASK} textarea`)}.value === ''`, '보낸 뒤 비움');
   assert.equal(await posts('/send'), 1);

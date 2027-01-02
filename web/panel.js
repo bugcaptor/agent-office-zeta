@@ -29,6 +29,8 @@ function TaskMachine({ task, devices }) {
 
 const dot = (t) => `dot ${t.held || t.hold ? 'held' : t.status}`;
 const worktreeBlocking = (t) => t.goal?.outcome === 'integration' && t.worktree;
+/** 통합을 기다리거나 마치지 못한 까닭은 작업의 결과보다 Worktree의 기록이 정확하다. */
+const waitReason = (t) => t.queueWait ?? (worktreeBlocking(t) && t.worktree.reason || t.goal?.reason);
 const taskPhase = (t) => worktreeBlocking(t) ? `${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}` :
   t.status === 'queued' && t.held ? '보류' : outcome[t.goal?.outcome] ?? taskStatus(t);
 
@@ -87,7 +89,7 @@ function TaskList({ pid, taskAnchor, view, state }) {
   const divider = pending.length ? ended[0]?.id : undefined;
   return html`<${Pane} id=${`${pid}/tasks`}><${QueuePause} /><${NewResultsBar} pid=${pid} news=${news} tasks=${view.tasks} />${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${[...pending, ...ended].map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id} class=${[t.id === divider && 'task-divider', fresh(t) && 'task-new'].filter(Boolean).join(' ') || undefined}><div class="task-checkout-row" data-result=${fresh(t) && waiting.has(t.id) ? `${t.id}:${waiting.get(t.id)}` : undefined}><${Link} id=${`task-${t.id}`} to=${`/p/${pid}/tasks/${t.id}`} class=${t.id === target ? 'task-target' : t.status === 'done' || t.status === 'stopped' ? 'task-muted' : undefined}><${Portrait} who=${who} /><div><b><span class="task-number">${taskNumber(t.id)}</span> ${t.title}</b>
     <small>${fresh(t) && html`<span class=${`task-news ${fresh(t).kind}`}>${KIND[fresh(t).kind]}</span>`}<i class=${dot(t)} />${who ? `${who.name}, ` : ''}${t.status === 'expired' ? '만료' : taskPhase(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 (실행 검토)</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small>
-    ${(t.queueWait || t.goal?.reason) && html`<small>${t.queueWait ?? t.goal.reason}</small>`}
+    ${waitReason(t) && html`<small>${waitReason(t)}</small>`}
     ${t.worktree && !worktreeBlocking(t) && html`<small>${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}${t.status === 'queued' && !t.hold && !t.queueWait && t.worktree.reason ? ` · ${t.worktree.reason}` : ''}</small>`}</div><//><${TaskCheckout} task=${t} devices=${state.devices} surface="list" /></div></li>`; })}</ul>`}<//>`;
 }
 
@@ -98,14 +100,14 @@ function QueueDetails({ task: t, pid, tasks, reload }) {
   const relative = move === 'before' || move === 'after', anchorId = Number(anchor);
   return html`<section class="stack" aria-label="작업 대기열 정보">
     ${t.queueWait && html`<p><b>대기 사유:</b> ${t.queueWait}</p>`}${t.held && t.status !== 'queued' && html`<p>다음 배정 보류: ${t.held.reason}</p>`}
-    ${t.goal?.reason && html`<p><b>목표 결과:</b> ${t.goal.reason}</p>`}
+    ${t.goal?.reason && !t.worktree?.integration && html`<p><b>목표 결과:</b> ${t.goal.reason}</p>`}
     ${t.dependencies?.length > 0 && html`<div><b>선행 작업</b><ul>${t.dependencies.map((d) => html`<li key=${d.id}><${Link} to=${`/p/${pid}/tasks/${d.id}`}>${taskNumber(d.id)}<//> · ${outcome[d.status] ?? d.status}${d.ok ? '' : ' (아직 충족하지 않음)'}</li>`)}</ul></div>`}
     ${t.goal?.decision && html`<p><b>완료로 정한 까닭:</b> ${t.goal.decision.reason} <small>(${when(t.goal.decision.at)})</small></p>`}
     ${t.status === 'queued' && html`<form class="buttons" onSubmit=${(e) => { e.preventDefault(); post('move', { [move]: relative ? anchorId : true }); }}>
       <small>기기·폴더 대기열 ${t.queuePosition}번</small><select aria-label="대기열 이동 위치" value=${move} onChange=${(e) => setMove(e.target.value)}><option value="first">맨 앞으로</option><option value="last">맨 뒤로</option><option value="before">작업 앞으로</option><option value="after">작업 뒤로</option></select>
       ${relative && html`<select aria-label="대기열 이동 기준 작업" value=${anchor} onChange=${(e) => setAnchor(e.target.value)}><option value="">기준 작업 선택</option>${anchors.map((a) => html`<option key=${a.id} value=${a.id}>${taskNumber(a.id)} ${a.title}</option>`)}</select>`}<button disabled=${busy || (relative ? !anchors.some((q) => q.id === anchorId) : !anchors.length)}>대기열 이동</button></form>`}
     ${(t.held || ['queued', 'running'].includes(t.status)) && html`<div class="buttons"><button type="button" disabled=${busy} onClick=${() => post(t.held ? 'resume' : 'hold', {})}>${t.held ? '작업 보류 해제' : '작업 보류'}</button></div>`}
-    ${['blocked', 'failed', 'stopped'].includes(t.status) && !t.worktree?.canIntegrate && html`<div class="buttons"><button type="button" disabled=${busy} onClick=${() => post('done', {})}>완료로 정하기</button></div>`}
+    ${['blocked', 'failed', 'stopped'].includes(t.status) && !t.worktree?.canIntegrate && !t.worktree?.integration && html`<div class="buttons"><button type="button" disabled=${busy} onClick=${() => post('done', {})}>완료로 정하기</button></div>`}
   </section>`;
 }
 

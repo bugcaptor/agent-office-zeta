@@ -10,6 +10,7 @@ import { taskNumber } from '../web/task-number.js';
 import type { Devices, DeviceView } from '../src/hub/devices.ts';
 import { Store } from '../src/hub/store.ts';
 import { Worktrees, type WorktreePlan } from '../src/hub/worktrees.ts';
+import { browser, el } from './browser.ts';
 import { eventually, fixture, pretend, project, type Daemon } from './fixture.ts';
 
 // 원본에서 바로 하는 작업과 Worktree 작업의 공존, 승인한 통합의 대기를 허브 쪽에서 본다.
@@ -114,7 +115,7 @@ async function bench(t: TestContext, more: object = {}) {
       folders: [{ id: 'f', name: 'repo', path: PATH, access: 'work' }, { id: 'g', name: 'other', path: '/srv/other', access: 'work' }], ...more }, ({ method, params, n }: Call) => {
       if (method === 'run.start') starts.push(params);
       if (method === 'worktree.integrate') { merges.push(params); return merge(params, n); }
-      return { value: method === 'workspace.inspect' ? { workspace: params.folderId === 'f' ? place() : place('/srv/other', 2) } : method === 'worktree.inspect' ? inspect.value : {} };
+      return { value: method === 'workspace.inspect' ? { workspace: params.folderId === 'f' ? place() : place('/srv/other', 2) } : method === 'worktree.inspect' ? inspect.value : method === 'limits.get' ? { backend: params.backend, at: Date.now(), now: Date.now(), windows: [] } : {} };
     });
     await eventually(async () => (await hub.api('GET', '/state')).devices.some((d: any) => d.id === 'sim' && d.online), '기기 연결');
   };
@@ -135,11 +136,13 @@ async function bench(t: TestContext, more: object = {}) {
     emit(s.runId, { t: 'end', ok: true, text: `보고\n\n\`\`\`aoz\n${JSON.stringify({ do: 'task.result', status: 'success' })}\n\`\`\`` });
     return until(id, (x) => x.status !== 'running', '실행이 끝남');
   };
+  /** 턴만 끝낸다. 기본은 결과를 정하지 않고 데몬 명령의 답을 기다린다. */
+  const turn = async (id: number, action: object = { do: 'aoz', run: 'task queue' }) => emit((await spec(id)).runId, { t: 'end', ok: true, text: `\`\`\`aoz\n${JSON.stringify(action)}\n\`\`\`` });
   /** 커밋을 마쳐 통합할 수 있는 Worktree 작업 */
   const ready = async (title: string, head: string) => { const id = await tree(title); await running(id); assert.equal((await end(id, head)).goal.outcome, 'integration'); return id; };
   const approve = (id: number, head?: string, expected = 200) => hub.api('POST', `/tasks/${id}/integrate`, { head }, expected);
   return { f, hub, pid, starts, merges, inspect, connect, drop: () => ws.terminate(), reply: (n: number, m: object) => ws.send(JSON.stringify({ t: 'result', n, ...m })),
-    onMerge: (fn: typeof merge) => { merge = fn; }, show, until, add, tree, running, spec, end, ready, approve,
+    onMerge: (fn: typeof merge) => { merge = fn; }, show, until, add, tree, running, spec, end, turn, ready, approve,
     runs: (id: number) => starts.filter((s) => s.delivery.owner === String(id)).length, told: async () => (await hub.api('GET', `/projects/${pid}/messages`)).filter((m: any) => m.meta.kind === 'task').map((m: any) => m.body as string) };
 }
 const quiet = () => sleep(400);
@@ -203,12 +206,13 @@ test('원본 작업 중에 승인한 통합은 커밋을 적어 두고 기다렸
   await b.approve(two, HEAD('a'), 409);
   await b.approve(two, HEAD('b'));
   const first = await b.show(two);
-  assert.deepEqual([first.status, first.goal.outcome, first.worktree.status, first.worktree.canIntegrate], ['blocked', 'integration', 'waiting', true]);
+  assert.deepEqual([first.status, first.goal.outcome, first.worktree.status, first.worktree.canIntegrate], ['blocked', 'integration', 'waiting', false], '승인했으면 다시 승인할 것이 없다');
   assert.deepEqual({ ...first.worktree.integration, approvedAt: 0 }, { state: 'waiting', head: HEAD('b'), approvedBy: 'browser', approvedAt: 0, reason: first.worktree.reason });
   assert.match(first.worktree.reason, new RegExp(`원본 작업 ${taskNumber(main)} 완료 대기`));
   await b.approve(one);
   assert.match((await b.approve(one)).worktree.reason, /완료 대기/, '거듭 승인해도 그대로');
-  await b.hub.api('POST', `/tasks/${one}/done`, {}, 409);
+  assert.match((await b.hub.api('POST', `/tasks/${one}/done`, {}, 409)).error, /승인한 통합이 끝나면 저절로 완료/);
+  await b.hub.api('POST', `/tasks/${one}/integrate`, { cancel: 'yes' }, 400);
   const next = await b.add('next'), other = await b.add('other', { folder: 'other' });
   await b.running(other, '다른 저장소는 막지 않음');
   const side = await b.tree('side'); await b.running(side, '원본 작업을 기다리는 동안에는 Worktree도 시작');
@@ -260,6 +264,31 @@ test('기다리는 승인은 거두거나, 이어서 지시하거나, 작업을 
   await b.approve(one);
   assert.deepEqual(b.merges.map((m) => m.head), [HEAD('e'), HEAD('a')]);
   const next = await b.add('next'); await b.running(next);
+});
+
+test('원본 작업이 조회 결과나 추가 지시로 이어지는 사이에는 승인한 통합이 끼어들지 않고, 사람이 보류하면 먼저 통합한다', { timeout: 60_000 }, async (t) => {
+  const b = await bench(t), one = await b.ready('one', HEAD('a')), two = await b.ready('two', HEAD('b')), main = await b.add('main');
+  await b.running(main);
+  await b.approve(one);
+  const turns = (n: number) => eventually(() => b.runs(main) === n, `원본 작업의 ${n}번째 턴`);
+  await b.turn(main); await turns(2);
+  await b.hub.api('POST', `/tasks/${main}/send`, { text: '이어서 더' });
+  await b.turn(main, { do: 'task.result', status: 'success' }); await turns(3);
+  await quiet();
+  assert.equal(b.merges.length, 0, '고치던 원본에 턴 사이에 통합하지 않음');
+  assert.match((await b.show(one)).worktree.reason, new RegExp(`원본 작업 ${taskNumber(main)} 완료 대기`));
+  await b.end(main);
+  await b.until(one, (x) => x.status === 'done', '원본 작업이 정말 끝난 뒤의 통합');
+
+  const held = await b.add('held'); await b.running(held);
+  await b.approve(two);
+  await b.hub.api('POST', `/tasks/${held}/hold`, {});
+  await b.turn(held);
+  await b.until(two, (x) => x.status === 'done', '보류한 작업은 통합을 막지 않음');
+  assert.equal((await b.show(held)).status, 'queued');
+  await b.hub.api('POST', `/tasks/${held}/resume`, {});
+  await eventually(() => b.runs(held) === 2, '보류를 푼 작업');
+  assert.deepEqual(b.merges.map((m) => m.head), [HEAD('a'), HEAD('b')]);
 });
 
 test('충돌하거나 거절된 자동 통합은 승인을 끝내고 총괄에게 알리며 다음 통합을 막지 않는다', { timeout: 60_000 }, async (t) => {
@@ -375,6 +404,52 @@ test('보관했거나 폴더 연결이 풀린 프로젝트의 승인은 다른 �
   assert.equal(b.merges.length, 1);
   await link(['f', 'g']);
   await b.until(two, (x) => x.status === 'done', '다시 연결한 뒤의 통합');
+});
+
+test('화면은 승인한 통합의 대기와 까닭을 보이며 다시 승인하게 하지 않고, 승인을 거두면 되돌아간다', { timeout: 90_000 }, async (t) => {
+  const b = await bench(t), one = await b.ready('one', HEAD('a')), main = await b.add('main');
+  await b.running(main);
+  await browser(b.f.home, b.hub.origin, async (page) => {
+    const row = `[data-row="${one}"]`, section = '[data-row="worktree"]', list = `/p/${b.pid}/tasks`;
+    const buttons = () => page.js<string[]>(`[...document.querySelectorAll('${section} button')].map((x) => x.textContent)`);
+    await page.open(list);
+    await page.text(row, '통합 준비됨');
+    await page.click(`${row} a`);
+    await page.button(`${section} button`, '원래 브랜치에 통합');
+    await page.button(`${section} button`, '통합 확인');
+    await page.text(`${section} h3`, '승인됨, 통합 대기');
+    await page.text(section, `원본 작업 ${taskNumber(main)} 완료 대기`);
+    await page.text(section, HEAD('a'));
+    await page.text(section, '승인: 웹 사용자');
+    assert.deepEqual(await buttons(), ['통합 승인 거두기']);
+    assert.equal(await page.js(`[...document.querySelectorAll('.panel button')].some((x) => x.textContent === '완료로 정하기')`), false);
+    await page.click('.panel .backlink');
+    await page.text(row, '승인됨, 통합 대기');
+    await page.text(row, '완료 대기. 풀리면 저절로 통합합니다');
+    for (const width of [1440, 390]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width < 500 });
+      await page.wait(`${el(row)}.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth`, `${width}px에서 넘치지 않음`);
+    }
+
+    await page.click(`${row} a`);
+    await page.button(`${section} button`, '통합 승인 거두기');
+    await page.button(`${section} button`, '승인 거두기 확인');
+    await page.text(`${section} h3`, '통합 준비됨');
+    assert.deepEqual(await buttons(), ['원래 브랜치에 통합']);
+    await b.approve(one);
+    await page.text(`${section} h3`, '승인됨, 통합 대기');
+
+    // 기기가 결과를 정하지 못했으면 통합 중이라고 하지 않고 다시 확인하게 한다.
+    b.onMerge((p) => ({ value: { key: p.worktree.key, repo: REPO, status: 'interrupted', reason: 'manual recovery' } }));
+    await b.end(main);
+    await page.text(`${section} h3`, '통합 결과 확인 필요');
+    await page.text(section, 'manual recovery');
+    b.onMerge((p) => ({ value: { key: p.worktree.key, repo: REPO, status: 'integrated', head: HEAD('f') } }));
+    await page.button(`${section} button`, '통합 결과 다시 확인');
+    await page.button(`${section} button`, '통합 확인');
+    await page.text(`${section} h3`, '통합됨');
+  });
+  assert.equal(b.merges.length, 2);
 });
 
 // ── 실제 기기와 Git

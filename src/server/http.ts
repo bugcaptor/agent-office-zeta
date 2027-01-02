@@ -641,7 +641,7 @@ export class HttpHub {
     on('PUT', '/worktree', async (req) => { person(req); return engine.setWorktreePolicy(undefined, await json(req, 4096)); });
     on('GET', '/projects/:id/worktree', (_r, [pid]) => { this.project(pid); return engine.worktrees.projectView(pid); });
     on('PUT', '/projects/:id/worktree', async (req, [pid]) => { person(req); this.project(pid); return engine.setWorktreePolicy(pid, await json(req, 4096)); });
-    on('POST', '/tasks/:id/integrate', async (req, [tid]) => { person(req); return c.integrateTask(task(tid), (await json(req, 1024)).head); });
+    on('POST', '/tasks/:id/integrate', async (req, [tid]) => { person(req); return c.integrateTask(task(tid), (await json(req, 1024)) ?? {}); });
     on('GET', '/tasks/:id/execution', (_r, [tid], q) => engine.taskExecution.options(task(tid).id, q.get('backend') ?? undefined));
     on('POST', '/tasks/:id/execution', async (req, [tid]) => {
       person(req);

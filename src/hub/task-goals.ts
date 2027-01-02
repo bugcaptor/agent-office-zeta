@@ -14,6 +14,8 @@ export interface Goal {
 interface QueueState {
   held?: { actor: Actor; reason: string; at: number };
   hostRun?: string;
+  /** 조회 결과나 실행 중에 받은 지시로 이 실행에 곧바로 이어질 차례다. 다시 시작하면 지운다. */
+  continues?: string;
   /** 저절로 풀리지 않는 대기를 총괄에게 알린 까닭. 같은 까닭으로 다시 알리지 않는다. */
   told?: string;
 }

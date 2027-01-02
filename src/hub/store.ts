@@ -105,6 +105,8 @@ export class Store {
     if (!this.one(`SELECT 1 FROM pragma_table_info('projects') WHERE name='position'`)) this.db.exec('ALTER TABLE projects ADD COLUMN position INTEGER');
     // 읽지 않은 결과를 찾을 때 긴 작업 기록을 훑지 않는다. 이전 데몬도 그대로 쓰므로 스키마 버전은 올리지 않는다.
     this.db.exec(`CREATE INDEX IF NOT EXISTS task_log_goal ON task_log(id) WHERE kind='goal'`);
+    // 배정할 때마다 승인한 통합을 찾는다. 위와 같은 까닭으로 따로 둔다.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS task_log_worktree ON task_log(task_id) WHERE kind='worktree'`);
   }
 
   /** 이름순으로 보이던 연결 폴더에 그 차례를 적는다. 열 하나를 더할 뿐이라 이전 데몬도 그대로 읽고 쓰므로 스키마 버전은 올리지 않는다. */
