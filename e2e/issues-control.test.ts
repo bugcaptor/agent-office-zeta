@@ -73,8 +73,12 @@ test('이슈 명령은 필요한 만큼만 보이고, 등록과 수정은 작업
   assert.deepEqual([first.status, first.priority, first.title, first.body.length, first.bodyLength, first.nextOffset], ['deferred', 'urgent', '어두운 화면', 5000, 6000, 5000]);
   const rest = await op('issue show', { project: a, issue: two.id, offset: 5000 });
   assert.deepEqual([rest.body.length, 'nextOffset' in rest], [1000, false]);
+  const listed = async (more: object = {}) => op('issue list', { project: a, ...more });
+  assert.deepEqual([await ids(), (await listed()).otherStatuses, await ids({ status: 'deferred' }), await ids({ status: 'all' })], [[one.id], { deferred: 1 }, [two.id], [two.id, one.id]], '보류한 것은 화면처럼 처리할 목록에서 빠지고 수만 알린다');
   await op('issue update', { project: a, issue: two.id, status: 'resolved' });
-  assert.deepEqual([await ids(), await ids({ status: 'resolved' }), await ids({ status: 'all' })], [[one.id], [two.id], [two.id, one.id]]);
+  assert.deepEqual([await ids(), await ids({ status: 'resolved' }), await ids({ status: 'all' })], [[one.id], [two.id], [one.id, two.id]], '끝낸 것은 급해도 뒤로');
+  assert.deepEqual([(await listed({ query: '없는 말' })).otherStatuses, (await listed({ status: 'all' })).otherStatuses], [undefined, undefined]);
+  assert.deepEqual(await ids({ query: `이슈 ${one.id}` }), [one.id], '화면처럼 번호로도 찾는다');
 
   for (const params of [{ issue: one.id }, { issue: one.id, status: 'done' }, { issue: one.id, title: ' ' }, { issue: one.id, type: 'task' }]) await op('issue update', { project: a, ...params }, 400);
   await op('issue list', { project: a, limit: 0 }, 400);
@@ -116,17 +120,36 @@ test('이슈를 작업으로 바꿀 때 배정 규칙을 지키고, 겹치거나
   await op('issue update', { project: a, issue, title: '저장이 아주 느리다' });
   assert.deepEqual((await show()).tasks.map((x: any) => x.id), [task.id, again], '수정해도 연결은 남는다');
 
-  // 연결을 남기지 못하면 떠도는 작업을 두지 않는다.
+  // 작업과 연결은 함께 남거나 함께 사라진다.
   const db = new DatabaseSync(join(hub.data, 'aoz.db'));
   db.exec(`CREATE TRIGGER refuse_issue BEFORE UPDATE ON issues BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
-  const count = (await tasks(a)).length, failed = await start({ again: true }, 500);
-  assert.match(failed.error, /연결하지 못해 작업을 멈췄습니다/);
+  const count = (await tasks(a)).length, ran = seen('worker').length, logs = () => db.prepare('SELECT count(*) n FROM task_log').get()!.n, had = logs();
+  await start({ again: true }, 500);
+  await hub.api('POST', `/projects/${a}/issues/${issue}/start`, { instructions: '화면에서', again: true }, 500);
   db.exec('DROP TRIGGER refuse_issue');
+  assert.deepEqual([(await tasks(a)).length, logs(), (await show()).tasks.map((x: any) => x.id)], [count, had, [task.id, again]]);
   db.close();
-  const list = await tasks(a);
-  assert.equal(list.length, count + 1);
-  await eventually(async () => (await op('task show', { task: list[0].id })).status === 'stopped', '잇지 못한 작업 중단');
-  assert.deepEqual((await show()).tasks.map((x: any) => x.id), [task.id, again]);
+  await new Promise((ok) => setTimeout(ok, 300));
+  assert.equal(seen('worker').length, ran, '연결하지 못한 작업은 돌지 않는다');
+
+  // 화면과 명령은 같은 규칙으로 막고, 둘이 겹쳐도 작업은 하나다.
+  const web = (body: object = {}, expected = 200) => hub.api('POST', `/projects/${a}/issues/${issue}/start`, { instructions: '화면에서', ...body }, expected);
+  assert.match((await web({}, 409)).error, /이미 작업했습니다: #/);
+  await web({ again: true, folder: '없는 폴더' }, 400);
+  await web({ again: true, instructions: ' ' }, 400);
+  for (const status of ['deferred', 'resolved', 'closed']) { await op('issue update', { project: a, issue, status }); await web({ again: true }, 409); }
+  await op('issue update', { project: a, issue, status: 'open' });
+  await hub.api('PUT', '/task-queue', { paused: true });
+  const mixed = await Promise.all([hub.request('POST', `/projects/${a}/issues/${issue}/start`, { instructions: '화면에서', again: true }), hub.request('POST', '/control', { op: 'issue start', params: { project: a, issue, again: true } }), hub.request('POST', `/projects/${a}/issues/${issue}/start`, { instructions: '화면에서', again: true })]);
+  assert.deepEqual(mixed.map((r) => r.status).sort(), [200, 409, 409]);
+  assert.equal((await tasks(a)).length, count + 1);
+
+  // 이미 있는 작업을 잇고 풀어도 작업과 이슈의 상태는 그대로다.
+  const { status } = await show();
+  assert.ok((await op('issue link', { project: a, issue, task: before })).tasks.length === 4);
+  assert.ok((await op('issue unlink', { project: a, issue, task: before })).tasks.length === 3);
+  await op('issue link', { project: a, issue, task: foreign }, 400);
+  assert.deepEqual([(await show()).status, (await op('task show', { task: before })).status], [status, 'done']);
 });
 
 test('총괄은 자기 프로젝트의 이슈만 다루고, 이슈의 글은 찾을 때만 문맥에 들어온다', { timeout: 60_000 }, async (t) => {
@@ -154,7 +177,7 @@ test('총괄은 자기 프로젝트의 이슈만 다루고, 이슈의 글은 찾
   const run = found.run;
   assert.ok(run);
   assert.equal((await op('issue show', { issue: mine.id }, 200, run)).body, `${SECRET} 본문`);
-  for (const name of ['issue list', 'issue create', 'issue update', 'issue start']) await op(name, { project: '나', issue: 1, title: '탈취' }, 403, run);
+  for (const name of ['issue list', 'issue show', 'issue create', 'issue update', 'issue link', 'issue unlink', 'issue start']) await op(name, { project: '나', issue: 1, task: 1, title: '탈취' }, 403, run);
   await say(a, JSON.stringify({ do: 'aoz', run: 'issue start', args: { issue: mine.id, folder: 'repo' } }));
   const task = await eventually(async () => (await tasks(a)).find((x) => x.status === 'done'), '총괄이 맡긴 이슈 작업');
   assert.equal(task.title, `${SECRET} 제목`);
@@ -162,9 +185,9 @@ test('총괄은 자기 프로젝트의 이슈만 다루고, 이슈의 글은 찾
   const worker = seen('worker').at(-1)!.run;
   assert.equal((await op('issue show', { issue: mine.id }, 200, worker)).tasks[0].id, task.id, '작업자는 찾아볼 수 있다');
   await op('issue list', { project: '나' }, 403, worker);
-  for (const name of ['issue create', 'issue update', 'issue start']) await op(name, { issue: mine.id, title: '바꿈' }, 403, worker);
+  for (const name of ['issue create', 'issue update', 'issue link', 'issue unlink', 'issue start']) await op(name, { issue: mine.id, task: task.id, title: '바꿈' }, 403, worker);
   assert.match(await op('help', {}, 200, run), /- issue start \{issue, /);
-  assert.doesNotMatch(await op('help', {}, 200, worker), /- issue (?:create|update|start)/);
+  assert.doesNotMatch(await op('help', {}, 200, worker), /- issue (?:create|update|link|unlink|start)/);
   assert.match(WORKER_PREFACE, /tasks, issues and memory/);
   assert.match(guide('aoz'), /issue start는 사용자가/);
 });

@@ -1,51 +1,52 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
-import { createServer, request, type IncomingMessage } from 'node:http';
+import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { browser, el, type Browser } from './browser.ts';
-import { eventually, fixture, project } from './fixture.ts';
+import { fixture, project } from './fixture.ts';
 
 const timeout = 60_000;
 interface Issue { id: number; projectId: string; title: string; body: string; type: string; priority: string; status: string; taskIds: number[]; createdAt: number; updatedAt: number }
 
-/** 이슈 저장소만 대역이고 화면, 작업 등록, 나머지 API는 진짜 허브의 것이다. 대기열을 멈춰 두어 등록한 작업은 실행되지 않는다. */
+/** 모두 진짜 허브의 것이다. 앞에 둔 중계는 요청을 적고, 고른 요청만 실패시키거나 답을 잃게 한다. 대기열을 멈춰 두어 등록한 작업은 실행되지 않는다. */
 async function stage(t: TestContext) {
-  const f = fixture(t), hub = await f.daemon('hub'), repo = join(f.home, 'repo');
+  const f = fixture(t), hub = await f.daemon('hub'), repo = join(f.home, 'repo'), host = (await hub.api('GET', '/state')).devices[0].id;
   mkdirSync(repo);
   await hub.api('POST', '/setup', { done: true });
   await hub.api('PUT', '/task-queue', { paused: true });
-  const { id: pid } = await project(hub, (await hub.api('GET', '/state')).devices[0].id, repo, '이슈 시험'), { id: bare } = await hub.api('POST', '/projects', { name: '폴더 없는 프로젝트' });
-  const calls: { method: string; path: string; body: any }[] = [], fail = { match: '', error: '' };
-  const issues: Issue[] = [];
-  const add = (more: Partial<Issue> = {}) => {
-    const now = Date.now(), issue = { id: issues.length + 10, projectId: pid, title: '제목', body: '', type: 'bug', priority: 'normal', status: 'open', taskIds: [], createdAt: now, updatedAt: now, ...more };
-    issues.push(issue);
-    return issue;
+  const { id: pid, folder } = await project(hub, host, repo, '이슈 시험'), { id: bare } = await hub.api('POST', '/projects', { name: '폴더 없는 프로젝트' });
+  const db = new DatabaseSync(join(hub.data, 'aoz.db'));
+  db.exec(`INSERT INTO sqlite_sequence(name, seq) VALUES('issues', 9)`);
+  const calls: { method: string; path: string; body: any }[] = [], fail = { match: '', error: '', lost: false };
+  const insert = (table: string, row: Record<string, string | number>) => Number(db.prepare(`INSERT INTO ${table}(${Object.keys(row)}) VALUES(${Object.keys(row).map(() => '?')})`).run(...Object.values(row)).lastInsertRowid);
+  /** 시각과 번호까지 정해 바로 적는다. */
+  const add = ({ taskIds = [], projectId = pid, updatedAt = Date.now(), ...more }: Partial<Issue> = {}) => {
+    const id = insert('issues', { title: '제목', body: '', type: 'bug', priority: 'normal', status: 'open', ...more, project_id: projectId, created_at: updatedAt, updated_at: updatedAt });
+    for (const task_id of taskIds) insert('issue_tasks', { issue_id: id, task_id });
+    return id;
   };
-  const read = async (req: IncomingMessage) => { let s = ''; for await (const c of req) s += c; return s ? JSON.parse(s) : undefined; };
+  const oldTask = (id: number) => insert('tasks', { id, project_id: pid, device_id: host, folder_id: folder, label: 'repo', title: `지난 작업 ${id}`, backend: 'claude', status: 'done', created_at: 1, updated_at: 1 });
   const to = new URL(hub.origin);
   const server = createServer(async (req, res) => {
-    const path = new URL(req.url!, hub.origin).pathname, json = (status: number, v: unknown) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(v)); };
-    const at = /^\/api\/projects\/([^/]+)\/issues(?:\/(\d+))?$/.exec(path), made = req.method === 'POST' && path.endsWith('/tasks');
-    if (fail.match === `${req.method} ${path}`) { calls.push({ method: req.method!, path, body: undefined }); req.resume(); return json(500, { error: fail.error }); }
-    if (at) {
-      const body = await read(req), mine = issues.filter((i) => i.projectId === at[1]), one = mine.find((i) => i.id === Number(at[2]));
-      calls.push({ method: req.method!, path, body });
-      if (!at[2]) return json(200, req.method === 'POST' ? add({ ...body, projectId: at[1] }) : { issues: mine });
-      if (!one) return json(404, { error: '없는 이슈입니다' });
-      if (req.method === 'PATCH') Object.assign(one, body, { updatedAt: Date.now() });
-      return json(200, one);
-    }
-    if (made) calls.push({ method: 'POST', path, body: null });
+    const path = new URL(req.url!, hub.origin).pathname, failed = fail.match === `${req.method} ${path}`, chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks), watched = /^\/api\/projects\/[^/]+\/(?:issues|tasks)/.test(path);
+    if (watched) calls.push({ method: req.method!, path, body: body.length ? JSON.parse(String(body)) : undefined });
+    if (failed && !fail.lost) { res.writeHead(500, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: fail.error })); return; }
     const headers = { ...req.headers, host: to.host, ...(req.headers.origin && { origin: hub.origin }) };
-    req.pipe(request({ host: to.hostname, port: to.port, method: req.method, path: req.url, headers }, (r) => { res.writeHead(r.statusCode!, r.headers); r.pipe(res); }).on('error', () => res.destroy()));
+    request({ host: to.hostname, port: to.port, method: req.method, path: req.url, headers }, (r) => {
+      if (failed) { r.resume(); r.on('end', () => res.destroy()); return; }
+      res.writeHead(r.statusCode!, r.headers); r.pipe(res);
+    }).on('error', () => res.destroy()).end(body);
   });
   await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
-  t.after(() => { server.close(); server.closeAllConnections(); });
+  t.after(() => { db.close(); server.close(); server.closeAllConnections(); });
   const tasks = async () => (await hub.api('GET', `/projects/${pid}`)).tasks as { id: number; title: string; label: string; status: string }[];
-  return { hub, pid, bare, issues, add, calls, fail, tasks, writes: () => calls.filter((c) => c.method !== 'GET'), at: (id?: number) => `/p/${pid}/issues${id === undefined ? '' : `/${id}`}`,
+  return { hub, pid, bare, add, oldTask, calls, fail, tasks, read: (id: number): Promise<Issue> => hub.api('GET', `/projects/${pid}/issues/${id}`), set: (id: number, body: object) => hub.api('PATCH', `/projects/${pid}/issues/${id}`, body),
+    writes: () => calls.filter((c) => c.method !== 'GET'), at: (id?: number) => `/p/${pid}/issues${id === undefined ? '' : `/${id}`}`,
     open: (run: (b: Browser) => Promise<void>) => browser(f.home, `http://127.0.0.1:${(server.address() as AddressInfo).port}`, run) };
 }
 
@@ -61,6 +62,7 @@ const fill = (b: Browser, label: string, value: string, event = 'input') => b.wa
 
 test('이슈 탭을 열 때만 이슈를 읽고, 중요한 차례로 늘어놓아 검색과 분류·우선순위·상태로 거르며 조건을 기억한다', { timeout }, async (t) => {
   const s = await stage(t), now = Date.now();
+  s.oldTask(137);
   s.add({ title: '로그인 오류', body: '쿠키가 사라진다', type: 'bug', priority: 'urgent', updatedAt: now - 5000 });
   s.add({ title: '목록 정렬', type: 'improvement', priority: 'high', status: 'in_progress', taskIds: [137] });
   s.add({ title: '어두운 화면', type: 'idea', priority: 'low' });
@@ -86,7 +88,7 @@ test('이슈 탭을 열 때만 이슈를 읽고, 중요한 차례로 늘어놓�
     await b.fill('select[aria-label="우선순위"]', 'low', 'change');
     await listed(b, ['이슈 12 어두운 화면'], '우선순위');
     await b.fill('select[aria-label="우선순위"]', '', 'change');
-    for (const [q, want] of [['쿠키', '이슈 10 로그인 오류'], ['이슈 11', '이슈 11 목록 정렬'], ['내보'.normalize('NFD'), '이슈 13 내보내기']]) {
+    for (const [q, want] of [['사라진다 로그인', '이슈 10 로그인 오류'], ['이슈 11', '이슈 11 목록 정렬'], ['내보'.normalize('NFD'), '이슈 13 내보내기']]) {
       await b.fill('input[type=search]', q);
       await listed(b, [want], `검색 ${q}`);
     }
@@ -104,6 +106,14 @@ test('이슈 탭을 열 때만 이슈를 읽고, 중요한 차례로 늘어놓�
     await b.click('.issues .backlink');
     await b.wait(`document.activeElement?.id === 'issue-13'`, '보던 이슈에 초점');
     assert.deepEqual(await titles(b), ['이슈 13 내보내기']);
+
+    // 이슈 소식에만 다시 읽는다. 대화와 프로젝트의 소식에는 읽지 않는다.
+    const reads = s.calls.length;
+    await s.hub.api('PATCH', `/projects/${s.pid}`, { instructions: '바뀐 지침' });
+    await new Promise((ok) => setTimeout(ok, 900));
+    assert.equal(s.calls.length, reads);
+    await s.set(13, { title: '다른 곳에서 고침' });
+    await listed(b, ['이슈 13 다른 곳에서 고침'], '다른 곳에서 고친 것이 보인다');
     assert.deepEqual(s.writes(), []);
   });
 });
@@ -142,7 +152,7 @@ test('이슈를 등록하고 고치고 보류하고 해결해도 작업은 만�
     // 고친 칸만 보낸다.
     await b.button('.issue-actions button', '편집');
     await fill(b, '제목', '저장이 아주 느리다');
-    s.issues[0].priority = 'urgent';
+    await s.set(10, { priority: 'urgent' });
     await b.button('.issues form button', '저장');
     await b.text('.issue-title h2', '저장이 아주 느리다');
     assert.deepEqual(s.writes().at(-1)!.body, { title: '저장이 아주 느리다' });
@@ -168,16 +178,17 @@ test('이슈를 등록하고 고치고 보류하고 해결해도 작업은 만�
     await b.open(`${s.at()}/abc`);
     await b.text('.issues [role=alert]', '없는 이슈입니다');
   });
-  assert.equal(s.calls.some((c) => c.path.endsWith('/tasks')), false);
+  assert.equal(s.calls.some((c) => /\/(?:tasks|start)/.test(c.path)), false);
   assert.deepEqual(await s.tasks(), []);
 });
 
-test('명시적으로 눌러야 기존 등록 경로로 작업을 만들어 연결하고, 연결만 실패하면 작업을 다시 만들지 않는다', { timeout }, async (t) => {
-  const s = await stage(t), posts = () => s.calls.filter((c) => c.path.endsWith('/tasks')).length, issue = s.add({ title: '저장이 느리다', body: '큰 파일에서' }), second = s.add({ title: '둘째', status: 'deferred' });
+test('명시적으로 눌러야 작업을 만들어 연결하고, 겹치거나 답을 잃어도 작업은 하나다', { timeout }, async (t) => {
+  const s = await stage(t), issue = s.add({ title: '저장이 느리다', body: '큰 파일에서' }), second = s.add({ title: '둘째', status: 'deferred' });
+  const start = (id: number) => `/api/projects/${s.pid}/issues/${id}/start`, posts = () => s.calls.filter((c) => c.path.endsWith('/start')).length;
+  const startable = `[...document.querySelectorAll('.issue-tasks button')].find(e => e.textContent === '작업으로 전환')`;
   for (let i = 0; i < 10; i++) await s.hub.api('POST', `/projects/${s.pid}/tasks`, { title: `앞선 작업 ${i + 1}`, instructions: '기다림' });
-  const path = `/api/projects/${s.pid}/issues/${issue.id}`;
   await s.open(async (b) => {
-    await b.open(s.at(issue.id));
+    await b.open(s.at(issue));
     await b.wait(`(${el('.issue-tasks .primary')}?.focus(), document.activeElement.textContent === '작업으로 전환')`, '전환 단추');
     await press(b, 'Enter');
     await b.wait(`${field('지시')}?.value === '이슈 10: 저장이 느리다\\n\\n큰 파일에서'`, '이슈를 지시로 옮긴다');
@@ -186,20 +197,21 @@ test('명시적으로 눌러야 기존 등록 경로로 작업을 만들어 연�
     assert.equal(posts(), 0, '창을 여닫는 것만으로는 만들지 않는다');
 
     await b.button('.issue-tasks button', '작업으로 전환');
-    s.fail.match = `POST /api/projects/${s.pid}/tasks`; s.fail.error = '등록할 수 없습니다';
+    Object.assign(s.fail, { match: `POST ${start(issue)}`, error: '등록할 수 없습니다' });
     await b.button('dialog button', '작업 시작');
     await b.text('dialog [role=alert]', '등록할 수 없습니다');
-    assert.deepEqual(issue.taskIds, []);
+    assert.deepEqual([(await s.read(issue)).taskIds, (await s.tasks()).length], [[], 10]);
     s.fail.match = '';
     await fill(b, '작업 제목', '저장 빠르게');
     await fill(b, '폴더', 'repo', 'change');
     await b.js(`(() => { const e = [...document.querySelectorAll('dialog button')].find(e => e.textContent === '작업 시작'); e.click(); e.click(); })()`);
     await b.text('.issue-tasks li', '#B 저장 빠르게');
     await b.text('.issue-title', '진행 중');
-    assert.deepEqual([issue.taskIds, issue.status], [[11], 'in_progress']);
-    assert.equal(posts(), 2, '두 번 눌러도 작업은 하나다 (앞의 하나는 실패)');
-    const made = (await s.tasks()).find((x) => x.id === 11)!;
+    const now = await s.read(issue), made = (await s.tasks()).find((x) => x.id === 11)!;
+    assert.deepEqual([now.taskIds, now.status, posts()], [[11], 'in_progress', 2], '두 번 눌러도 작업은 하나다 (앞의 하나는 실패)');
     assert.deepEqual([made.title, made.label, made.status], ['저장 빠르게', 'repo', 'queued']);
+    await b.text('.issue-tasks', '끝맺지 않은 작업 #B');
+    assert.equal(await b.js(`${startable}.disabled`), true, '끝맺지 않은 작업이 있으면 명령처럼 막는다');
 
     // 연결된 작업으로 가고 돌아온다.
     await b.click('.issue-tasks li a');
@@ -210,34 +222,35 @@ test('명시적으로 눌러야 기존 등록 경로로 작업을 만들어 연�
 
     // 이미 있는 작업을 잇고 푼다. 그사이 다른 곳에서 더한 연결은 지우지 않는다.
     await b.fill('select[aria-label="연결할 기존 작업"]', '10', 'change');
-    issue.taskIds = [11, 3];
+    await s.hub.api('PUT', `/projects/${s.pid}/issues/${issue}/tasks/3`);
     await b.button('.issue-link button', '연결');
     await b.wait(`document.querySelectorAll('.issue-tasks li').length === 3`, '셋째 연결');
-    assert.deepEqual(issue.taskIds, [11, 3, 10]);
+    assert.deepEqual((await s.read(issue)).taskIds, [3, 10, 11]);
     await b.click('button[aria-label="작업 #3 연결 풀기"]');
     await b.wait(`document.querySelectorAll('.issue-tasks li').length === 2`, '연결 풀기');
-    assert.deepEqual(issue.taskIds, [11, 10]);
+    assert.deepEqual((await s.read(issue)).taskIds, [10, 11]);
+    assert.equal((await s.tasks()).find((x) => x.id === 3)!.status, 'queued', '연결만 풀린다');
 
-    // 작업은 만들었지만 이슈에 적지 못했다.
-    await b.open(s.at(second.id));
+    // 보류한 이슈는 다시 연 뒤에만 맡긴다.
+    await b.open(s.at(second));
+    await b.text('.issue-tasks', '보류한 이슈입니다');
+    assert.equal(await b.js(`${startable}.disabled`), true);
+    await b.button('.issue-actions button', '다시 열기');
+    // 작업은 만들었지만 답을 받지 못했다.
     await b.button('.issue-tasks button', '작업으로 전환');
-    s.fail.match = `PATCH ${path.replace('/10', '/11')}`; s.fail.error = '연결 실패';
+    Object.assign(s.fail, { match: `POST ${start(second)}`, lost: true });
     await b.button('dialog button', '작업 시작');
-    await b.text('.issue-tasks [role=alert]', '작업 #C');
-    await b.click('.issues .backlink');
-    await b.click('#issue-10');
-    await b.text('.issue-title h2', '이슈 10');
-    await b.js('history.go(-2)');
-    await b.text('.issue-tasks [role=alert]', '연결하지 못했습니다');
-    assert.equal(await b.js(`[...document.querySelectorAll('.issue-tasks button')].some(e => e.textContent === '작업으로 전환')`), false);
-    s.fail.match = '';
-    await b.button('.issue-tasks button', '다시 연결');
+    await b.text('dialog [role=alert]', '이미 등록되었을 수 있으니');
     await b.text('.issue-tasks li', '#C 둘째');
-    assert.deepEqual([second.taskIds, second.status, posts()], [[12], 'in_progress', 3]);
-    assert.equal((await s.tasks()).length, 12);
+    Object.assign(s.fail, { match: '', lost: false });
+    await b.button('dialog button', '작업 시작');
+    await b.text('dialog [role=alert]', '끝맺지 않은 작업이 있습니다: #C');
+    await press(b, 'Escape');
+    const after = await s.read(second);
+    assert.deepEqual([after.taskIds, after.status, (await s.tasks()).length], [[12], 'in_progress', 12]);
 
-    s.add({ id: 50, projectId: s.bare, title: '폴더 없음' });
-    await b.open(`/p/${s.bare}/issues/50`);
+    const bare = s.add({ projectId: s.bare, title: '폴더 없음' });
+    await b.open(`/p/${s.bare}/issues/${bare}`);
     await b.text('.issue-tasks', '폴더를 연결하면');
     assert.equal(await b.js(`${el('.issue-tasks .primary')}.disabled`), true);
   });
@@ -245,8 +258,9 @@ test('명시적으로 눌러야 기존 등록 경로로 작업을 만들어 연�
 
 test('좁은 화면에서도 이슈 목록과 등록, 상세, 전환 창이 넘치지 않고 누를 자리가 넉넉하다', { timeout }, async (t) => {
   const s = await stage(t), long = '아주긴제목'.repeat(30);
-  s.add({ title: long, body: `${'x'.repeat(300)}\n\n| a | b |\n|-|-|\n| 1 | 2 |`, priority: 'urgent', taskIds: [1, 137] });
   await s.hub.api('POST', `/projects/${s.pid}/tasks`, { title: long, instructions: '기다림' });
+  s.oldTask(137);
+  s.add({ title: long, body: `${'x'.repeat(300)}\n\n| a | b |\n|-|-|\n| 1 | 2 |`, priority: 'urgent', taskIds: [137] });
   await s.open(async (b) => {
     await b.send('Emulation.setTouchEmulationEnabled', { enabled: true });
     for (const width of [320, 375]) {
@@ -262,10 +276,16 @@ test('좁은 화면에서도 이슈 목록과 등록, 상세, 전환 창이 넘�
       await b.button('.issue-tasks button', '작업으로 전환');
       await b.text('dialog', '작업 시작');
       await fits('전환'); await roomy('전환');
+      await press(b, 'Escape');
+      await b.button('.issue-actions button', '보류');
+      await b.text('.issue-tasks', '보류한 이슈입니다');
+      await fits('막힌 전환'); await roomy('막힌 전환');
+      await b.button('.issue-actions button', '다시 열기');
+      await b.text('.issue-title', '열림');
       await b.open(`${s.at()}/new`);
       await b.text('.issues', '기록만 남깁니다');
       await fits('등록'); await roomy('등록');
     }
   });
-  await eventually(() => s.writes().length === 0, '보기만 해서는 바꾸지 않는다');
+  assert.ok(s.writes().every((c) => c.method === 'PATCH'), '작업은 만들지 않는다');
 });

@@ -58,7 +58,7 @@ Actions:
 - task.done {task,reason?}: settle a task as done when its result is good enough.
 - task.stop {task}
 - task.read {task}: state and full report.
-- aoz with run "issue list" {query?,status?}, "issue show" {issue}, "issue create" {title,body?,type?,priority?}, "issue update" {issue,status?,...} or "issue start" {issue,folder?,instructions?,...}: this project's issue tracker. Issues are never shown to you unasked, so look one up when the person brings it up; help explains the rest. Recording or changing an issue starts nothing: use issue start, which makes and links a task, only when the person wants that issue worked on. Issue numbers are decimal and separate from task numbers; write "issue 12", without #.
+- aoz with run "issue list" {query?,status?}, "issue show" {issue}, "issue create" {title,body?,type?,priority?}, "issue update" {issue,status?,...}, "issue link" {issue,task} or "issue start" {issue,folder?,instructions?,...}: this project's issue tracker. Issues are never shown to you unasked, so look one up when the person brings it up; help explains the rest. Recording or changing an issue starts nothing: use issue start, which makes and links a task, only when the person wants that issue worked on. Issue numbers are decimal and separate from task numbers; write "issue 12", without #.
 ${COMMON_ACTIONS}
 
 Tasks:

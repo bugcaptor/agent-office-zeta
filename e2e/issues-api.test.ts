@@ -52,6 +52,7 @@ test('이슈를 등록하고 찾고 고치며 프로젝트끼리 섞이지 않�
   assert.deepEqual(found({ q: '버튼이 dark' }), []);
   assert.deepEqual(found({ q: '100%' }), [first.id]);
   for (const q of ['%', '_', '\\', "'"]) assert.deepEqual(found({ q }), q === '%' ? [first.id] : [], `${q}는 글자 그대로 찾는다`);
+  assert.deepEqual([found({ q: `이슈 ${first.id}` }), found({ q: '재현'.normalize('NFD') }), found({ q: 'DARK THEME' })], [[first.id], [first.id], [second.id]], '번호, 자모로 나뉜 한글, 대소문자');
   assert.deepEqual(found({ type: 'bug' }), [first.id]);
   assert.deepEqual(found({ type: ['bug', 'idea'], status: 'deferred' }), [second.id]);
   assert.deepEqual(found({ priority: 'low' }), []);
@@ -66,6 +67,10 @@ test('이슈를 등록하고 찾고 고치며 프로젝트끼리 섞이지 않�
   assert.deepEqual(issues.update(a, first.id, { taskIds: [t2, t2] }).taskIds, [t2]);
   assert.deepEqual(issues.update(a, first.id, { body: '' }).taskIds, [t2], '보내지 않은 연결은 그대로다');
   assert.deepEqual(issues.update(a, first.id, { taskIds: [] }).taskIds, []);
+  assert.deepEqual([issues.setLink(a, first.id, t2, true).taskIds, issues.setLink(a, first.id, t1, true).taskIds, issues.setLink(a, first.id, t1, true).taskIds, issues.setLink(a, first.id, t2, false).taskIds, issues.setLink(a, first.id, t1, false).taskIds],
+    [[t2], [t1, t2], [t1, t2], [t1], []], '하나씩 잇고 풀면 나머지는 그대로다');
+  for (const task of [foreign, 999, NaN]) assert.throws(() => issues.setLink(a, first.id, task, true), refused(400, /없는 작업/));
+  assert.throws(() => issues.setLink(b, first.id, foreign, true), refused(404));
   assert.throws(() => { for (let i = 0; i < 2; i++) store.insert('issue_tasks', { issue_id: first.id, task_id: t1 }); }, /UNIQUE/);
 
   // 다른 프로젝트의 이슈와 작업에는 닿지 않는다.
@@ -142,7 +147,7 @@ test('HTTP로 이슈를 관리하고 재시작과 프로젝트 삭제에도 맞�
   const other = await hub.api('POST', at(b), { title: '검색', type: 'feature' });
   assert.deepEqual(Object.keys(bug).sort(), ['body', 'createdAt', 'id', 'priority', 'projectId', 'status', 'taskIds', 'title', 'type', 'updatedAt']);
   assert.deepEqual(await hub.api('GET', at(a)), { issues: [idea, bug] });
-  assert.deepEqual(await hub.api('GET', at(a, `/${bug.id}`)), bug);
+  assert.deepEqual(await hub.api('GET', at(a, `/${bug.id}`)), { ...bug, tasks: [] });
   const found = async (q: string) => ids((await hub.api('GET', at(a, `?${q}`))).issues);
   assert.deepEqual(await found(`q=${encodeURIComponent('검색 &')}`), [bug.id]);
   assert.deepEqual(await found('type=bug,idea&priority=normal'), [idea.id]);
@@ -158,17 +163,25 @@ test('HTTP로 이슈를 관리하고 재시작과 프로젝트 삭제에도 맞�
     await hub.api('GET', at(a, `/${key}`), undefined, 404);
     await hub.api('PATCH', at(a, `/${key}`), { title: 'x' }, 404);
   }
+  assert.deepEqual((await hub.api('GET', at(a, `/${bug.id}`))).tasks, [{ id: task, title: 'Fixture job: after', status: 'queued' }]);
+  assert.deepEqual((await hub.api('DELETE', at(a, `/${bug.id}/tasks/${task}`))).taskIds, []);
+  await hub.api('PUT', at(a, `/${bug.id}/tasks/${foreign}`), undefined, 400);
+  await hub.api('PUT', at(a, `/${other.id}/tasks/${task}`), undefined, 404);
+  await hub.api('POST', at(a, `/${other.id}/start`), { instructions: '탈취' }, 404);
+  const relinked = await hub.api('PUT', at(a, `/${bug.id}/tasks/${task}`));
+  assert.deepEqual(relinked, { ...linked, updatedAt: relinked.updatedAt });
   await hub.api('GET', at('prj_none'), undefined, 404);
   await hub.api('POST', at('prj_none'), { title: 'x' }, 404);
 
   const status = (method: string, path: string, headers: Record<string, string>) => hub.request(method, path, { title: '거절' }, headers).then((r) => r.status);
-  for (const [method, path] of [['POST', at(a)], ['PATCH', at(a, `/${bug.id}`)]]) {
+  for (const path of [at(a), at(a, `/${bug.id}`)]) assert.equal((await hub.request('GET', path, undefined, { 'x-aoz-run': 'run_x' })).status, 403, '세션은 자기 프로젝트만 보도록 /control로 온다');
+  for (const [method, path] of [['POST', at(a)], ['PATCH', at(a, `/${bug.id}`)], ['POST', at(a, `/${idea.id}/start`)], ['PUT', at(a, `/${idea.id}/tasks/${task}`)], ['DELETE', at(a, `/${bug.id}/tasks/${task}`)]]) {
     assert.equal(await status(method, path, { 'x-aoz-run': 'run_x' }), 403, '작업 세션');
     assert.equal(await status(method, path, { 'x-aoz': '' }), 403, 'x-aoz 헤더 없음');
     assert.equal(await status(method, path, { origin: 'http://other.invalid' }), 403, '다른 사이트');
   }
   await hub.stop(); await hub.start();
-  assert.deepEqual(await hub.api('GET', at(a)), { issues: [idea, linked] });
+  assert.deepEqual(await hub.api('GET', at(a)), { issues: [idea, relinked] });
 
   await hub.api('POST', `/tasks/${task}/stop`);
   await hub.api('DELETE', `/projects/${a}`);

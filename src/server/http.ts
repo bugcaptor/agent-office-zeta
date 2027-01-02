@@ -13,7 +13,6 @@ import { backendId } from '../device/device.ts';
 import { readCharacters, zip, zipName } from '../hub/character.ts';
 import { Control, type Parts } from '../hub/control.ts';
 import { IMAGE_BACKENDS, PREVIEW_SCOPE, type BusEvent } from '../hub/engine.ts';
-import { Issues } from '../hub/issues.ts';
 import { listProjects, orderProjects } from '../hub/projects.ts';
 import type { Message, Project, Task } from '../hub/store.ts';
 import { lastTaskExecution, taskDisplay } from '../hub/task-display.ts';
@@ -551,15 +550,27 @@ export class HttpHub {
       return new ArtifactMedia(() => artifacts.handle(pid, key), name, q.get('download') === '1');
     });
 
-    // 이슈. 적어 둘 뿐 작업을 배정하거나 에이전트를 부르지 않는다. 목록과 본문은 여기서만 주고 프로젝트 응답에는 넣지 않는다.
-    const issues = new Issues(store), issue = (key: string): number => (/^\d+$/.test(key) ? Number(key) : NaN);
-    on('GET', '/projects/:id/issues', (_r, [pid], q) => {
+    // 이슈. start만 작업을 만든다. 목록과 본문은 여기서만 주고 프로젝트 응답에는 넣지 않는다. 세션은 자기 프로젝트만 보도록 /control로 온다.
+    const issue = (key: string): number => (/^\d+$/.test(key) ? Number(key) : NaN);
+    on('GET', '/projects/:id/issues', (req, [pid], q) => {
+      person(req);
       const many = (name: string): string[] => q.getAll(name).flatMap((v) => v.split(',')).filter(Boolean);
-      return { issues: issues.list(pid, { q: q.get('q') ?? '', type: many('type'), priority: many('priority'), status: many('status') }) };
+      return { issues: c.issues.list(pid, { q: q.get('q') ?? '', type: many('type'), priority: many('priority'), status: many('status') }) };
     });
-    on('POST', '/projects/:id/issues', async (req, [pid]) => { person(req); const made = issues.create(pid, await json(req)); c.changed(pid); return made; });
-    on('GET', '/projects/:id/issues/:key', (_r, [pid, key]) => issues.get(pid, issue(key)));
-    on('PATCH', '/projects/:id/issues/:key', async (req, [pid, key]) => { person(req); const now = issues.update(pid, issue(key), await json(req)); c.changed(pid); return now; });
+    on('POST', '/projects/:id/issues', async (req, [pid]) => { person(req); return c.createIssue(pid, await json(req)); });
+    on('GET', '/projects/:id/issues/:key', (req, [pid, key]) => {
+      person(req);
+      const i = c.issues.get(pid, issue(key));
+      return { ...i, tasks: c.issueTasks(i).map(({ id, title, status }) => ({ id, title, status })) };
+    });
+    on('PATCH', '/projects/:id/issues/:key', async (req, [pid, key]) => { person(req); return c.updateIssue(pid, issue(key), await json(req)); });
+    on('POST', '/projects/:id/issues/:key/start', async (req, [pid, key]) => {
+      person(req);
+      const { title, instructions, folder, again } = (await json(req)) ?? {};
+      return { id: c.beginIssue(c.issues.get(pid, issue(key)), { title, instructions, folder, again }) };
+    });
+    on('PUT', '/projects/:id/issues/:key/tasks/:task', (req, [pid, key, tid]) => { person(req); return c.linkIssue(pid, issue(key), issue(tid), true); });
+    on('DELETE', '/projects/:id/issues/:key/tasks/:task', (req, [pid, key, tid]) => { person(req); return c.linkIssue(pid, issue(key), issue(tid), false); });
 
     on('POST', '/projects/:id/retry', (_r, [pid]) => engine.retry(pid));
     on('POST', '/projects/:id/stop', (_r, [pid]) => engine.stopTurn(pid));

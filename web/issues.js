@@ -16,8 +16,6 @@ const options = (labels) => Object.entries(labels).map(([k, v]) => html`<option 
 // 탭이나 이슈를 옮겨 다녀도 고른 조건과 쓰던 글은 이 창이 열린 동안 남는다.
 const filters = new Map(), drafts = new Map();
 const ALL = { q: '', type: '', priority: '', status: '' };
-/** 시작했지만 이슈에 적지 못한 작업. 화면을 떠났다 와도 다시 연결할 수 있고, 작업을 두 번 만들지 않는다. */
-const stranded = new Map();
 /** 방금 보던 이슈. 목록으로 돌아오면 그 줄에 초점을 돌려준다. */
 let left = null;
 
@@ -25,7 +23,8 @@ function useKept(map, key, initial) {
   const [, draw] = useState(0);
   return [map.get(key) ?? initial, (v) => { if (v === null) map.delete(key); else map.set(key, v); draw((n) => n + 1); }];
 }
-const useIssue = (pid, path) => useData(path, (e) => (e.type === 'issue' && e.projectId === pid) || (e.type === 'project' && e.id === pid), 400);
+/** 대화가 오가는 동안에는 다시 읽지 않는다. 연결된 작업의 상태를 보이는 상세만 작업 소식도 듣는다. */
+const useIssue = (pid, path, tasks = false) => useData(path, (e) => (e.type === 'issue' || (tasks && e.type === 'task')) && e.projectId === pid, 400);
 const unfocused = () => document.activeElement === document.body;
 
 export function IssuesTab({ pid, sub, view }) {
@@ -40,11 +39,11 @@ const Tags = ({ issue: i }) => html`<span class="issue-tags"><span class=${`issu
 const Failed = ({ error, reload }) => html`<div class="buttons" role="alert"><p class="bad-text">이슈를 읽지 못했습니다: ${error}</p><button type="button" onClick=${reload}>다시 읽기</button></div>`;
 
 // ── 목록
+// 낱말로 찾는 법과 차례는 허브의 src/hub/issues.ts(aoz issue list)와 같아야 한다.
 const plain = (s) => String(s ?? '').normalize('NFC').toLowerCase();
 function matches(i, f) {
-  const q = plain(f.q).trim();
-  return (!f.type || i.type === f.type) && (!f.priority || i.priority === f.priority) && (!f.status || (f.status === 'active' ? ACTIVE.includes(i.status) : i.status === f.status))
-    && (!q || [i.title, i.body, issueNumber(i.id)].some((s) => plain(s).includes(q)));
+  const words = plain(f.q).split(/\s+/).filter(Boolean), text = words.length ? plain(`${issueNumber(i.id)}\n${i.title}\n${i.body}`) : '';
+  return (!f.type || i.type === f.type) && (!f.priority || i.priority === f.priority) && (!f.status || (f.status === 'active' ? ACTIVE.includes(i.status) : i.status === f.status)) && words.every((w) => text.includes(w));
 }
 const order = (a, b) => ENDED.includes(a.status) - ENDED.includes(b.status) || RANK.indexOf(a.priority) - RANK.indexOf(b.priority) || b.updatedAt - a.updatedAt || b.id - a.id;
 
@@ -94,12 +93,13 @@ function IssueForm({ form, set, busy, error, submit, onSubmit, onCancel, status 
 }
 /** 저장하는 동안 다른 화면으로 옮겼으면 끌어오지 않는다. */
 function useSave() {
-  const [busy, setBusy] = useState(false), [error, setError] = useState(''), here = useRef(true);
+  const [busy, setBusy] = useState(false), [error, setError] = useState(''), here = useRef(true), going = useRef(false);
   useEffect(() => () => { here.current = false; }, []);
   return { busy, error, save: async (fn, done) => {
-    setBusy(true); setError('');
+    if (going.current) return; // 다시 그리기 전에 또 누른 것
+    going.current = true; setBusy(true); setError('');
     try { const v = await fn(); if (here.current) await done(v); } catch (e) { setError(e.message); }
-    setBusy(false);
+    going.current = false; setBusy(false);
   } };
 }
 
@@ -123,15 +123,9 @@ function EditIssue({ issue, path, edits, setEdits, reload }) {
 }
 
 // ── 상세
-/** 목록을 통째로 바꾸는 값이므로 방금 읽은 이슈에 얹는다. 작업이 시작되면 아직 손대지 않은 이슈는 진행 중이 된다. */
-async function connect(path, tid, started) {
-  const now = await api('GET', path);
-  await api('PATCH', path, { taskIds: [...new Set([...now.taskIds, tid])], ...(started && ['open', 'deferred'].includes(now.status) ? { status: 'in_progress' } : {}) });
-}
-
 function IssueView({ pid, id, view }) {
-  const key = `${pid}/${id}`, path = `/projects/${pid}/issues/${id}`, { data: issue, error, reload } = useIssue(pid, path);
-  const [edits, setEdits] = useKept(drafts, key, null), [lost, setLost] = useKept(stranded, key, null), [converting, convert] = useState(false), [busy, run] = useBusy();
+  const key = `${pid}/${id}`, path = `/projects/${pid}/issues/${id}`, { data: issue, error, reload } = useIssue(pid, path, true);
+  const [edits, setEdits] = useKept(drafts, key, null), [converting, convert] = useState(false), [busy, run] = useBusy();
   const heading = useRef(null), ready = !!issue;
   useEffect(() => { left = id; }, []);
   // 눌렀던 링크나 단추가 사라지면 키보드와 화면 낭독기가 자리를 잃으므로 제목으로 옮긴다.
@@ -141,8 +135,10 @@ function IssueView({ pid, id, view }) {
   if (edits) return pane(html`<${EditIssue} issue=${issue} path=${path} edits=${edits} setEdits=${setEdits} reload=${reload} />`);
   const act = (fn, done) => run(async () => { await fn(); await reload(); }, done);
   const turn = (status, label, done) => html`<button type="button" disabled=${busy} onClick=${() => act(() => api('PATCH', path, { status }), done)}>${label}</button>`;
-  const ended = ENDED.includes(issue.status), adrift = lost && !issue.taskIds.includes(lost) ? lost : null;
-  const blocked = view.project.archived ? '보관한 프로젝트에서는 작업을 시작할 수 없습니다.' : !view.folders.length ? '설정에서 폴더를 연결하면 작업으로 전환할 수 있습니다.' : '';
+  const ended = ENDED.includes(issue.status), link = (method, tid) => api(method, `${path}/tasks/${tid}`);
+  const tasks = issue.tasks.map((t) => view.tasks.find((x) => x.id === t.id) ?? t); // 오래된 작업은 프로젝트 응답에 없다
+  const unfinished = tasks.filter((t) => !['done', 'stopped'].includes(t.status));
+  const blocked = view.project.archived ? '보관한 프로젝트에서는 작업을 시작할 수 없습니다.' : issue.status === 'deferred' ? '보류한 이슈입니다. 다시 열면 작업으로 전환할 수 있습니다.' : unfinished.length ? `끝맺지 않은 작업 ${unfinished.map((t) => taskNumber(t.id)).join(', ')}이(가) 있습니다. 그 작업에 이어서 지시하거나, 끝맺거나 중단하세요.` : !view.folders.length ? '설정에서 폴더를 연결하면 작업으로 전환할 수 있습니다.' : '';
   return pane(html`${error && html`<${Failed} error=${error} reload=${reload} />`}
     <div class="stack issue-title"><h2 ref=${heading} tabindex="-1"><span class="issue-number">${issueNumber(issue.id)}</span> ${issue.title}</h2><${Tags} issue=${issue} />
       <small>${when(issue.createdAt)} 등록 · ${when(issue.updatedAt)} 수정</small></div>
@@ -152,12 +148,11 @@ function IssueView({ pid, id, view }) {
       ${issue.status === 'resolved' && turn('closed', '이슈 닫기', '이슈를 닫았습니다')}</div>
     ${issue.body.trim() ? html`<${MediaScope} pid=${pid} className="issue-body" detail=${ArtifactDetail}><${Markdown} text=${issue.body} /><${LinkedFiles} text=${issue.body} pid=${pid} /><//>` : html`<p class="dim">적어 둔 내용이 없습니다.</p>`}
     <section class="stack issue-tasks" aria-label="연결된 작업"><h3>연결된 작업</h3>
-      ${issue.taskIds.length ? html`<ul>${issue.taskIds.map((tid) => { const t = view.tasks.find((x) => x.id === tid); return html`<li key=${tid}><${Link} to=${`/p/${pid}/tasks/${tid}`}><b><span class="task-number">${taskNumber(tid)}</span> ${t?.title ?? '작업 기록 보기'}</b>${t && html`<small>${taskStatus(t) ?? '만료'}</small>`}<//>
-        <button type="button" class="ghost" disabled=${busy} aria-label=${`작업 ${taskNumber(tid)} 연결 풀기`} title="연결 풀기" onClick=${() => act(async () => { const now = await api('GET', path); await api('PATCH', path, { taskIds: now.taskIds.filter((x) => x !== tid) }); }, '연결을 풀었습니다. 작업은 그대로입니다')}><${Icon} name="close" /></button></li>`; })}</ul>` : html`<p class="dim">연결된 작업이 없습니다.</p>`}
-      ${adrift ? html`<div class="hold" role="alert"><p>작업 <${Link} to=${`/p/${pid}/tasks/${adrift}`}>${taskNumber(adrift)}<//>은(는) 등록했지만 이 이슈에 연결하지 못했습니다.</p><div class="buttons"><button type="button" disabled=${busy} onClick=${() => act(async () => { await connect(path, adrift, true); setLost(null); }, '작업을 연결했습니다')}>다시 연결</button></div></div>`
-        : !ended && html`<div class="buttons"><button type="button" class="primary" disabled=${busy || !!blocked} onClick=${() => convert(true)}><${Icon} name="run" />작업으로 전환</button>${blocked && html`<small>${blocked}</small>`}</div>`}
-      <${LinkTask} tasks=${view.tasks.filter((t) => !issue.taskIds.includes(t.id))} busy=${busy} onLink=${(tid) => act(() => connect(path, tid, false), '작업을 연결했습니다')} /></section>
-    ${converting && html`<${Convert} pid=${pid} issue=${issue} path=${path} view=${view} onStarted=${setLost} onClose=${() => convert(false)} reload=${reload} />`}`);
+      ${issue.taskIds.length ? html`<ul>${tasks.map((t) => { const tid = t.id; return html`<li key=${tid}><${Link} to=${`/p/${pid}/tasks/${tid}`}><b><span class="task-number">${taskNumber(tid)}</span> ${t.title}</b><small>${taskStatus(t) ?? t.status}</small><//>
+        <button type="button" class="ghost" disabled=${busy} aria-label=${`작업 ${taskNumber(tid)} 연결 풀기`} title="연결 풀기" onClick=${() => act(() => link('DELETE', tid), '연결을 풀었습니다. 작업은 그대로입니다')}><${Icon} name="close" /></button></li>`; })}</ul>` : html`<p class="dim">연결된 작업이 없습니다.</p>`}
+      ${!ended && html`<div class="buttons"><button type="button" class="primary" disabled=${busy || !!blocked} onClick=${() => convert(true)}><${Icon} name="run" />작업으로 전환</button>${blocked && html`<small>${blocked}</small>`}</div>`}
+      <${LinkTask} tasks=${view.tasks.filter((t) => !issue.taskIds.includes(t.id))} busy=${busy} onLink=${(tid) => act(() => link('PUT', tid), '작업을 연결했습니다')} /></section>
+    ${converting && html`<${Convert} issue=${issue} path=${path} view=${view} tasks=${tasks} onClose=${() => convert(false)} reload=${reload} />`}`);
 }
 
 function LinkTask({ tasks, busy, onLink }) {
@@ -166,31 +161,32 @@ function LinkTask({ tasks, busy, onLink }) {
   return html`<form class="issue-link" onSubmit=${(e) => { e.preventDefault(); if (id && !busy) { onLink(id); pick(''); } }}><select aria-label="연결할 기존 작업" value=${id ?? ''} onChange=${(e) => pick(e.target.value)}><option value="">기존 작업 고르기</option>${tasks.map((t) => html`<option key=${t.id} value=${t.id}>${taskNumber(t.id)} ${t.title}</option>`)}</select><button disabled=${busy || !id}>연결</button></form>`;
 }
 
-/** 작업은 여기서 누를 때만, 다른 작업과 같은 등록 경로로 만든다. */
-function Convert({ pid, issue, path, view, onStarted, onClose, reload }) {
-  const [title, setTitle] = useState(issue.title), [text, setText] = useState(`${issueNumber(issue.id)}: ${issue.title}${issue.body.trim() ? `\n\n${issue.body.trim()}` : ''}`), [folder, setFolder] = useState('');
+/** 작업은 여기서 누를 때만 만든다. 등록과 연결은 허브가 한 번에 하며, 겹친 시작은 거절한다. */
+function Convert({ issue, path, view, tasks, onClose, reload }) {
+  const [title, setTitle] = useState(issue.title.slice(0, 120)), [text, setText] = useState(`${issueNumber(issue.id)}: ${issue.title}${issue.body.trim() ? `\n\n${issue.body.trim()}` : ''}`), [folder, setFolder] = useState('');
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), going = useRef(false);
-  const working = view.tasks.filter((t) => issue.taskIds.includes(t.id) && ['queued', 'running'].includes(t.status));
+  const done = tasks.filter((t) => t.status === 'done').map((t) => taskNumber(t.id));
   const close = () => { if (!going.current) onClose(); };
   const start = async (e) => {
     e.preventDefault();
     if (going.current || !title.trim() || !text.trim()) return;
     going.current = true; setBusy(true); setError('');
-    let id;
-    try { ({ id } = await api('POST', `/projects/${pid}/tasks`, { title: title.trim(), instructions: text, ...(folder && { folder }) })); }
-    catch (err) {
+    try {
+      // 끝낸 작업이 있다는 안내를 보고 누른 것만 다시 맡기겠다는 뜻이다.
+      const { id } = await api('POST', `${path}/start`, { title: title.trim(), instructions: text, ...(folder && { folder }), ...(done.length && { again: true }) });
+      toast(`작업 ${taskNumber(id)}을(를) 등록하고 연결했습니다`);
+    } catch (err) {
+      await reload(); // 그사이 다른 곳에서 시작했거나 답만 받지 못했으면 연결된 작업이 보인다
       going.current = false; setBusy(false);
-      setError(err.status ? err.message : `${err.message} 작업이 이미 등록되었을 수 있으니 작업 탭을 확인한 뒤 다시 시도하세요.`);
+      setError(err.status ? err.message : `${err.message} 작업이 이미 등록되었을 수 있으니 연결된 작업을 확인한 뒤 다시 시도하세요.`);
       return;
     }
-    onStarted(id);
-    try { await connect(path, id, true); onStarted(null); toast(`작업 ${taskNumber(id)}을(를) 등록하고 연결했습니다`); } catch (err) { toast(err.message, true); }
     await reload();
     onClose();
   };
   return html`<${Dialog} title="작업으로 전환" onClose=${close}><form class="stack issue-convert" onSubmit=${start}>
     <p>누르면 작업을 대기열에 등록하고 조건이 맞으면 바로 시작합니다. 이 이슈는 진행 중으로 바뀝니다.</p>
-    ${working.length > 0 && html`<p class="outside">이미 끝나지 않은 작업 ${working.map((t) => taskNumber(t.id)).join(', ')}이(가) 연결되어 있습니다.</p>`}
+    ${done.length > 0 && html`<p class="outside">이 이슈로 끝낸 작업 ${done.join(', ')}이(가) 있습니다. 시작하면 새 작업을 하나 더 만듭니다.</p>`}
     <${Field} label="작업 제목"><input required maxlength="120" value=${title} onInput=${(e) => setTitle(e.target.value)} /><//>
     <${Field} label="폴더"><select value=${folder} onChange=${(e) => setFolder(e.target.value)}><option value="">우선순위에 따라 자동</option>${view.folders.map((l) => html`<option key=${l.label} value=${l.label}>${l.label}</option>`)}</select><//>
     <${Field} label="지시" hint="작업자는 이 지시와 폴더만 봅니다. 필요한 것을 모두 적으세요."><textarea required rows="9" value=${text} onInput=${(e) => setText(e.target.value)} /><//>

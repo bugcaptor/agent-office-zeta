@@ -15,13 +15,20 @@ export interface Issue {
   taskIds: number[];
   createdAt: number; updatedAt: number;
 }
-/** q의 낱말은 제목이나 본문에 모두 있어야 한다. 나머지는 준 값 가운데 하나와 같으면 된다. */
+/** q의 낱말은 이슈 번호, 제목, 본문에 모두 있어야 한다. 나머지는 준 값 가운데 하나와 같으면 된다. */
 export interface IssueFilters { q?: string; type?: string | string[]; priority?: string | string[]; status?: string | string[] }
 
 const TITLE_CHARS = 200, BODY_CHARS = 20_000, QUERY_CHARS = 200;
 const KINDS = { type: ISSUE_TYPES, priority: ISSUE_PRIORITIES, status: ISSUE_STATUSES } as const;
 type Kind = keyof typeof KINDS;
 const KIND_NAMES = Object.keys(KINDS) as Kind[];
+/** 아직 처리할 이슈. 화면과 명령의 목록이 처음에 보여 주고, 작업으로 맡길 수 있는 상태다. */
+export const ACTIVE: readonly IssueStatus[] = ['open', 'in_progress'];
+/** 대소문자와 한글 자모의 표기를 가리지 않는다. 화면의 검색(web/issues.js)과 같아야 한다. */
+const plain = (v: string): string => v.normalize('NFC').toLowerCase();
+const ended = (i: Issue): number => Number(i.status === 'resolved' || i.status === 'closed');
+/** 끝난 것은 뒤로, 급한 것과 최근에 고친 것을 앞으로. 화면의 차례와 같아야 한다. */
+export const byUrgency = (a: Issue, b: Issue): number => ended(a) - ended(b) || ISSUE_PRIORITIES.indexOf(a.priority) - ISSUE_PRIORITIES.indexOf(b.priority) || b.updatedAt - a.updatedAt || b.id - a.id;
 
 interface Row { id: number; project_id: string; title: string; body: string; type: IssueType; priority: IssuePriority; status: IssueStatus; task_ids: string; created_at: number; updated_at: number }
 type Fields = Partial<Pick<Issue, 'title' | 'body' | 'type' | 'priority' | 'status' | 'taskIds'>>;
@@ -74,12 +81,8 @@ export class Issues {
     }
     const q = filters.q ?? '';
     if (typeof q !== 'string' || q.length > QUERY_CHARS) throw new HttpError(400, `검색어는 ${QUERY_CHARS}자까지입니다`);
-    for (const word of new Set(q.split(/\s+/).filter(Boolean))) {
-      const like = `%${word.replace(/[\\%_]/g, '\\$&')}%`;
-      where.push(`(i.title LIKE ? ESCAPE '\\' OR i.body LIKE ? ESCAPE '\\')`);
-      args.push(like, like);
-    }
-    return this.store.all<Row>(`${SELECT} WHERE ${where.join(' AND ')} ORDER BY i.id DESC`, ...args).map(view);
+    const words = plain(q).split(/\s+/).filter(Boolean), all = this.store.all<Row>(`${SELECT} WHERE ${where.join(' AND ')} ORDER BY i.id DESC`, ...args).map(view);
+    return words.length ? all.filter((i) => { const text = plain(`이슈 ${i.id}\n${i.title}\n${i.body}`); return words.every((w) => text.includes(w)); }) : all;
   }
 
   /** 다른 프로젝트의 이슈는 없는 것과 똑같이 답한다. */
@@ -115,6 +118,24 @@ export class Issues {
     });
   }
 
+  /** 작업 하나만 잇거나 푼다. 그사이 다른 곳에서 바꾼 나머지 연결은 건드리지 않는다. */
+  setLink(projectId: string, id: number, task: number, linked: boolean): Issue {
+    return this.store.tx(() => {
+      const old = this.get(projectId, id);
+      if (old.taskIds.includes(task) === linked) return old;
+      if (linked) this.attach(projectId, id, task);
+      else this.store.run('DELETE FROM issue_tasks WHERE issue_id=? AND task_id=?', id, task);
+      this.store.update('issues', { id }, { updated_at: Date.now() });
+      return this.get(projectId, id);
+    });
+  }
+
+  /** 이 이슈로 만든 작업을 잇고 진행 중으로 바꾼다. 작업을 만드는 트랜잭션 안에서 불러, 둘 가운데 하나만 남지 않게 한다. */
+  begin(projectId: string, id: number, task: number): void {
+    this.attach(projectId, id, task);
+    this.store.update('issues', { id }, { status: 'in_progress', updated_at: Date.now() });
+  }
+
   private project(id: string): { solo: number } {
     const p = this.store.project(id);
     if (!p) throw new HttpError(404, '없는 프로젝트입니다');
@@ -123,9 +144,10 @@ export class Issues {
 
   private link(projectId: string, id: number, taskIds: number[]): void {
     this.store.run('DELETE FROM issue_tasks WHERE issue_id=?', id);
-    for (const task of taskIds) {
-      if (this.store.task(task)?.project_id !== projectId) throw new HttpError(400, `이 프로젝트에 없는 작업입니다: ${task}`);
-      this.store.insert('issue_tasks', { issue_id: id, task_id: task });
-    }
+    for (const task of taskIds) this.attach(projectId, id, task);
+  }
+  private attach(projectId: string, id: number, task: number): void {
+    if (!Number.isSafeInteger(task) || this.store.task(task)?.project_id !== projectId) throw new HttpError(400, `이 프로젝트에 없는 작업입니다: ${task}`);
+    this.store.insert('issue_tasks', { issue_id: id, task_id: task });
   }
 }

@@ -43,6 +43,7 @@ export type BusEvent =
   | { type: 'task'; projectId: string; id: number }
   | { type: 'worktree-policy'; projectId?: string }
   | { type: 'task-queue' }
+  | { type: 'issue'; projectId: string; id: number }
   | { type: 'usage'; projectId: string }
   | { type: 'devices' }
   | Notification
@@ -849,7 +850,8 @@ export class Engine {
   }
 
   /** folder를 빼면 우선순위에 따라 고른다. 준 값이 틀렸으면 다른 폴더로 바꾸지 않고 거절한다. */
-  startTask(pid: string, a: { folder?: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string; readOnly?: unknown } & WorktreeInput, hops = 0, actor: Actor = 'browser'): number {
+  /** also: 작업과 함께 남거나 함께 사라져야 하는 기록을 같은 트랜잭션에서 남긴다. */
+  startTask(pid: string, a: { folder?: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string; readOnly?: unknown } & WorktreeInput, hops = 0, actor: Actor = 'browser', also?: (tid: number) => void): number {
     const p = this.store.project(pid)!, links = this.store.folders(pid), auto = a.folder === undefined, given = auto ? undefined : links.find((f) => f.label === a.folder);
     if (p.archived || p.solo) throw new HttpError(409, '활성 프로젝트에만 작업을 등록할 수 있습니다');
     this.checkHops(hops, actor);
@@ -869,6 +871,7 @@ export class Engine {
       this.goals.audit(tid, actor, auto ? `등록: 우선순위에 따라 ${folder.label} 폴더를 고름` : '등록');
       this.logTask(tid, 'user', String(a.instructions));
       this.setTaskChain(tid, { ...START, hops });
+      also?.(tid);
       return tid;
     });
     this.pump(pid);

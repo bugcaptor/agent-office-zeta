@@ -11,7 +11,7 @@ import { Characters, pickFace } from './characters.ts';
 import type { Devices, DeviceView } from './devices.ts';
 import { IMAGE_BACKENDS, type Caller, type Engine, type SessionCaller } from './engine.ts';
 import type { Brain } from './fallback.ts';
-import { ISSUE_PRIORITIES, ISSUE_STATUSES, ISSUE_TYPES, Issues, type Issue } from './issues.ts';
+import { ACTIVE, byUrgency, ISSUE_PRIORITIES, ISSUE_STATUSES, ISSUE_TYPES, Issues, type Issue } from './issues.ts';
 import type { Hold } from './quota.ts';
 import type { Character, Message, Project, RunRow, Store, Task } from './store.ts';
 import type { Actor } from './task-goals.ts';
@@ -304,39 +304,40 @@ export class Control {
   issueLine(i: Issue): object {
     return { id: i.id, title: clip(i.title, 160), type: i.type, priority: i.priority, status: i.status, ...(i.taskIds.length ? { tasks: i.taskIds.slice(-5).map(taskNumber) } : {}), updated: new Date(i.updatedAt).toISOString() };
   }
-  listIssues(pid: string, { query, type, priority, status, ...a }: any): object {
-    const limit = whole('limit', a.limit, 20, 1), offset = whole('offset', a.offset, 0), rank = (i: Issue): number => ISSUE_PRIORITIES.indexOf(i.priority);
-    const hits = this.issues.list(pid, { q: query === undefined ? undefined : String(query).normalize('NFC'), type, priority, status: status === 'all' ? undefined : status ?? ['open', 'in_progress', 'deferred'] })
-      .sort((x, y) => rank(x) - rank(y) || y.id - x.id);
-    const shown = hits.slice(offset, offset + Math.min(limit, 30));
-    return { total: hits.length, issues: shown.map((i) => this.issueLine(i)), ...(offset + shown.length < hits.length ? { nextOffset: offset + shown.length } : {}) };
+  private changedIssue(i: Issue): Issue { this.p.engine.bus.emit('event', { type: 'issue', projectId: i.projectId, id: i.id }); return i; }
+  createIssue(pid: string, input: unknown): Issue { return this.changedIssue(this.issues.create(pid, input)); }
+  updateIssue(pid: string, id: number, input: unknown): Issue { return this.changedIssue(this.issues.update(pid, id, input)); }
+  linkIssue(pid: string, id: number, task: number, linked: boolean): Issue { return this.changedIssue(this.issues.setLink(pid, id, task, linked)); }
+  listIssues(pid: string, { query, type, priority, status = 'active', ...a }: any): object {
+    const limit = whole('limit', a.limit, 20, 1), offset = whole('offset', a.offset, 0), filters = { q: query === undefined ? undefined : String(query), type, priority };
+    const all = this.issues.list(pid, { ...filters, status: status === 'all' || status === 'active' ? undefined : status }).sort(byUrgency);
+    const hits = status === 'active' ? all.filter((i) => ACTIVE.includes(i.status)) : all, shown = hits.slice(offset, offset + Math.min(limit, 30));
+    // 기본 목록에서 빠진 것이 있음을 알려, 찾던 이슈가 없다고 여기지 않게 한다.
+    const hidden = Object.fromEntries(ISSUE_STATUSES.map((k) => [k, hits === all ? 0 : all.filter((i) => i.status === k && !ACTIVE.includes(k)).length]).filter(([, n]) => n));
+    return { total: hits.length, issues: shown.map((i) => this.issueLine(i)), ...(offset + shown.length < hits.length ? { nextOffset: offset + shown.length } : {}), ...(Object.keys(hidden).length ? { otherStatuses: hidden } : {}) };
   }
   showIssue(i: Issue, from: unknown): object {
     const chars = [...i.body], offset = whole('offset', from, 0), end = Math.min(offset + ISSUE_BODY, chars.length);
     return { ...this.issueLine(i), created: new Date(i.createdAt).toISOString(), body: chars.slice(offset, end).join(''), ...(end < chars.length ? { bodyLength: chars.length, nextOffset: end } : {}),
       tasks: this.issueTasks(i).slice(-10).map((t) => ({ id: t.id, displayId: taskNumber(t.id), title: t.title, status: t.status })) };
   }
-  private issueTasks(i: Issue): Task[] { return i.taskIds.map((n) => this.p.store.task(n)).filter((t) => t?.project_id === i.projectId) as Task[]; }
+  issueTasks(i: Issue): Task[] { return i.taskIds.map((n) => this.p.store.task(n)).filter((t) => t?.project_id === i.projectId) as Task[]; }
 
-  /** 이슈 하나를 작업으로 맡긴다. 배정은 task start와 같은 길을 거치고, 거절되면 이슈는 그대로다. */
+  /** 이슈 하나를 작업으로 맡긴다. 화면과 명령이 함께 쓴다. 배정은 task start와 같은 길을 거치고, 작업과 연결은 함께 남거나 함께 사라진다. */
+  beginIssue(i: Issue, { again, ...a }: any, hops = 0, by: Actor = 'browser'): number {
+    const screen = by === 'browser', names = (list: Task[]): string => list.map((t) => screen ? taskNumber(t.id) : `task ${t.id} (${taskNumber(t.id)}, ${t.status})`).join(', ');
+    if (!ACTIVE.includes(i.status)) throw new HttpError(409, screen ? '보류했거나 끝낸 이슈입니다. 다시 연 뒤 작업으로 전환하세요' : `이슈 ${i.id}은(는) ${i.status} 상태입니다. 다시 하려면 먼저 issue update로 status를 open으로 바꾸세요`);
+    const tasks = this.issueTasks(i), open = tasks.filter((t) => t.status !== 'done' && t.status !== 'stopped'), done = tasks.filter((t) => t.status === 'done');
+    if (open.length) throw new HttpError(409, `이슈 ${i.id}에는 끝맺지 않은 작업이 있습니다: ${names(open)}. ${screen ? '그 작업에 이어서 지시하거나, 끝맺거나 중단하세요' : 'task send로 이어 하거나 task done, task stop으로 정하세요'}`);
+    if (done.length && again !== true) throw new HttpError(409, `이슈 ${i.id}은(는) 이미 작업했습니다: ${names(done)}. 새 작업이 더 필요하면 ${screen ? '확인하고 다시 시작하세요' : 'again을 주세요'}`);
+    const tid = this.p.engine.startTask(i.projectId, taskStartArgs({ ...a, title: optional(a.title) ?? i.title }), hops, by, (tid) => this.issues.begin(i.projectId, i.id, tid));
+    this.changedIssue(i);
+    return tid;
+  }
   async startIssue(i: Issue, a: any, by: Caller): Promise<object> {
-    if (i.status !== 'open' && i.status !== 'in_progress') throw new HttpError(409, `이슈 ${i.id}은(는) ${i.status} 상태입니다. 다시 하려면 먼저 issue update로 status를 open으로 바꾸세요`);
-    const tasks = this.issueTasks(i), names = (list: Task[]): string => list.map((t) => `task ${t.id} (${taskNumber(t.id)}, ${t.status})`).join(', ');
-    const open = tasks.filter((t) => t.status !== 'done' && t.status !== 'stopped'), done = tasks.filter((t) => t.status === 'done');
-    if (open.length) throw new HttpError(409, `이슈 ${i.id}에는 끝맺지 않은 작업이 있습니다: ${names(open)}. task send로 이어 하거나 task done, task stop으로 정하세요`);
-    if (done.length && a.again !== true) throw new HttpError(409, `이슈 ${i.id}은(는) 이미 작업했습니다: ${names(done)}. 새 작업이 더 필요하면 again을 주세요`);
-    const { issue: _, project: __, again: ___, wait, timeout, instructions, title, ...rest } = a, more = String(instructions ?? '').trim();
+    const { issue: _, project: __, wait, timeout, instructions, ...rest } = a, more = String(instructions ?? '').trim();
     const text = [`이슈 ${i.id}: ${i.title}`, i.body.trim(), more && `추가 지시:\n${more}`].filter(Boolean).join('\n\n');
-    const tid = this.p.engine.startTask(i.projectId, taskStartArgs({ ...rest, title: optional(title) ?? i.title, instructions: text }), hopsOf(by), actor(by));
-    try {
-      this.issues.update(i.projectId, i.id, { status: 'in_progress', taskIds: [...i.taskIds, tid] });
-    } catch (e) {
-      // 이어지지 않은 작업을 두면 다시 시도할 때 같은 일이 두 번 돈다.
-      const stopped = await this.p.engine.stopTask(this.task(tid), actor(by)).then(() => '멈췄습니다', (x) => `멈추려 했으나 실패했습니다(${errorText(x)})`);
-      throw new HttpError(500, `task ${tid} (${taskNumber(tid)})을(를) 이슈 ${i.id}에 연결하지 못해 작업을 ${stopped}: ${errorText(e)}`);
-    }
-    this.changed(i.projectId);
-    const task = await this.taskResult(tid, wait, timeout);
+    const tid = this.beginIssue(i, { ...rest, instructions: text }, hopsOf(by), actor(by)), task = await this.taskResult(tid, wait, timeout);
     return { issue: this.issueLine(this.issues.get(i.projectId, i.id)), task };
   }
 
@@ -625,24 +626,23 @@ export const OPS: Record<string, Op> = {
 
   'task face': { doc: '작업을 알아볼 캐릭터를 바꾼다', args: { task: taskArg, character }, run: (c, a) => { c.setTaskFace(c.task(a.task), c.character(a.character).id); return c.taskView(c.task(a.task)); } },
 
-  'issue list': { open: true, doc: '이슈를 급한 것부터 찾는다. 본문은 나오지 않는다. 해결하거나 닫은 것은 status를 주어야 나온다', args: { query: { doc: '제목과 본문에서 찾을 말. 여러 낱말이면 모두 든 것' }, status: { doc: `${ISSUE_STATUSES.join(', ')}, all` }, ...issueFields, limit: { doc: '개수 (기본 20, 최대 30)', type: 'number' }, offset: { doc: '건너뛸 개수. 앞 결과의 nextOffset', type: 'number' }, project: issueOwner },
+  'issue list': { open: true, doc: '처리할 이슈(open, in_progress)를 급한 것부터 찾는다. 본문은 나오지 않는다. 나머지는 otherStatuses에 수만 나오므로 status를 주어 찾는다', args: { query: { doc: '번호, 제목, 본문에서 찾을 말. 여러 낱말이면 모두 든 것' }, status: { doc: `${ISSUE_STATUSES.join(', ')}, active(기본), all` }, ...issueFields, limit: { doc: '개수 (기본 20, 최대 30)', type: 'number' }, offset: { doc: '건너뛸 개수. 앞 결과의 nextOffset', type: 'number' }, project: issueOwner },
     run: (c, a, by) => c.listIssues(issueProject(c, a.project, by), a) },
   'issue show': { open: true, doc: `이슈 하나의 본문과 연결한 작업. 긴 본문은 ${ISSUE_BODY.toLocaleString('en')}자씩 나온다`, args: { issue: issueArg, offset: { doc: '본문에서 건너뛸 글자 수. 앞 결과의 nextOffset', type: 'number' }, project: issueOwner },
     run: (c, a, by) => c.showIssue(c.issues.get(issueProject(c, a.project, by), Number(a.issue)), a.offset) },
   'issue create': { doc: '이슈를 등록한다. 작업은 시작하지 않는다', args: { title: { doc: '제목', required: true }, body: { doc: '본문. -이면 표준 입력' }, ...issueFields, project: issueOwner },
     run: (c, a, by) => {
-      const pid = issueProject(c, a.project, by), { title, body, type, priority } = a, made = c.issues.create(pid, { title, body, type, priority });
-      c.changed(pid);
-      return c.issueLine(made);
+      const pid = issueProject(c, a.project, by), { title, body, type, priority } = a;
+      return c.issueLine(c.createIssue(pid, { title, body, type, priority }));
     } },
   'issue update': { doc: '이슈에서 준 값만 바꾼다. 보류는 status deferred, 해결은 resolved, 다시 열기는 open. 작업을 시작하거나 멈추지 않는다', args: { issue: issueArg, title: { doc: '제목' }, body: { doc: '새 본문 전체. -이면 표준 입력' }, status: { doc: ISSUE_STATUSES.join(', ') }, ...issueFields, project: issueOwner },
     run: (c, a, by) => {
-      const pid = issueProject(c, a.project, by), { title, body, status, type, priority } = a, set = { title, body, status, type, priority }; // 연결한 작업은 issue start만 바꾼다
+      const pid = issueProject(c, a.project, by), { title, body, status, type, priority } = a, set = { title, body, status, type, priority };
       if (Object.values(set).every((v) => v === undefined)) throw new HttpError(400, '바꿀 title, body, status, type이나 priority를 지정하세요');
-      const now = c.issues.update(pid, Number(a.issue), set);
-      c.changed(pid);
-      return c.issueLine(now);
+      return c.issueLine(c.updateIssue(pid, Number(a.issue), set));
     } },
+  'issue link': { doc: '이미 있는 작업을 이슈에 잇는다. 이슈의 상태와 작업은 그대로다', args: { issue: issueArg, task: taskArg, project: issueOwner }, run: (c, a, by) => c.issueLine(c.linkIssue(issueProject(c, a.project, by), Number(a.issue), Number(a.task), true)) },
+  'issue unlink': { doc: '이슈와 작업의 연결만 푼다. 작업은 멈추지 않는다', args: { issue: issueArg, task: taskArg, project: issueOwner }, run: (c, a, by) => c.issueLine(c.linkIssue(issueProject(c, a.project, by), Number(a.issue), Number(a.task), false)) },
   'issue start': { doc: '이슈를 작업으로 맡기고 연결한다. 제목과 본문이 지시가 되며, 폴더·권한·선행 작업·Worktree는 task start와 같다. 끝맺지 않은 작업이 있으면 거절한다', args: { issue: issueArg, instructions: { doc: '본문에 더할 지시. -이면 표준 입력' }, folder: { doc: '프로젝트 안에서 부르는 폴더 이름. 생략하면 task start처럼 고른다' }, title: { doc: '작업 제목. 없으면 이슈 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). Worktree 작업에 필요하다' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' }, again: { doc: '이 이슈로 끝낸 작업이 있어도 새로 맡긴다', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, project: issueOwner },
     run: (c, a, by) => c.startIssue(c.issues.get(issueProject(c, a.project, by), Number(a.issue)), a, by) },
 
