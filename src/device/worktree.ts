@@ -1,10 +1,11 @@
 import { execFile, spawn } from 'node:child_process';
-import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmdirSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { inheritedGitRedirect, which } from '../cli/process.ts';
 import type { DefaultCheckout, WorktreeResult, WorktreeSpec } from '../cli/types.ts';
-import { pathOverlap, validEditPath, workspaceOverlap, type Workspace } from '../cli/workspace.ts';
+import { foldPath, pathOverlap, validEditPath, workspaceOverlap, type Workspace } from '../cli/workspace.ts';
 import { clip, errorText, writeAtomic } from '../util.ts';
 
 interface Repo { root: string; common: string; gitDir: string }
@@ -20,7 +21,9 @@ interface Journal extends WorktreeSpec {
   applying?: { from: string; target: string };
   result?: WorktreeResult;
 }
-export interface WorktreeInspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace }
+export interface WorktreeInspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace;
+  /** reason이 원본에서 진행 중인 Git 조작 때문이다. 그 조작이 끝나면 저절로 풀린다 */
+  busy?: true }
 export interface WorktreeCheckout {
   path: string;
   resumed: boolean;
@@ -51,6 +54,21 @@ class GitError extends Error {
   constructor(code: number | string | null, command: string, stderr: string) {
     super(`git ${command}: ${clip(stderr.trim(), 500) || `failed (${code})`}`);
     this.code = code;
+  }
+}
+
+/** 원본에서 일하는 작업자의 Git과 잠깐 부딪혔다. 조금 뒤에는 풀릴 수 있다. */
+class GitBusy extends Error {}
+const isBusy = (e: unknown): boolean => e instanceof GitBusy ||
+  (e instanceof GitError && /\.lock'?: File exists|could not lock config file [^\n]*: File exists/.test(e.message));
+const BUSY_RETRIES = 20, BUSY_WAIT = 150, ADD_TIMEOUT = 120_000;
+/** 정해진 횟수만 기다린다. 남은 잠금을 지우지 않고, 끝나지 않는 조작은 그대로 오류가 된다. */
+async function whenIdle<T>(attempt: () => Promise<T>, authorize?: () => void): Promise<T> {
+  for (let left = BUSY_RETRIES; ; left--) {
+    try { return await attempt(); }
+    catch (e) { if (!left || !isBusy(e)) throw e; }
+    await sleep(BUSY_WAIT);
+    authorize?.();
   }
 }
 
@@ -210,20 +228,26 @@ async function safeConfig(repo: Repo): Promise<void> {
   }
 }
 function idle(repo: Repo, ownHeadLock = false): void {
-  for (const path of INSIDE_OPERATIONS) if (!(ownHeadLock && path === 'HEAD.lock') && stat(join(repo.gitDir, path))) throw new Error(`Git operation in progress: ${path}`);
+  for (const path of INSIDE_OPERATIONS) if (!(ownHeadLock && path === 'HEAD.lock') && stat(join(repo.gitDir, path))) throw new GitBusy(`Git operation in progress: ${path}`);
+}
+/** 인덱스에 오른 경로. 충돌이 남았거나 변경을 숨기는 표시가 있으면 거절한다. 인덱스를 고치지 않는다. */
+async function indexed(repo: Repo): Promise<string[]> {
+  const rows = records(await git(repo.root, 'ls-files', '-v', '-z'));
+  if (rows.some((row) => !row.startsWith('H '))) throw new Error('Unsupported Git index state');
+  return rows.map((row) => row.slice(2));
 }
 async function clean(repo: Repo, ignored: boolean, ownHeadLock = false): Promise<boolean> {
   idle(repo, ownHeadLock);
-  const index = await git(repo.root, 'ls-files', '-v', '-z');
-  if (records(index).some((row) => !row.startsWith('H '))) throw new Error('Unsupported Git index state');
+  await indexed(repo);
   return !(await git(repo.root, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none', ...(ignored ? ['--ignored=matching'] : [])));
 }
+const reserved = (name: string): boolean => name.split('/')[0].replace(/[. ]+$/, '').toLowerCase() === WORKTREE_DIR;
 async function tree(repo: Repo, head: string): Promise<string> {
   const entries = await git(repo.root, 'ls-tree', '-r', '-z', head);
   for (const row of records(entries)) {
     const name = row.slice(row.indexOf('\t') + 1);
     if (row.startsWith('160000 ') || /(?:^|\/)\.gitmodules$/i.test(name)) throw new Error('Submodules are not supported for worktrees');
-    if (name.split('/')[0].replace(/[. ]+$/, '').toLowerCase() === WORKTREE_DIR) throw new Error('The reserved .worktrees directory is tracked');
+    if (reserved(name)) throw new Error('The reserved .worktrees directory is tracked');
   }
   return entries;
 }
@@ -258,11 +282,36 @@ async function excludeWorktrees(repo: Repo): Promise<void> {
     throw e;
   });
 }
+async function checkedOut(repo: Repo, ownHeadLock = false): Promise<string> {
+  const branch = line(await git(repo.root, 'symbolic-ref', '--quiet', 'HEAD').catch(() => {
+    idle(repo, ownHeadLock); // A rebase detaches HEAD only until it ends.
+    throw new Error('The original checkout must be on a named branch');
+  }));
+  plainBranch(repo, branch);
+  return branch;
+}
+/**
+ * 새 Worktree의 기준이 되는 브랜치와 그 커밋. 원본의 미커밋 변경은 막지도 가져오지도 않는다.
+ * HEAD가 아니라 읽은 브랜치의 커밋을 확정하므로, 그사이 브랜치가 바뀌어도 둘이 어긋나지 않는다.
+ */
+async function committed(repo: Repo): Promise<Snapshot> {
+  await safeConfig(repo);
+  idle(repo);
+  const branch = await checkedOut(repo);
+  const head = oid(line(await git(repo.root, 'rev-parse', '--verify', `${branch}^{commit}`)));
+  await tree(repo, head);
+  // The exclusion rule must not hide someone else's uncommitted files. Our own checkouts may be listed if the rule was removed.
+  const loose = records(await git(repo.root, 'ls-files', '--others', '--exclude-standard', '-z', '--', `:(icase)${WORKTREE_DIR}`));
+  if ((await indexed(repo)).some(reserved) || loose.some((name) => { const [dir, key, rest] = name.split('/'); return dir !== WORKTREE_DIR || !KEY.test(key) || rest !== ''; }))
+    throw new Error('The reserved .worktrees directory has uncommitted files');
+  idle(repo);
+  if (await checkedOut(repo) !== branch) throw new GitBusy('The original checkout switched branches while the worktree base was being read');
+  return { branch, head };
+}
 async function snapshot(repo: Repo, ownHeadLock = false): Promise<Snapshot> {
   await safeConfig(repo);
   idle(repo, ownHeadLock);
-  const branch = line(await git(repo.root, 'symbolic-ref', '--quiet', 'HEAD').catch(() => { throw new Error('The original checkout must be on a named branch'); }));
-  plainBranch(repo, branch);
+  const branch = await checkedOut(repo, ownHeadLock);
   const head = oid(line(await git(repo.root, 'rev-parse', '--verify', 'HEAD^{commit}')));
   await tree(repo, head);
   if (!await clean(repo, false, ownHeadLock)) throw new Error('The original Git checkout is not clean');
@@ -338,6 +387,17 @@ async function taskChanges(repo: Repo, journal: Journal, head: string): Promise<
   return changed(repo, journal.base, head, journal.paths);
 }
 
+/**
+ * 원본 주 체크아웃에서 바로 하는 작업은 같은 저장소의 Worktree와 파일도 인덱스도 나눠 쓰지 않는다.
+ * 연결된 다른 체크아웃, 상위 폴더, .worktrees 안, 확인하지 못한 폴더에서 하는 작업은 여기 들지 않는다.
+ */
+export function besideWorktrees(direct: Workspace | undefined, original: Workspace | undefined): boolean {
+  if (!direct?.repo || !direct.repoId || !direct.checkout || !direct.gitDir || !original?.repo || direct.repoId !== original.repoId) return false;
+  const [folder, root, repo, admin, otherRoot, otherRepo] = [direct.folderPath, direct.checkout, direct.repo, direct.gitDir, original.folderPath, original.repo].map(foldPath);
+  return repo === `${root}/.git` && admin === repo && otherRepo === repo && otherRoot === root &&
+    (folder === root || (folder.startsWith(`${root}/`) && !reserved(folder.slice(root.length + 1))));
+}
+
 /** One process owns the device. These leases cover managed runs, not shell users or worker subprocesses. */
 export class DeviceWorktrees {
   private leases = new Set<Lease>();
@@ -351,6 +411,8 @@ export class DeviceWorktrees {
     for (const active of this.leases) {
       if (lease.key && active.key === lease.key) throw new Error('This worktree already has an active operation on the device');
       if (entry.kind === 'worktree' && active.kind === 'worktree') continue; // Existing Worktree allocation policy is enforced by the hub.
+      if (entry.kind === 'direct' && active.kind === 'worktree' && besideWorktrees(entry.workspace, active.workspace)) continue;
+      if (entry.kind === 'worktree' && active.kind === 'direct' && besideWorktrees(active.workspace, entry.workspace)) continue;
       if (!entry.workspace || !active.workspace || pathOverlap(path, active.path) || workspaceOverlap(entry.workspace, active.workspace))
         throw new Error('The repository is busy with another device run or integration');
     }
@@ -401,9 +463,9 @@ export class DeviceWorktrees {
       this.storageHome(checkout);
       worktreeRoot(checkout);
       excludeFile(checkout);
-      await snapshot(checkout);
+      await whenIdle(() => committed(checkout));
       return { repo, workspace: await inspectWorkspace(checkout.root).catch(() => undefined) };
-    } catch (e) { return { repo, reason: errorText(e) }; }
+    } catch (e) { return { repo, reason: errorText(e), ...(isBusy(e) ? { busy: true } : {}) }; }
   }
 
   private readJournal(file: string, repo: Repo, folderId: string, spec: WorktreeSpec): Journal | undefined {
@@ -449,6 +511,44 @@ export class DeviceWorktrees {
     return { ...metadata, status: changedPaths.length ? 'ready' : 'empty', changedPaths: changedPaths.slice(0, 100), ...(!changedPaths.length ? { reason: 'The worker produced no committed changes' } : {}) };
   }
 
+  /**
+   * 새 체크아웃을 기록에 확정한 커밋에서 만든다. 잠금에 걸리거나 데몬이 죽어 다시 불리면 기록을 읽고, 확인한 곳부터 잇는다.
+   * 만들다 만 것은 지우지 않는다.
+   */
+  private async create(repo: Repo, folderId: string, spec: WorktreeSpec, file: string, path: string, authorize?: () => void): Promise<Journal> {
+    const ref = taskRef(spec.key), admin = join(repo.common, 'worktrees', spec.key), manual = 'An interrupted worktree operation requires manual recovery';
+    const pin = await committed(repo);
+    let j = this.readJournal(file, repo, folderId, spec);
+    if (j && j.phase !== 'creating') throw new Error(manual);
+    plainBranch(repo, ref);
+    // A symbolic task branch never equals a commit ID here.
+    const tip = line(await git(repo.root, 'for-each-ref', '--format=%(objectname)%(symref)', '--', ref));
+    if (stat(path) && (!j || !tip)) throw new Error('A checkout already occupies the worktree path; inspect it without removing it');
+    if (tip || stat(admin)) {
+      if (!j || tip !== j.base) throw new Error(manual);
+      await git(repo.root, 'merge-base', '--is-ancestor', j.base, j.branch).catch(() => { throw new Error(manual); });
+    }
+    authorize?.();
+    await excludeWorktrees(repo);
+    authorize?.();
+    privateDir(worktreeRoot(repo));
+    if (!tip) {
+      // Nothing exists under this key yet, so an earlier pin has no user.
+      j = { ...spec, folderId, root: repo.root, branch: pin.branch, base: pin.head, phase: 'creating' };
+      writeAtomic(file, JSON.stringify(j));
+    }
+    if (!j) throw new Error(manual);
+    if (stat(path) || stat(admin)) {
+      if (stat(join(admin, 'locked'))) throw new GitBusy(`${manual}: Git has not finished this checkout`);
+      const made = await this.owned(repo, path);
+      await safeConfig(made);
+      if (made.gitDir !== admin || line(await git(path, 'symbolic-ref', '--quiet', 'HEAD')) !== ref || !await clean(made, true)) throw new Error(manual);
+    } else {
+      await callGit(repo.root, ['-c', 'branch.autoSetupMerge=false', 'worktree', 'add', ...(tip ? [] : ['-b', taskBranch(spec.key)]), '--', path, tip ? taskBranch(spec.key) : j.base], false, ADD_TIMEOUT);
+    }
+    return { ...j, gitDir: (await this.owned(repo, path)).gitDir, phase: 'owned' };
+  }
+
   async open(folderId: string, folderPath: string, spec: WorktreeSpec, authorize?: () => void): Promise<WorktreeCheckout> {
     validateWorktreeSpec(spec);
     const repo = await primary(folderPath, spec.repo);
@@ -467,23 +567,8 @@ export class DeviceWorktrees {
       await tree(existing, oid(line(await git(existing.root, 'rev-parse', '--verify', 'HEAD^{commit}'))));
     } else {
       const releaseCreation = await this.claimCreation(repo);
-      try {
-        if (stat(path)) throw new Error('A checkout already occupies the worktree path; inspect it without removing it');
-        const { branch, head: base } = await snapshot(repo);
-        if (j && (j.phase !== 'creating' || j.branch !== branch || j.base !== base || stat(join(repo.common, 'worktrees', spec.key))))
-          throw new Error('An interrupted worktree operation requires manual recovery');
-        authorize?.();
-        await excludeWorktrees(repo);
-        authorize?.();
-        privateDir(worktreeRoot(repo));
-        if (!j) {
-          j = { ...spec, folderId, root: repo.root, branch, base, phase: 'creating' };
-          writeFileSync(file, JSON.stringify(j), { flag: 'wx', mode: 0o600 });
-        }
-        await git(repo.root, '-c', 'branch.autoSetupMerge=false', 'worktree', 'add', '-b', taskBranch(spec.key), '--', path, base);
-      } finally { releaseCreation(); }
-      j.gitDir = (await this.owned(repo, path)).gitDir;
-      j.phase = 'owned';
+      try { j = await whenIdle(() => this.create(repo, folderId, spec, file, path, authorize), authorize); }
+      finally { releaseCreation(); }
     }
     const journal = j;
     delete journal.verified;

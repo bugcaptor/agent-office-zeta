@@ -27,6 +27,8 @@ export interface Folder extends FolderPermissions { id: string; name: string; pa
 export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'; ready: boolean; detail: string | null; image?: true }
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
 export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1;
+  /** 원본에서 바로 하는 작업과 새 Worktree의 생성·실행을 함께 하고, 미커밋 변경이 있어도 커밋에서 새 Worktree를 만든다 */
+  worktreeParallel?: 1;
   /** 시안 파일을 허브와 조각으로 주고받는다 */
   artifacts?: 1;
   /** 지금 화면을 찍어 보낸다 */
@@ -85,7 +87,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, artifacts: 1, screenshots: 1, update: publicUpdate(this.updates?.view) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, worktreeParallel: 1, artifacts: 1, screenshots: 1, update: publicUpdate(this.updates?.view) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
   }
 
   async detect(): Promise<void> {
