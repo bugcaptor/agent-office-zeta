@@ -13,6 +13,7 @@ import { backendId } from '../device/device.ts';
 import { readCharacters, zip, zipName } from '../hub/character.ts';
 import { Control, type Parts } from '../hub/control.ts';
 import { IMAGE_BACKENDS, PREVIEW_SCOPE, type BusEvent } from '../hub/engine.ts';
+import { listProjects, orderProjects } from '../hub/projects.ts';
 import type { Message, Project, Task } from '../hub/store.ts';
 import { lastTaskExecution, taskDisplay } from '../hub/task-display.ts';
 import { unread } from '../hub/unread.ts';
@@ -475,7 +476,7 @@ export class HttpHub {
     const on = (method: string, path: string, handler: Handler): void => { this.routes.push([method, new RegExp(`^/api${path.replace(/:[a-z]+/g, '([^/]+)')}$`), handler]); };
 
     on('GET', '/state', (req) => ({ version: VERSION, pid: process.pid, dataDir: dataDir(), setup: readConfig().setup, here: isLoopback(req.socket.remoteAddress ?? ''), lan: this.viaLan(req), repo: this.repo, entry: join(ROOT, 'bin', 'aoz.mjs'), urls: this.urls(), devices: this.deviceCards(isLoopback(req.socket.remoteAddress ?? '')), link: link.status(), imageBackends: IMAGE_BACKENDS, characters: c.characters.list(),
-      projects: store.all<Project>('SELECT * FROM projects ORDER BY created_at').map((p) => this.card(p)) }));
+      projects: listProjects(store).map((p) => this.card(p)) }));
 
     // 읽은 자리는 브라우저가 들고 있다. 여기서는 그 뒤에 온 것의 번호와 수만 답한다.
     on('POST', '/unread', async (req) => unread(store, engine.goals, await json(req)));
@@ -483,6 +484,12 @@ export class HttpHub {
     // 프로젝트
     on('POST', '/chats', async (req) => { const b = await json(req); return c.openChat(c.characters.get(String(b.character_id)), b); });
     on('POST', '/projects', async (req) => c.createProject(await json(req)));
+    on('PUT', '/projects/order', async (req) => {
+      person(req);
+      const [first] = orderProjects(store, (await json(req)).ids);
+      if (first) c.changed(first); // 화면은 어느 프로젝트의 소식이든 목록을 새로 읽는다
+      return { ok: true };
+    });
     on('GET', '/projects/:id', (_r, [pid]) => {
       const p = this.project(pid);
       return { project: p, folders: store.folders(pid), status: engine.status(p), messages: c.messages(pid), tasks: c.projectTasks(pid) };

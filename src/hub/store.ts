@@ -13,6 +13,8 @@ export interface Project {
   /** 1이면 프로젝트가 아니라 캐릭터 한 명과 이어 가는 대화다. 폴더와 작업이 없고 이름은 캐릭터의 이름이다. */
   solo: number;
   max_context: number; archived: number; created_at: number;
+  /** 화면에 보일 자리. 아직 정하지 않았거나 대화이면 null. projects.ts만 읽고 쓴다. */
+  position: number | null;
 }
 /** 역할과 외모는 화면과 그림 프롬프트에만 쓰고 대화에는 넣지 않는다. avatar는 사진의 판 번호. */
 export interface Character { id: string; name: string; role: string; look: string; avatar: string | null; created_at: number }
@@ -56,7 +58,7 @@ const SCHEMA = `${CHARACTERS}
 ${BROWSERS}
 CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, instructions TEXT NOT NULL DEFAULT '', device_id TEXT NOT NULL,
   backend TEXT NOT NULL, model TEXT, effort TEXT, work_backend TEXT NOT NULL, work_model TEXT, work_effort TEXT,
-  character_id TEXT, solo INTEGER NOT NULL DEFAULT 0, max_context INTEGER NOT NULL DEFAULT 100000, archived INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+  character_id TEXT, solo INTEGER NOT NULL DEFAULT 0, max_context INTEGER NOT NULL DEFAULT 100000, archived INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, position INTEGER);
 CREATE TABLE project_folders(project_id TEXT NOT NULL, device_id TEXT NOT NULL, folder_id TEXT NOT NULL, label TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(project_id, label));
 CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}',
@@ -99,6 +101,8 @@ export class Store {
     if (user_version <= 4) this.tx(() => { this.db.exec(DAILY_USAGE); this.db.exec('PRAGMA user_version=5'); });
     if (user_version <= 5) this.tx(() => { this.db.exec('CREATE INDEX runs_task_started ON runs(task_id, started_at)'); this.db.exec('PRAGMA user_version=6'); });
     if (!this.one(`SELECT 1 FROM pragma_table_info('project_folders') WHERE name='position'`)) this.orderFolders();
+    // 비어 있으면 만든 순서다. 이전 데몬도 그대로 읽고 쓰므로 스키마 버전은 올리지 않는다.
+    if (!this.one(`SELECT 1 FROM pragma_table_info('projects') WHERE name='position'`)) this.db.exec('ALTER TABLE projects ADD COLUMN position INTEGER');
     // 읽지 않은 결과를 찾을 때 긴 작업 기록을 훑지 않는다. 이전 데몬도 그대로 쓰므로 스키마 버전은 올리지 않는다.
     this.db.exec(`CREATE INDEX IF NOT EXISTS task_log_goal ON task_log(id) WHERE kind='goal'`);
   }
