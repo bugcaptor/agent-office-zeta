@@ -52,6 +52,13 @@ const { join } = require('node:path');
   if (!/^End your final message with a fenced aoz block/m.test(prompt)) {
     const shown = /!\\[[^\\]]*\\]\\(<[^>]+>\\)/.exec(prompt.slice(prompt.lastIndexOf('<event>')));
     writeFileSync(join(gates, 'lead.txt'), prompt);
+    // 사람이 첨부하며 가져오라고 하면 메시지의 링크에서 id를 읽어 모두 가져온다.
+    const person = /<person message="#\\d+">\\n([^]*?)\\n<\\/person>/.exec(prompt)?.[1] ?? '';
+    if (person.startsWith('첨부를 가져와')) {
+      writeFileSync(join(gates, 'lead-asked.txt'), prompt);
+      return finish('첨부를 가져옵니다.' + fence([{ do: 'aoz', run: 'artifact list' }, ...[...person.matchAll(/\\/artifacts\\/([0-9a-f]{32})\\//g)].map((m) => ({ do: 'aoz', run: 'artifact get', args: { id: m[1] } }))]));
+    }
+    if (prompt.includes('aoz artifact get ')) writeFileSync(join(gates, 'lead-got.txt'), prompt);
     return finish(shown ? '시안을 받았습니다.\\n\\n' + shown[0] : '확인했습니다.');
   }
   const file = join(gates, session + '.json'), told = /^PROGRAM (.+)$/m.exec(prompt);
