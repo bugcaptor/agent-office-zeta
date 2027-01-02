@@ -4,6 +4,7 @@ import { LeadTab } from '/character.js';
 import { DictationButton, DictationPanel, useDictation } from '/dictation-ui.js';
 import { brainName, ProjectFallback, SwitchCard, SwitchLog } from '/fallback.js';
 import { LinkedFiles } from '/file-upload.js';
+import { IssuesTab } from '/issues.js';
 import { MediaScope } from '/media.js';
 import { Pane } from '/pane.js';
 import { TaskCheckout } from '/task-checkout.js';
@@ -12,13 +13,13 @@ import { actionText, hostText, taskNumber } from '/task-number.js';
 import { KIND, many, NewResults, PanelClose, present, readAll, useUnread } from '/unread.js';
 import { TaskWorktree, WorktreePolicy, worktreeLabel, worktreeStatus } from '/worktree.js';
 
-export function Panel({ pid, tab, taskId, taskAnchor, view, state, onClose }) {
+export function Panel({ pid, tab, taskId, taskAnchor, issue, view, state, onClose }) {
   const go2 = (t) => go(`/p/${pid}/${t}`);
   const active = view.tasks.filter((t) => t.status === 'running' || t.status === 'queued').length, news = useUnread(pid);
   return html`<aside class="panel"><nav class="tabs" role="tablist">
-      ${(view.project.solo ? [['memory', '기억'], ['artifacts', '시안'], ['settings', '설정']] : [['tasks', `작업${active ? ` ${active}` : ''}`], ['artifacts', '시안'], ['memory', '기억'], ['character', '캐릭터'], ['settings', '설정']]).map(([k, label]) => html`<button role="tab" aria-selected=${tab === k} onClick=${() => go2(k)}>${label}${k === 'tasks' && tab !== k && news?.tasks.length > 0 && html` <${NewResults} tasks=${news.tasks} />`}</button>`)}
+      ${(view.project.solo ? [['memory', '기억'], ['artifacts', '시안'], ['settings', '설정']] : [['tasks', `작업${active ? ` ${active}` : ''}`], ['issues', '이슈'], ['artifacts', '시안'], ['memory', '기억'], ['character', '캐릭터'], ['settings', '설정']]).map(([k, label]) => html`<button role="tab" aria-selected=${tab === k} onClick=${() => go2(k)}>${label}${k === 'tasks' && tab !== k && news?.tasks.length > 0 && html` <${NewResults} tasks=${news.tasks} />`}</button>`)}
       <${PanelClose} pid=${pid} onClose=${onClose} /></nav>
-    ${!['artifacts', 'memory', 'character', 'settings'].includes(tab) ? (taskId ? html`<${TaskView} key=${`${pid}/${taskId}`} pid=${pid} id=${taskId} state=${state} tasks=${view.tasks} />` : html`<${TaskList} key=${pid} pid=${pid} taskAnchor=${taskAnchor} view=${view} state=${state} />`)
+    ${tab === 'issues' && !view.project.solo ? html`<${IssuesTab} pid=${pid} sub=${issue} view=${view} />` : !['artifacts', 'memory', 'character', 'settings'].includes(tab) ? (taskId ? html`<${TaskView} key=${`${pid}/${taskId}`} pid=${pid} id=${taskId} state=${state} tasks=${view.tasks} />` : html`<${TaskList} key=${pid} pid=${pid} taskAnchor=${taskAnchor} view=${view} state=${state} />`)
       : html`<div class="scroll" key=${`${pid}/${tab}`}>${tab === 'artifacts' ? html`<${ArtifactsTab} pid=${pid} />` : tab === 'memory' ? html`<${MemoryTab} pid=${pid} />` : tab === 'character' ? html`<${LeadTab} project=${view.project} state=${state} />` : html`<${Settings} view=${view} state=${state} />`}</div>`}</aside>`;
 }
 
