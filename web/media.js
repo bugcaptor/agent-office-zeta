@@ -1,6 +1,7 @@
 import { createContext, h } from 'preact';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import htm from 'htm';
+import { artifactPath, mediaSource } from './media-source.js';
 
 const html = htm.bind(h);
 const Context = createContext(null), origins = new WeakMap();
@@ -12,15 +13,32 @@ export const formatSize = (n, k = 1024) => n < k ? `${n} B` : n < k ** 2 ? `${(n
 const sourceLink = (item) => item.link && html`<a class="media-original" href=${item.link} target="_blank" rel="noopener noreferrer">원본 열기</a>`;
 export const DownloadLink = ({ item }) => item.download && html`<a class="media-original" href=${item.download} download=${item.name} aria-label=${`${item.name} 원본 다운로드`}>원본 다운로드</a>`;
 
+/** 브라우저에서 바로 보이는 형식인지. 나머지는 이름과 내려받기만 보인다. */
+export const isMedia = (item) => item.kind === 'image' || item.kind === 'video' || item.kind === 'audio';
+/** 형식과 관계없이 이 프로젝트의 시안 주소를 읽는다. 주소는 읽은 값으로 다시 만든다. */
+export function artifactRef(href, pid) {
+  const m = href.length <= 2048 && /^\/api\/projects\/(prj_[a-f0-9]{12})\/artifacts\/([a-f0-9]{32})\/([^/?#\s\\<>]+)$/.exec(href);
+  if (!m || m[1] !== pid) return null;
+  let name;
+  try { name = decodeURIComponent(m[3]); } catch { return null; }
+  if (/[\p{C}/\\]/u.test(name) || name === '.' || name === '..') return null;
+  const url = artifactPath(pid, m[2], name);
+  return { url, name, kind: 'file', artifact: m[2], download: `${url}?download=1` };
+}
+/** 미리 볼 수 있으면 미디어로, 아니면 일반 파일로 */
+export const sharedSource = (href, pid) => { const media = mediaSource(href, pid, true); return media && isMedia(media) ? media : artifactRef(href, pid); };
+export const FileIcon = () => html`<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6zM14 3v4h4" /></svg>`;
+
 const AGAIN = ' 필요하면 대화에서 다시 만들어 달라고 하세요.';
 const GONE = { 404: `정리했거나 찾을 수 없는 시안입니다.${AGAIN}`, 410: `보관 기간이 끝났거나 용량을 비우려고 정리한 시안입니다.${AGAIN}` };
+const FILE_GONE = '보관 기간이 끝났거나 정리되어 찾을 수 없는 파일입니다. 필요하면 다시 올리거나 만들어 달라고 하세요.';
 const AWAY = '시안 저장 위치에 연결되어 있지 않습니다. 드라이브를 연결한 뒤 다시 여세요.';
 /** 표시하지 못한 까닭. 시안은 만료나 정리로 사라질 수 있으므로 서버에 확인해 깨진 파일 대신 안내한다. */
 export function useFailure(item) {
   const [failure, set] = useState(null), alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const explain = (status) => {
-    const text = item.artifact && (GONE[status] ?? (status === 503 && AWAY));
+    const text = item.artifact && ((GONE[status] && !isMedia(item) ? FILE_GONE : GONE[status]) ?? (status === 503 && AWAY));
     if (text && alive.current) set({ text, gone: status !== 503 });
     return !!text;
   };
@@ -67,7 +85,25 @@ function useNear(needed, ref) {
   return near;
 }
 
-export function MediaPreview({ item }) {
+function FilePreview({ item }) {
+  const box = useRef(null), { failure, explain } = useFailure(item), [size, setSize] = useState(item.size);
+  const near = useNear(size == null, box), dot = item.name.lastIndexOf('.'), ext = dot > 0 ? item.name.slice(dot + 1) : '';
+  // 목록 밖에서는 크기와 남아 있는지를 모르므로 보일 때 묻는다.
+  useEffect(() => {
+    if (!near) return;
+    const controller = new AbortController();
+    fetch(item.url, { method: 'HEAD', cache: 'no-store', signal: controller.signal })
+      .then((r) => { if (r.ok) setSize(Number(r.headers.get('content-length')) || undefined); else explain(r.status); }, () => {});
+    return () => controller.abort();
+  }, [near]);
+  return html`<span class="media-preview file-preview" ref=${box}><${FileIcon} /><span><b>${item.label || item.name}</b>
+    ${failure ? html`<small role="note">${failure.text}</small>` : html`<small>${[ext && ext.length <= 8 ? `${ext.toUpperCase()} 파일` : '파일', size != null && formatSize(size, 1000)].filter(Boolean).join(' · ')}</small>`}
+    ${!failure?.gone && html`<a class="media-original" href=${item.download ?? `${item.url}?download=1`} download=${item.name} aria-label=${`${item.name} 다운로드`}>다운로드</a>`}</span></span>`;
+}
+
+export const MediaPreview = ({ item }) => (isMedia(item) ? html`<${PlayerPreview} item=${item} />` : html`<${FilePreview} item=${item} />`);
+
+function PlayerPreview({ item }) {
   const box = useRef(null), { failure, fail, ask } = useFailure(item);
   const near = useNear(item.kind === 'video' || (item.kind === 'audio' && !!item.artifact), box);
   useEffect(() => {

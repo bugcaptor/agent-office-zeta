@@ -1,6 +1,6 @@
 import { api, duration, html, useData, useEffect, useLayoutEffect, useNow, useRef, useState } from '/lib.js';
-import { DownloadLink, formatSize, MediaPreview, MediaScope, OpenButton, useFailure } from '/media.js';
-import { mediaSource } from '/media-source.js';
+import { attachArtifact, useAttachments } from '/file-upload.js';
+import { artifactRef, DownloadLink, formatSize, isMedia, MediaPreview, MediaScope, OpenButton, sharedSource, useFailure } from '/media.js';
 
 const DAY = 86_400_000, MAX_COMPARE = 4, ZOOM = 8;
 const dateOf = (ms) => new Date(ms).toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric' });
@@ -44,31 +44,37 @@ export function ArtifactDetail({ pid, artifact }) {
 
 export function ArtifactsTab({ pid }) {
   const { data, error } = useArtifacts(pid), [picked, pick] = useState([]), [comparing, compare] = useState(false), opener = useRef(null);
+  const [only, show] = useState('all'), attached = new Set(useAttachments(pid).map((x) => x.artifact?.key));
   if (!data) return html`<p class=${'pad ' + (error ? 'bad-text' : 'dim')}>${error ?? '불러오는 중'}</p>`;
   const chosen = picked.map((key) => data.find((a) => a.key === key)).filter(Boolean), full = chosen.length >= MAX_COMPARE;
   const toggle = (key) => pick(chosen.some((a) => a.key === key) ? chosen.map((a) => a.key).filter((k) => k !== key) : [...chosen.map((a) => a.key), key]);
-  const pinned = data.filter((a) => a.pinned).length;
+  const pinned = data.filter((a) => a.pinned).length, media = data.filter((a) => { const item = itemOf(a, pid); return item && isMedia(item); }), files = data.filter((a) => !media.includes(a));
+  // 한쪽만 있으면 나눌 것이 없으므로 모두 보인다.
+  const split = media.length > 0 && files.length > 0, shown = split && only === 'media' ? media : split && only === 'file' ? files : data;
   return html`<${MediaScope} pid=${pid} className="pad stack" detail=${ArtifactDetail}>
       ${error && html`<p class="bad-text" role="alert">${error}</p>`}
-      <p class="dim">작업자와 총괄이 만든 그림, 영상, 소리입니다. 만료일이 지나거나 용량이 모자라면 오래된 것부터 자동으로 지웁니다. 고정 보관한 시안은 해제할 때까지 남깁니다.</p>
-      ${!data.length ? html`<p class="dim">아직 시안이 없습니다. 대화에서 시안을 만들어 달라고 하면 여기에 모입니다.</p>` : html`
-        <div class="row"><b>${`시안 ${data.length}개`}</b><small>${artifactSize(data.reduce((n, a) => n + a.size, 0))}${pinned ? ` · 고정 ${pinned}개` : ''}</small></div>
-        <ul class="artifacts">${data.map((a) => html`<${Card} key=${a.key} pid=${pid} a=${a} picked=${chosen.includes(a)} full=${full} onPick=${() => toggle(a.key)} />`)}</ul>
-        <div class="artifact-bar"><small role="status">${!chosen.length ? `비교할 시안을 ${MAX_COMPARE}개까지 고르세요.` : `${chosen.length}개 고름${full ? ' (최대)' : chosen.length < 2 ? ' · 하나 더 고르세요' : ''}`}</small>
+      <p class="dim">작업자와 총괄이 만든 그림, 영상, 소리와 대화에 첨부한 파일입니다. 만료일이 지나거나 용량이 모자라면 오래된 것부터 자동으로 지웁니다. 고정 보관한 시안은 해제할 때까지 남깁니다.</p>
+      ${!data.length ? html`<p class="dim">아직 시안이 없습니다. 대화에서 시안을 만들어 달라고 하거나 파일을 첨부하면 여기에 모입니다.</p>` : html`
+        <div class="row"><b>${files.length ? [media.length && `시안 ${media.length}개`, `파일 ${files.length}개`].filter(Boolean).join(' · ') : `시안 ${data.length}개`}</b><small>${artifactSize(data.reduce((n, a) => n + a.size, 0))}${pinned ? ` · 고정 ${pinned}개` : ''}</small></div>
+        ${split && html`<div class="segment artifact-filter" role="group" aria-label="목록 종류">${[['all', '전체'], ['media', '시안'], ['file', '파일']].map(([k, label]) => html`<button type="button" aria-pressed=${only === k} onClick=${() => show(k)}>${label}</button>`)}</div>`}
+        <ul class="artifacts">${shown.map((a) => html`<${Card} key=${a.key} pid=${pid} a=${a} picked=${chosen.includes(a)} full=${full} attached=${attached.has(a.key)} onPick=${() => toggle(a.key)} />`)}</ul>
+        ${media.length > 0 && html`<div class="artifact-bar"><small role="status">${!chosen.length ? `비교할 시안을 ${MAX_COMPARE}개까지 고르세요.` : `${chosen.length}개 고름${full ? ' (최대)' : chosen.length < 2 ? ' · 하나 더 고르세요' : ''}`}</small>
           ${chosen.length > 0 && html`<button type="button" class="quiet" onClick=${() => pick([])}>선택 해제</button>`}
-          <button type="button" class="primary" ref=${opener} disabled=${chosen.length < 2} onClick=${() => compare(true)}>나란히 비교</button></div>`}
+          <button type="button" class="primary" ref=${opener} disabled=${chosen.length < 2} onClick=${() => compare(true)}>나란히 비교</button></div>`}`}
     <//>${comparing && html`<${Compare} pid=${pid} keys=${picked} list=${data} opener=${opener} onClose=${() => compare(false)} />`}`;
 }
 
-const itemOf = (a, pid) => { const source = mediaSource(a.url, pid, true); return source && { ...source, label: a.name, size: a.size }; };
+/** 확장자가 미디어여도 서버가 일반 파일로 받은 것은 미리 보지 않는다. */
+const itemOf = (a, pid) => { const source = (a.mime === 'application/octet-stream' ? artifactRef : sharedSource)(a.url, pid); return source && { ...source, label: a.name, size: a.size }; };
 
-function Card({ pid, a, picked, full, onPick }) {
-  const item = itemOf(a, pid);
+function Card({ pid, a, picked, full, attached, onPick }) {
+  const item = itemOf(a, pid), media = item && isMedia(item);
   return html`<li class=${picked ? 'picked' : undefined} data-artifact=${a.key}>
     ${item ? html`<${MediaPreview} item=${item} />` : html`<p class="dim">${a.name} (미리보기 없음)</p>`}
-    <small>${artifactSize(a.size)} · ${dateOf(a.createdAt)}</small><${Expiry} a=${a} />
+    <small>${item && !media ? '' : `${artifactSize(a.size)} · `}${dateOf(a.createdAt)}</small><${Expiry} a=${a} />
     <div class="buttons"><${Pin} pid=${pid} a=${a} />
-      ${item && html`<label class="check"><input type="checkbox" checked=${picked} disabled=${full && !picked} aria-description=${a.name} onChange=${onPick} />비교</label>`}</div></li>`;
+      ${item && html`<button type="button" aria-disabled=${attached} title="메시지 입력창에 다시 첨부합니다" aria-description=${a.name} onClick=${() => attachArtifact(pid, a)}>${attached ? '첨부됨' : '대화에 첨부'}</button>`}
+      ${media && html`<label class="check"><input type="checkbox" checked=${picked} disabled=${full && !picked} aria-description=${a.name} onChange=${onPick} />비교</label>`}</div></li>`;
 }
 
 /** 고른 시안을 한 줄에 놓는다. 확대와 이동은 함께 움직여 같은 자리를 견준다. */
