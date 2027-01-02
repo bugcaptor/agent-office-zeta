@@ -159,20 +159,24 @@ test('이름을 정하지 않은 폴더는 겹칠 때만 기기와 상위 폴더
   await put(hub, id, list);
   await ordered(hub, id, ['a/app(허브)', '별칭', 'app(새 노트북)', 'c/app(허브)']);
 
-  // 다른 기기가 쓰던 이름을 이어받아도 예전 이름이 엉뚱한 폴더로 가지 않는다.
+  // 다른 기기가 쓰던 이름을 이어받았다. 같은 기기에 둘일 때만 상위 폴더가 필요하다.
   await rename(hub, host, '노트북');
   await eventually(async () => !(await names(hub, id)).some((x) => x.includes('허브')), '이어받은 이름');
-  await op(hub, 'project unlink', { project: id, label: 'c/app(허브)' });
-  const [swapped] = await names(hub, id);
-  assert.match(swapped, /\/app\(노트북\)$/);
-  assert.deepEqual(await place((await start(swapped)).id), near);
+  await ordered(hub, id, ['a/app(노트북)', '별칭', 'app(새 노트북)', 'c/app(노트북)']);
   await start('app(노트북)', 409);
+  await op(hub, 'project unlink', { project: id, label: 'c/app(허브)' });
+  await ordered(hub, id, ['app(노트북)', '별칭', 'app(새 노트북)']);
+  await start('app', 409);
+  assert.deepEqual(await place((await start('app(노트북)')).id), near);
+  assert.deepEqual(await place((await start('app(새 노트북)')).id), far);
+  assert.deepEqual(await place(made), far, '예전에 노트북에 맡긴 작업은 옮기지 않는다');
 
   // 두 기기의 이름이 같아도 나뉜다.
   await rename(hub, remote, '노트북');
   await eventually(async () => !(await names(hub, id)).some((x) => x.includes('새 노트북')), '같은 기기 이름');
   const equal = await names(hub, id);
   assert.equal(new Set(equal).size, 3);
+  await start('app(노트북)', 409);
   for (const [i, x] of [[0, near], [2, far]] as const) assert.deepEqual(await place((await start(equal[i])).id), x);
 
   await hub.stop(); await hub.start(); await online();
@@ -261,6 +265,9 @@ test('설정과 이슈 화면은 그사이 이름이 바뀌어도 고른 폴더�
     await b.fill('dialog select', 'app(노트북)', 'change');
     await rename(hub, remote, '새 노트북');
     await b.wait(`${el('dialog select')}.value === 'app(새 노트북)'`, '고른 폴더의 새 이름');
+    await rename(hub, host, '노트북');
+    await b.wait(`[...${el('dialog select')}.options].some(o => o.value === 'app(노트북)')`, '다른 기기가 이어받은 이름');
+    assert.equal(await b.js(`${el('dialog select')}.value`), 'app(새 노트북)', '원래 고른 기기를 유지한다');
     await hub.api('PUT', `/projects/${id}/folders`, { folders: (await folders(hub, id)).filter((x) => x.folder_id !== far.folder_id) });
     await b.wait(`${el('dialog select')}.selectedOptions[0].textContent.includes('연결이 풀림') && ${el('dialog .primary')}.disabled`, '풀린 폴더로는 시작하지 않음');
     await op(hub, 'project link', { project: id, folder: far.folder_id, device: remote });

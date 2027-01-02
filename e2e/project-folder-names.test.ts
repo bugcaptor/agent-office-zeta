@@ -43,7 +43,7 @@ async function setup(t: TestContext) {
     env: { ...f.env, AOZ_HOME: hub.data, AOZ_PORT: new URL(hub.origin).port }, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'],
   }));
   const ran = (job: string) => JSON.parse(readFileSync(join(f.gates, `${job}.started`), 'utf8')).cwd as string;
-  return { f, hub, host, remote, online, rename, add, cli, ran };
+  return { f, hub, device, host, remote, online, rename, add, cli, ran };
 }
 type Setup = Awaited<ReturnType<typeof setup>>;
 
@@ -249,13 +249,47 @@ test('순서 변경, 재저장, 연결 추가와 해제로 이름이 바뀌어�
 });
 
 test('기기명을 바꾸거나 맞바꿔도 표시명은 지금 기기명을 쓰고 제 기기를 가리킨다', { timeout }, async (t) => {
-  const s = await setup(t), { hub, host, remote, add, rename } = s;
+  const s = await setup(t), { hub, device, host, remote, online, add, rename, cli, ran } = s;
   const near = await add(host, 'near', 'repo'), far = await add(remote, 'far', 'repo');
   await pause(hub, true);
-  const pid = await create(hub, [link(near), link(far)]), before = await start(hub, pid, 'repo(거실)');
+  const pid = await create(hub, [link(near), link(far)]), before = await start(hub, pid, 'repo(거실)', 'before-swap');
+  const original = await rows(hub, pid);
   await rename(remote, '부엌');
   assert.deepEqual(await exact(s, pid, [near, far]), ['repo(서재)', 'repo(부엌)']);
+  assert.deepEqual(await at(hub, await start(hub, pid, 'repo(거실)')), place(far), '아직 겹치지 않는 옛 이름');
   await rename(host, '거실'); await rename(remote, '서재');
-  assert.deepEqual(await exact(s, pid, [near, far]), ['repo(거실)', 'repo(서재)'], '옛 이름이 다른 기기를 가리키면 안 된다');
+  const swapped = ['repo(거실)', 'repo(서재)'];
+  assert.deepEqual(await exact(s, pid, [near, far]), swapped, '옛 이름이 다른 기기를 가리키면 안 된다');
   assert.deepEqual(await at(hub, before), place(far));
+  await refused(hub, pid, 'repo');
+
+  // 맞바꾸기 전에 읽은 목록을 원격 기기가 꺼진 동안 저장하고 허브를 다시 켠다.
+  await device.stop();
+  await eventually(async () => (await hub.api('GET', '/state')).devices.some((d: any) => d.id === remote && !d.online), '기기 꺼짐');
+  await save(hub, pid, original);
+  await hub.stop(); await hub.start();
+  assert.deepEqual(await exact(s, pid, [near, far]), swapped);
+  assert.deepEqual(await at(hub, await start(hub, pid, 'repo(부엌)')), place(far), '겹치지 않는 옛 이름은 재시작 뒤에도 남는다');
+  const { id: after } = cli('task', 'start', pid, '--folder', 'repo(거실)'.normalize('NFD'), 'Fixture job: after-swap');
+  assert.deepEqual(await at(hub, after), place(near));
+  const queue = cli('task', 'queue', '--project', pid);
+  for (const [id, label, folder] of [[before, swapped[1], far], [after, swapped[0], near]] as const) {
+    const job = queue.find((x: any) => x.id === id);
+    assert.deepEqual([job.folder, job.deviceId, job.folderId], [label, folder.device_id, folder.folder_id]);
+  }
+  await device.start(); await online();
+  assert.deepEqual(await names(s, pid), swapped);
+  await hub.api('POST', `/projects/${pid}/messages`, { text: '폴더 지정 lead-swap: repo(서재)' });
+  const lead = await eventually(async () => (await hub.api('GET', `/projects/${pid}`)).tasks.find((x: any) => x.title === 'lead-swap'), '총괄이 새 이름으로 맡긴 작업');
+  assert.deepEqual(await at(hub, lead.id), place(far));
+  const told = readFileSync(join(s.f.gates, 'lead.started'), 'utf8');
+  for (const [i, name] of swapped.entries()) assert.ok(told.includes(`${i + 1}. ${name}:`), `총괄이 보는 순위와 이름: ${name}`);
+  await pause(hub, false);
+  await done(hub, before); await done(hub, after); await done(hub, lead.id);
+  assert.equal(ran('before-swap'), far.path);
+  assert.equal(ran('after-swap'), near.path);
+  assert.equal(ran('lead-swap'), far.path);
+  cli('project', 'unlink', pid, 'repo(거실)');
+  assert.deepEqual((await rows(hub, pid)).map(place), [place(far)]);
+  assert.deepEqual(await names(s, pid), ['repo']);
 });

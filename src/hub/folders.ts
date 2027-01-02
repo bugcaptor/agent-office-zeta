@@ -61,11 +61,19 @@ export class ProjectFolders {
       if (!r.auto) r.known = null;
     }
     const auto = rows.filter((r) => r.auto === 1), fixed = new Set(rows.filter((r) => r.auto !== 1).map((r) => fold(r.label)));
-    const list = auto.map((r) => ({ r, forms: forms(r, rows), at: 0, used: new Set(rows.filter((q) => !same(q, r)).flatMap((q) => [q.label, ...(q.former ?? [])]).map(fold)) }));
+    const list = auto.map((r) => {
+      const choices = forms(r, rows), base = fold(choices[0]);
+      // 기본명만으로는 다른 연결의 예전 이름(예: app-2)과 구별할 수 없다.
+      const ambiguousBase = rows.some((q) => !same(q, r) && [q.label, ...(q.former ?? [])].some((name) => fold(name) === base));
+      return { r, forms: choices, at: 0, ambiguousBase };
+    });
     for (;;) {
       const count = Map.groupBy(list, (x) => fold(x.forms[x.at]));
-      // 다른 연결이 쓰던 이름도 피한다. 예전 이름을 댔을 때 엉뚱한 폴더로 가지 않는다.
-      const clash = list.filter((x) => { const now = fold(x.forms[x.at]); return x.at < x.forms.length - 1 && (count.get(now)!.length > 1 || fixed.has(now) || x.used.has(now)); });
+      // 기기까지 적은 이름은 지금의 연결끼리만 비교한다. 기기명을 맞바꿔도 옛 이름이 자리를 차지하지 않는다.
+      const clash = list.filter(({ forms, at, ambiguousBase }) => {
+        const now = fold(forms[at]);
+        return at < forms.length - 1 && (count.get(now)!.length > 1 || fixed.has(now) || (at === 0 && ambiguousBase));
+      });
       if (!clash.length) break;
       for (const x of clash) x.at++;
     }
@@ -132,7 +140,8 @@ export class ProjectFolders {
     if (typeof ref !== 'string' || !ref) return;
     const rows = this.rows(pid), exact = rows.find((r) => r.label === ref);
     if (exact) return exact;
-    const hits = rows.filter((r) => [r.label, ...(r.former ?? []), ...(r.auto === 1 ? forms(r, rows) : [])].some((x) => nfc(x) === nfc(ref)));
+    const name = nfc(ref), current = rows.filter((r) => nfc(r.label) === name);
+    const hits = current.length ? current : rows.filter((r) => [...(r.former ?? []), ...(r.auto === 1 ? forms(r, rows) : [])].some((x) => nfc(x) === name));
     if (hits.some((r) => !same(r, hits[0]))) throw new HttpError(409, `"${ref}" could mean more than one linked folder; use one of these names: ${hits.map((r) => r.label).join(', ')} (이름이 여러 폴더에 맞습니다. 위 이름 가운데 하나로 지정하세요)`);
     return hits[0];
   }
