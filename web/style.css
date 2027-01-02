@@ -73,6 +73,17 @@ details > summary { cursor: pointer; } .splash, .empty { display: grid; place-co
 button:has(> .news-dot), button:has(> .news-results) { position: relative; } .news-dot { position: absolute; top: -.2rem; left: 60%; min-width: 1.15rem; height: 1.15rem; padding: 0 .3rem; font-size: .7rem; box-shadow: 0 0 0 2px var(--ground); }
 button.ghost > .news-results { position: absolute; top: -.25rem; right: 55%; height: 1.15rem; padding: 0 .3rem; font-size: .7rem; }
 .side .scroll > header > h2 { margin-right: auto; } .side .scroll > header > button:not(.ghost) { min-height: 1.9rem; padding: .1rem .5rem; font-size: .82rem; } .stored-news { color: var(--tie); }
+/* 되묻는 글이 길어지는 동안에는 순서 단추가 자리를 내준다. */
+.side header:has(> .danger) > .order-entry { display: none; }
+.order-bar { flex: none; padding: .5rem .5rem .4rem 1rem; border-bottom: 1px solid var(--line); font-size: .85rem; } .order-bar header { display: flex; align-items: center; gap: .3rem; } .order-bar h2 { font-size: .9rem; margin-right: auto; outline: none; } .order-bar button { min-height: 1.9rem; padding: .1rem .7rem; font-size: .82rem; }
+.order-said { color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .order-note { margin: .3rem .5rem 0 0; padding-left: .55rem; border-left: 3px solid var(--warm); overflow-wrap: anywhere; line-height: 1.45; } .order-note.bad { border-color: var(--bad); color: var(--bad); }
+.order-list { margin: .25rem .5rem; } .order-list li { position: relative; display: flex; align-items: center; gap: .15rem; min-height: 3.4rem; border-radius: 10px; } .order-list b { flex: 1; min-width: 0; margin: 0 .2rem 0 .45rem; font-weight: 600; line-height: 1.35; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.order-list button { width: 1.9rem; } .order-list .grip { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; } .grip .icon { stroke-width: 2.8; }
+.order-list.dragging { user-select: none; -webkit-user-select: none; } .order-list.dragging li { transition: transform .15s; } .order-list.dragging .dragged { z-index: 1; background: var(--paper); box-shadow: 0 4px 16px rgb(17 20 40 / .25); transition: none; } .dragged .grip { cursor: grabbing; color: var(--tie); }
+@media (max-width: 720px), (pointer: coarse) { .side header > .order-entry { width: 44px; min-height: 44px; } .order-bar button { min-height: 44px; min-width: 44px; } .order-list li { min-height: 3.6rem; } .order-list button { width: 44px; min-height: 44px; } }
+/* 작은 화면에서는 편집하는 동안 아래 메뉴를 접어 목록의 자리를 남긴다. */
+@media (max-width: 720px), (max-height: 34rem) { .ordering > footer { display: none; } }
+@media (prefers-reduced-motion: reduce) { .order-list.dragging li { transition: none; } }
 .stored summary { padding: .5rem 1rem; color: var(--soft); font-size: .88rem; }
 .side > footer { padding: .5rem; border-top: 1px solid var(--line); } .side > footer a { display: flex; align-items: center; gap: .6rem; padding: .5rem .6rem; border-radius: 8px; color: inherit; text-decoration: none; } .side > footer small { margin-left: auto; }
 
