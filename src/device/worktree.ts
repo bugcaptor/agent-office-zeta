@@ -137,6 +137,14 @@ const inside = (parent: string, path: string): boolean => {
   const rel = relative(parent, path);
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
 };
+/**
+ * Windows의 Git은 드라이브 문자를 대문자로 적고 Node의 realpathSync는 받은 표기를 그대로 둔다.
+ * 언제나 같은 드라이브를 뜻하는 그 한 글자만 reference에 맞춘다. 나머지 경로는 대소문자를 가릴 수 있으므로 그대로 둔다.
+ */
+export function onDriveOf(reference: string, path: string): string {
+  const drive = /^[a-z]:\\/i;
+  return drive.test(reference) && drive.test(path) && reference[0].toLowerCase() === path[0].toLowerCase() ? reference[0] + path.slice(1) : path;
+}
 function treeOverlap(a: string[], b: string[]): boolean {
   const fold = (name: string) => name.normalize('NFC').toLowerCase();
   function* parents(path: string) {
@@ -489,11 +497,13 @@ export class DeviceWorktrees {
 
   private async owned(repo: Repo, path: string, journal?: Journal): Promise<Repo> {
     if (!stat(path)?.isDirectory() || realpathSync(path) !== path || !stat(join(path, '.git'))?.isFile()) throw new Error('Owned worktree checkout is missing or replaced');
-    const gitDir = realpathSync(line(await git(path, 'rev-parse', '--absolute-git-dir')));
+    // path and repo.common keep the registered drive letter; so must everything Git reports, including the returned gitDir.
+    const registered = (found: string) => onDriveOf(repo.common, found);
+    const gitDir = registered(realpathSync(line(await git(path, 'rev-parse', '--absolute-git-dir'))));
     const admin = join(repo.common, 'worktrees');
-    if (dirname(gitDir) !== admin || (journal && gitDir !== journal.gitDir) || await worktreeRepo(path) !== repo.common ||
-        realpathSync(line(await git(path, 'rev-parse', '--show-toplevel'))) !== path ||
-        realpathSync(line(readFileSync(join(gitDir, 'gitdir'), 'utf8'))) !== join(path, '.git') || stat(join(gitDir, 'locked')))
+    if (dirname(gitDir) !== admin || (journal && gitDir !== journal.gitDir) || registered(await worktreeRepo(path) ?? '') !== repo.common ||
+        registered(realpathSync(line(await git(path, 'rev-parse', '--show-toplevel')))) !== path ||
+        registered(realpathSync(line(readFileSync(join(gitDir, 'gitdir'), 'utf8')))) !== join(path, '.git') || stat(join(gitDir, 'locked')))
       throw new Error('Git worktree ownership could not be verified');
     return { root: path, common: repo.common, gitDir };
   }
