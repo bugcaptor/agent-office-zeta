@@ -2,8 +2,8 @@ import { createHash, randomBytes, type Hash } from 'node:crypto';
 import { constants, lstatSync, mkdirSync, readFileSync, realpathSync as realpath, type BigIntStats } from 'node:fs';
 import { copyFile, link, lstat, open, rm, statfs, unlink, type FileHandle } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { mimeOf, projectKey, safeName } from '../../web/media-source.js';
-import { matchesMedia } from '../server/chat-media.ts';
+import { mimeOf, plainName, projectKey, safeName } from '../../web/media-source.js';
+import { fileName, matchesMedia } from '../server/chat-media.ts';
 import { dataDir, errorText, HttpError, log, writeAtomic } from '../util.ts';
 
 /** 한 번에 옮기는 크기. 받는 쪽이 적은 뒤에 다음 것을 부르므로 메모리에는 이만큼만 둔다. */
@@ -34,9 +34,7 @@ const MISSING = '파일을 찾을 수 없습니다';
 
 /** 저장소와 이 기기에서 모두 쓸 수 있는 미디어 파일 이름 */
 function mediaName(given: string): string {
-  const clean = given.normalize('NFC').trim().replace(/[^\p{L}\p{N}\p{M} _.,()'&+-]/gu, '_').replace(/^[. ]+/, ''), ext = extname(clean);
-  const stem = clean.slice(0, clean.length - ext.length).slice(0, 56).replace(/[\uD800-\uDBFF]$/, '').replace(/[. ]+$/, '');
-  const name = `${/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(stem) ? '_' : ''}${stem}${ext}`;
+  const name = fileName(given);
   if (!safeName(name)) throw new HttpError(415, '그림, 영상, 소리 파일만 주고받을 수 있습니다 (png, jpg, webp, gif, svg, mp4, webm, ogv, mp3, wav, ogg, m4a, aac, flac)');
   return name;
 }
@@ -125,9 +123,10 @@ export class Transfers {
     return { id, name, size: this.open.get(id)!.size };
   }
 
-  /** 받을 자리를 연다. 늘 새 파일이며, 사용자의 폴더에는 쓰지 않는다. */
-  async receive(place: Place, p: { pid?: unknown; owner?: unknown; name?: unknown; size?: unknown }): Promise<{ id: string }> {
-    const size = p.size, name = mediaName(String(p.name ?? ''));
+  /** 받을 자리를 연다. 늘 새 파일이며, 사용자의 폴더에는 쓰지 않는다. raw: 허브가 미디어로 확인하지 못한 일반 파일 */
+  async receive(place: Place, p: { pid?: unknown; owner?: unknown; name?: unknown; size?: unknown; raw?: unknown }): Promise<{ id: string }> {
+    const size = p.size, given = String(p.name ?? ''), name = p.raw === true ? fileName(given) : mediaName(given);
+    if (!plainName(name)) throw new HttpError(400, '받을 파일의 이름이 올바르지 않습니다');
     if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0) throw new HttpError(400, '받을 파일의 크기가 올바르지 않습니다');
     place.check();
     const at = deliveryDir(p.pid, p.owner), pid = p.pid as string, owner = p.owner as string;
@@ -193,7 +192,7 @@ export class Transfers {
       await t.file.sync();
       await t.file.close();
       if (ownedDir(t.dir!) !== t.dir) throw new HttpError(409, '받을 폴더가 없어졌습니다');
-      const ext = extname(t.name!), stem = t.name!.slice(0, -ext.length);
+      const ext = extname(t.name!), stem = t.name!.slice(0, t.name!.length - ext.length);
       for (let n = 1; n <= 1000; n++) {
         const dest = join(t.dir!, n === 1 ? t.name! : `${stem}-${n}${ext}`);
         try {
@@ -250,7 +249,7 @@ function received(): Received[] {
   let list: unknown;
   try { list = JSON.parse(readFileSync(ledger(), 'utf8')); } catch { return []; }
   return Array.isArray(list) ? list.filter((r): r is Received => isOwner(r?.pid, r?.owner) && typeof r.name === 'string' && /^\d+$/.test(r.ino) && Number.isFinite(r.at)
-    && (r.hash === undefined ? PART.test(r.name) : /^[0-9a-f]{64}$/.test(r.hash) && Number.isSafeInteger(r.size) && !/[\\/]/.test(r.name) && !!mimeOf(r.name))) : [];
+    && (r.hash === undefined ? PART.test(r.name) : /^[0-9a-f]{64}$/.test(r.hash) && Number.isSafeInteger(r.size) && /^[^.\\/][^\\/]*$/.test(r.name))) : [];
 }
 const record = (change: (list: Received[]) => Received[]): void => writeAtomic(ledger(), JSON.stringify(change(received())));
 const same = (a: Received, b: Received): boolean => a.pid === b.pid && a.owner === b.owner && a.name === b.name && a.ino === b.ino && a.at === b.at;

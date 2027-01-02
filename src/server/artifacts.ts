@@ -2,12 +2,12 @@ import { constants, createReadStream, readFileSync, renameSync, writeFileSync, t
 import { lstat, mkdir, open, readdir, realpath, rename, rmdir, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { mimeOf, projectKey, safeName } from '../../web/media-source.js';
+import { FILE_MIME, mimeOf, plainName, projectKey, safeName } from '../../web/media-source.js';
 import { count, folderName, MARKER, MAX_DAYS, parseRecord, RECORD, type Item, type Shelf, type State } from '../artifact-record.ts';
 import { dataDir, errorText, HttpError, log } from '../util.ts';
-import { matchesMedia, mediaName } from './chat-media.ts';
+import { fileName, matchesMedia, mediaName } from './chat-media.ts';
 
-/** 작업자가 올린 시안. 시각은 epoch ms, 고정한 시안은 expiresAt이 null */
+/** 작업자나 사람이 올린 시안. 시각은 epoch ms, 고정한 시안은 expiresAt이 null */
 export interface Artifact { key: string; name: string; mime: string; size: number; createdAt: number; expiresAt: number | null; pinned: boolean; url: string }
 export interface ArtifactPolicy { root: string; maxBytes: number; fileMaxBytes: number; days: number }
 export interface ArtifactSettings extends ArtifactPolicy { usedBytes: number }
@@ -249,7 +249,7 @@ export class Artifacts {
   // ── 시안
 
   private view(s: State, i: Item): Artifact {
-    return { key: i.key, name: i.name, mime: mimeOf(i.name)!, size: i.size, createdAt: i.createdAt, expiresAt: i.pinned ? null : clock(s, i), pinned: i.pinned,
+    return { key: i.key, name: i.name, mime: i.raw ? FILE_MIME : mimeOf(i.name)!, size: i.size, createdAt: i.createdAt, expiresAt: i.pinned ? null : clock(s, i), pinned: i.pinned,
       url: `/api/projects/${i.pid}/artifacts/${i.key}/${encodeURIComponent(i.name)}` };
   }
   private find(pid: string, key: string): Item {
@@ -264,11 +264,14 @@ export class Artifacts {
     return s.items.filter((i) => i.pid === pid && !over(s, i, now)).map((i) => this.view(s, i)).reverse();
   }
 
-  async put(pid: string, name: string, size: number, source: AsyncIterable<Uint8Array>): Promise<Artifact> {
+  /** any: 사람이 올리는 파일. 형식을 가리지 않고 받되, 내용을 미디어로 확인하지 못하면 내려받기만 하는 일반 파일로 적는다. */
+  async put(pid: string, name: string, size: number, source: AsyncIterable<Uint8Array>, any = false): Promise<Artifact> {
     // 올린 쪽의 경로가 이름에 남지 않게 마지막 조각만 쓴다.
-    const file = mediaName(name.split(/[\\/]/).at(-1)!), mime = mimeOf(file);
+    const file = any ? fileName(name) : mediaName(name.split(/[\\/]/).at(-1)!), mime = mimeOf(file);
+    let raw = any && !mime;
     if (!projectKey.test(pid)) throw missing();
-    if (!mime || !safeName(file)) throw new HttpError(415, '지원하는 미디어 형식과 64자 이하의 파일 이름을 사용하세요');
+    if (any && !plainName(file)) throw new HttpError(400, '파일 이름이 필요합니다');
+    if (!any && (!mime || !safeName(file))) throw new HttpError(415, '지원하는 미디어 형식과 64자 이하의 파일 이름을 사용하세요');
     if (!count(size)) throw new HttpError(400, '크기를 확인할 수 없는 파일입니다');
     const fits = (): void => { const max = this.load().policy.fileMaxBytes; if (size > max) throw new HttpError(413, `시안은 파일당 ${max / 1e6}MB까지 올릴 수 있습니다`); };
 
@@ -285,8 +288,11 @@ export class Artifacts {
     });
     try {
       const idle = this.idle, body = async function* (): AsyncGenerator<Buffer> {
-        let got = 0, head: Buffer | null = Buffer.alloc(0);
-        const check = (): void => { if (!matchesMedia(head!.subarray(0, 4096), mime)) throw new HttpError(415, '파일의 내용이 확장자와 맞지 않습니다'); head = null; };
+        let got = 0, head: Buffer | null = mime ? Buffer.alloc(0) : null;
+        const check = (): void => {
+          if (!matchesMedia(head!.subarray(0, 4096), mime!)) { if (!any) throw new HttpError(415, '파일의 내용이 확장자와 맞지 않습니다'); raw = true; }
+          head = null;
+        };
         for await (const c of lively(source, idle)) {
           if (up.dead) throw missing();
           const b = Buffer.from(c.buffer, c.byteOffset, c.byteLength);
@@ -310,7 +316,7 @@ export class Artifacts {
         await this.remove(this.load().items.filter((i) => over(this.load(), i)));
         const out = await this.room(size);
         if (!out) throw full();
-        const now = Date.now(), item: Item = { key: up.key, pid, name: file, size, createdAt: now, since: now, pinned: false, store: up.store };
+        const now = Date.now(), item: Item = { key: up.key, pid, name: file, size, createdAt: now, since: now, pinned: false, store: up.store, ...(raw ? { raw: true } : {}) };
         // 새 시안을 자리에 놓고, 비울 시안을 뺀 기록과 함께 한 번에 적은 뒤에야 지운다. 도중에 실패하거나 꺼져도 먼저 올린 시안은 남는다.
         await rename(part, dest);
         let s = this.load();

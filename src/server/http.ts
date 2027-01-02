@@ -54,6 +54,14 @@ async function readBody(req: IncomingMessage, max: number): Promise<Buffer> {
   for await (const c of req) { size += c.length; if (size > max) throw new HttpError(413, '보낸 내용이 너무 큽니다'); parts.push(c); }
   return Buffer.concat(parts);
 }
+/** 거절한 본문의 나머지를 버린다. 보내는 중에 답하고 끊으면 브라우저는 까닭 대신 연결 오류만 본다. 끝없이 기다리지는 않는다. */
+function discard(req: IncomingMessage): Promise<void> {
+  if (req.complete || req.destroyed) return Promise.resolve();
+  return new Promise((ok) => {
+    const done = (): void => { clearTimeout(timer); ok(); }, timer = setTimeout(done, 10_000);
+    req.once('end', done).once('close', done).on('error', done).resume();
+  });
+}
 async function json(req: IncomingMessage, max = 1024 * 1024): Promise<any> {
   const text = (await readBody(req, max)).toString('utf8');
   if (!text) return {};
@@ -370,6 +378,13 @@ export class HttpHub {
     } finally { if (counted) this.requests--; }
   }
 
+  /** 올리는 본문. 중간에 거절해도 연결은 남겨 까닭을 답할 수 있게 한다. */
+  private async *upload(req: IncomingMessage): AsyncGenerator<Uint8Array> {
+    try { yield* req.iterator({ destroyOnReturn: false }); }
+    catch { throw new HttpError(400, '올리는 중에 연결이 끊겼습니다'); }
+    // 올리는 사이에 등록을 푼 LAN 브라우저의 파일은 두지 않는다.
+    if (this.viaLan(req) && !this.browsers.check(req.headers.cookie, bare(req.socket.remoteAddress ?? ''))) throw new HttpError(401, '등록하지 않은 브라우저입니다');
+  }
   private move(res: ServerResponse, location: string): void { res.writeHead(307, { location, 'cache-control': 'no-store' }); res.end(); }
   /** 등록을 풀고 열려 있는 화면도 끊는다. */
   private forget(browser: string): void {
@@ -502,10 +517,18 @@ export class HttpHub {
       return new ChatMedia(pid, key, name);
     });
 
-    // 작업자가 올린 시안. 올리는 일은 기기 연결로만 한다.
+    // 시안. 작업 세션은 기기 연결로만 올리고, 사람은 화면에서 아무 파일이나 올린다.
     on('GET', '/artifacts/settings', (req) => { person(req); return artifacts.settings(); });
     on('PUT', '/artifacts/settings', async (req) => { person(req); return artifacts.configure(await json(req, 8192)); });
     on('GET', '/projects/:id/artifacts', (_r, [pid]) => { this.project(pid); return artifacts.list(pid); });
+    on('POST', '/projects/:id/artifacts', async (req, [pid], q) => {
+      person(req);
+      this.project(pid);
+      const length = req.headers['content-length'];
+      if (length === '0') throw new HttpError(400, '빈 파일은 올릴 수 없습니다');
+      try { return await artifacts.put(pid, q.get('name') ?? '', /^\d+$/.test(length ?? '') ? Number(length) : NaN, this.upload(req), true); }
+      catch (e) { await discard(req); throw e; }
+    });
     on('PATCH', '/projects/:id/artifacts/:key', async (req, [pid, key]) => {
       person(req);
       this.project(pid);

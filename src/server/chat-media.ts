@@ -2,9 +2,9 @@ import { constants, createReadStream, createWriteStream, mkdirSync, renameSync, 
 import { open, type FileHandle } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { MAX_MEDIA, mediaKey, mediaPath, mimeOf, projectKey, safeName } from '../../web/media-source.js';
+import { FILE_MIME, MAX_MEDIA, mediaKey, mediaPath, mimeOf, projectKey, safeName } from '../../web/media-source.js';
 import { dataDir, HttpError, imageType } from '../util.ts';
 
 /** Content-Type은 요청 헤더에서 가져오지 않는다. 브라우저가 실제 디코딩 가능 여부를 판정한다. */
@@ -27,6 +27,16 @@ export function matchesMedia(b: Buffer, mime: string): boolean {
 
 /** 이름에 쓸 수 없는 글자를 바꾼다. 형식과 길이는 부르는 쪽이 확인한다. */
 export const mediaName = (name: string): string => name.normalize('NFC').trim().replace(/[^\p{L}\p{N}\p{M} _.,()'&+-]/gu, '_');
+/**
+ * 허브와 어느 기기에나 둘 수 있는 파일 이름. 경로는 마지막 조각만 쓰고, 숨김 파일과 Windows의 예약된 이름을 피하며, 확장자를 남기고 줄인다.
+ * 쓸 글자가 없으면 빈 문자열이다. 이미 고친 이름은 그대로 나온다.
+ */
+export function fileName(given: string): string {
+  const clean = mediaName(given.split(/[\\/]/).at(-1)!).replace(/^[. ]+|[. ]+$/g, ''), found = extname(clean), ext = found.length <= 16 ? found : '';
+  const fit = (s: string): string => s.slice(0, Math.min(56, 64 - ext.length)).replace(/[\uD800-\uDBFF]$/, '').replace(/[. ]+$/, '');
+  const stem = fit(clean.slice(0, clean.length - ext.length));
+  return `${/^(?:con|prn|aux|nul|(?:com|lpt)[\d¹²³])(?:\.|$)/i.test(stem) ? fit(`_${stem}`) : stem}${ext}`;
+}
 
 const missing = (): HttpError => new HttpError(404, '대화에 올린 파일이 없습니다');
 const mediaDir = (pid: string): string => join(dataDir(), 'projects', pid, 'media');
@@ -79,6 +89,8 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, file: 
     res.setHeader('accept-ranges', 'bytes');
     // <img>는 SVG 스크립트/외부 리소스를 실행하지 않는다. 직접 탐색도 다운로드 및 sandbox로 막는다.
     if (type === 'image/svg+xml') res.setHeader('content-security-policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+    // 확인하지 못한 내용은 어떤 경로로 열어도 문서나 스크립트가 되지 않게 한다.
+    if (type === FILE_MIME) res.setHeader('content-security-policy', "sandbox; default-src 'none'; frame-ancestors 'none'");
     if (download) res.setHeader('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(download).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`);
     else if (type === 'image/svg+xml') res.setHeader('content-disposition', 'attachment');
     const range = req.method === 'HEAD' || req.headers['if-range'] ? null : byteRange(req.headers.range, size);
@@ -119,6 +131,6 @@ export class ArtifactMedia extends MediaReply {
   async reply(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const { item, file } = await this.open();
     if (item.name !== this.name) { await file.close(); throw new HttpError(404, '시안이 없습니다'); }
-    await sendFile(req, res, file, item.size, item.mime, this.download ? item.name : undefined);
+    await sendFile(req, res, file, item.size, item.mime, this.download || item.mime === FILE_MIME ? item.name : undefined);
   }
 }

@@ -1,4 +1,5 @@
 import { artifacts, type Artifact } from '../server/artifacts.ts';
+import { FILE_MIME } from '../../web/media-source.js';
 import { CHUNK } from '../device/transfers.ts';
 import { HttpError } from '../util.ts';
 import type { Devices } from './devices.ts';
@@ -59,11 +60,14 @@ export async function putArtifact(devices: Devices, w: Workplace, file: unknown,
 export async function getArtifact(devices: Devices, w: Workplace, key: string): Promise<object> {
   w.check();
   const call = (method: string, more: object): Promise<any> => devices.call(w.deviceId, method, more);
-  const { item, stream } = await artifacts.open(w.pid, key);
+  const { item, stream } = await artifacts.open(w.pid, key), raw = item.mime === FILE_MIME;
   stream.on('error', () => {}); // 읽기 시작하기 전에 난 오류도 아래 반복에서 받는다
   let id: unknown;
   try {
-    ({ id } = await call('artifact.receive', { ...w.at, name: item.name, size: item.size }));
+    ({ id } = await call('artifact.receive', { ...w.at, name: item.name, size: item.size, ...(raw ? { raw } : {}) }).catch((e) => {
+      // 일반 파일을 모르는 옛 기기는 미디어만 된다고 거절한다.
+      throw raw && e?.status === 415 ? new HttpError(409, '그림, 영상, 소리가 아닌 파일을 받으려면 실행 기기의 AOZ를 업데이트하세요') : e;
+    }));
     let at = 0, held: Buffer[] = [], room = CHUNK;
     const flush = async (): Promise<void> => {
       if (room === CHUNK) return;
@@ -81,7 +85,7 @@ export async function getArtifact(devices: Devices, w: Workplace, key: string): 
     await flush();
     w.check();
     const { path } = await call('artifact.finish', { id });
-    return { ...artifactView(item), path, note: '보기와 복사에만 쓰는 사본입니다. 고치려면 작업 폴더로 복사해 그 파일을 고치고 artifact put으로 새로 등록하세요. 그대로 둔 사본은 나중에 지워집니다' };
+    return { ...artifactView(item), path, note: `보기와 복사에만 쓰는 사본입니다. 고치려면 작업 폴더로 복사해 그 파일을 고치${raw ? '세요' : '고 artifact put으로 새로 등록하세요'}. 그대로 둔 사본은 나중에 지워집니다` };
   } finally {
     stream.destroy();
     if (id !== undefined) void call('artifact.close', { id }).catch(() => {});

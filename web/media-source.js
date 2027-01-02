@@ -11,7 +11,11 @@ export function mimeOf(name) {
 }
 export const projectKey = /^prj_[0-9a-f]{12}$/;
 export const mediaKey = /^[0-9a-f]{32}$/;
+/** 형식을 가리지 않는 파일 이름. 경로, 제어 문자, 글자 방향을 바꾸는 문자와 숨김 파일이 되는 이름은 없다. */
+export const plainName = (name) => name.length <= 64 && /^[\p{L}\p{N}\p{M} _.,()'&+-]+$/u.test(name) && !/^[. ]|[. ]$/.test(name);
 export const safeName = (name) => name.length <= 64 && /^[\p{L}\p{N}\p{M} _.,()'&+-]+$/u.test(name) && !!mimeOf(name);
+/** 미디어로 확인하지 못한 시안의 형식. 브라우저에서 열지 않고 내려받기만 한다. */
+export const FILE_MIME = 'application/octet-stream';
 export const mediaPath = (pid, id, name) => `/api/projects/${pid}/media/${id}/${encodeURIComponent(name)}`;
 /** 작업자와 총괄이 낸 시안. 사람이 올린 파일과 달리 보존 기간이 있어 나중에 사라질 수 있다. */
 export const artifactPath = (pid, key, name) => `/api/projects/${pid}/artifacts/${key}/${encodeURIComponent(name)}`;
