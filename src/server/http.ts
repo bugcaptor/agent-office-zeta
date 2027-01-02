@@ -561,7 +561,7 @@ export class HttpHub {
     on('GET', '/projects/:id/issues/:key', (req, [pid, key]) => {
       person(req);
       const i = c.issues.get(pid, issue(key));
-      return { ...i, tasks: c.issueTasks(i).map(({ id, title, status }) => ({ id, title, status })) };
+      return { ...i, tasks: c.issueTasks(i).map((t) => ({ id: t.id, title: t.title, status: engine.goals.status(t) })) };
     });
     on('PATCH', '/projects/:id/issues/:key', async (req, [pid, key]) => { person(req); return c.updateIssue(pid, issue(key), await json(req)); });
     on('POST', '/projects/:id/issues/:key/start', async (req, [pid, key]) => {
@@ -639,7 +639,7 @@ export class HttpHub {
     const task = (tid: string): Task => { const t = store.task(Number(tid)); if (!t) throw new HttpError(404, '없는 작업입니다'); return t; };
     on('GET', '/tasks/:id', (_r, [tid]) => {
       const t = task(tid), run = c.taskRun(t.id), lastExecution = lastTaskExecution(run);
-      return { task: { ...t, ...c.taskMode(t, run?.meta.checkout), queuePosition: t.status === 'queued' ? engine.taskQueue.list(t.project_id).find((entry) => entry.id === t.id)?.queuePosition : undefined, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only','skill','dispatch-chain','goal','completion','queue-state','queue-inbox') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
+      return { task: { ...t, status: engine.goals.status(t), ...c.taskMode(t, run?.meta.checkout), queuePosition: t.status === 'queued' ? engine.taskQueue.list(t.project_id).find((entry) => entry.id === t.id)?.queuePosition : undefined, hold: c.hold(t), choices: engine.fallback.choices(t), requested: c.requested(t, engine.fallback.requested(t.id)), executionEdit: engine.taskExecution.view(t), execution: taskDisplay(t, lastExecution), lastExecution, executionDevice: c.taskDevice(t, run?.device_id, run?.meta?.deviceName), ...c.taskPermissions(run) }, live: run?.runStatus === 'running' ? engine.liveText(run.id) : '', log: store.all(`SELECT * FROM (SELECT * FROM task_log WHERE task_id=? AND kind NOT IN ('origin','queue','worktree','read-only','skill','dispatch-chain','goal','completion','queue-state','queue-inbox') ORDER BY id DESC LIMIT 400) ORDER BY id`, t.id),
         usage: c.taskUsage(t.id) };
     });
     on('POST', '/projects/:id/tasks', async (req, [pid]) => { this.project(pid); return { id: engine.startTask(pid, await json(req)) }; });

@@ -1,9 +1,10 @@
-import { ACCESS, api, attempt, canSwitch, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, holdLimit, html, Icon, LABEL, Link, Markdown, money, OUTCOME as outcome, Portrait, taskDeviceName, taskStatus, toast, tokens, useBusy, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
+import { ACCESS, api, attempt, canSwitch, Confirm, device, duration, EFFORTS, faceOf, Field, go, hitRate, holdLimit, html, Icon, LABEL, Link, Markdown, money, OUTCOME as outcome, Portrait, taskDeviceName, toast, tokens, useBusy, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
 import { ArtifactDetail, ArtifactsTab } from '/artifacts.js';
 import { LeadTab } from '/character.js';
 import { DictationButton, DictationPanel, useDictation } from '/dictation-ui.js';
 import { brainName, ProjectFallback, SwitchCard, SwitchLog } from '/fallback.js';
 import { LinkedFiles } from '/file-upload.js';
+import { INTEGRATION } from '/integration.js';
 import { IssuesTab } from '/issues.js';
 import { MediaScope } from '/media.js';
 import { Pane } from '/pane.js';
@@ -11,7 +12,7 @@ import { TaskCheckout } from '/task-checkout.js';
 import { ExecutionEditor, ExecutionInfo, ExecutionLog, TaskModel } from '/task-execution.js';
 import { actionText, hostText, taskNumber } from '/task-number.js';
 import { KIND, many, NewResults, PanelClose, present, readAll, useUnread } from '/unread.js';
-import { TaskWorktree, WorktreePolicy, worktreeLabel, worktreeStatus } from '/worktree.js';
+import { integrating, TaskWorktree, taskDot, taskPhase, WorktreePolicy, worktreeLabel, worktreeStatus } from '/worktree.js';
 
 export function Panel({ pid, tab, taskId, taskAnchor, issue, view, state, onClose }) {
   const go2 = (t) => go(`/p/${pid}/${t}`);
@@ -28,12 +29,8 @@ function TaskMachine({ task, devices }) {
   return html`<span class="task-machine" title=${name}><${Icon} name="device" /><span>${name}</span></span>`;
 }
 
-const dot = (t) => `dot ${t.held || t.hold ? 'held' : t.status}`;
-const worktreeBlocking = (t) => t.goal?.outcome === 'integration' && t.worktree;
 /** 통합을 기다리거나 마치지 못한 까닭은 작업의 결과보다 Worktree의 기록이 정확하다. */
-const waitReason = (t) => t.queueWait ?? (worktreeBlocking(t) && t.worktree.reason || t.goal?.reason);
-const taskPhase = (t) => worktreeBlocking(t) ? `${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}` :
-  t.status === 'queued' && t.held ? '보류' : outcome[t.goal?.outcome] ?? taskStatus(t);
+const waitReason = (t) => t.queueWait ?? (integrating(t)?.reason || t.goal?.reason);
 
 function QueuePause() {
   const { data, reload } = useData('/task-queue', (e) => e.type === 'task-queue');
@@ -89,9 +86,9 @@ function TaskList({ pid, taskAnchor, view, state }) {
   for (const t of view.tasks) (['done', 'failed', 'expired', 'stopped'].includes(t.status) ? ended : pending).push(t);
   const divider = pending.length ? ended[0]?.id : undefined;
   return html`<${Pane} id=${`${pid}/tasks`}><${QueuePause} /><${NewResultsBar} pid=${pid} news=${news} tasks=${view.tasks} />${!view.tasks.length ? html`<div class="pad dim"><p>아직 맡긴 작업이 없습니다. 대화에서 폴더에 할 일을 말하면 여기에 나타납니다.</p></div>` : html`<ul class="list tasks">${[...pending, ...ended].map((t) => { const who = faceOf(state, t); return html`<li key=${t.id} data-row=${t.id} class=${[t.id === divider && 'task-divider', fresh(t) && 'task-new'].filter(Boolean).join(' ') || undefined}><div class="task-checkout-row" data-result=${fresh(t) && waiting.has(t.id) ? `${t.id}:${waiting.get(t.id)}` : undefined}><${Link} id=${`task-${t.id}`} to=${`/p/${pid}/tasks/${t.id}`} class=${t.id === target ? 'task-target' : t.status === 'done' || t.status === 'stopped' ? 'task-muted' : undefined}><${Portrait} who=${who} /><div><b><span class="task-number">${taskNumber(t.id)}</span> ${t.title}</b>
-    <small>${fresh(t) && html`<span class=${`task-news ${fresh(t).kind}`}>${KIND[fresh(t).kind]}</span>`}<i class=${dot(t)} />${who ? `${who.name}, ` : ''}${t.status === 'expired' ? '만료' : taskPhase(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 (실행 검토)</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small>
+    <small>${fresh(t) && html`<span class=${`task-news ${fresh(t).kind}`}>${KIND[fresh(t).kind]}</span>`}<i class=${taskDot(t)} />${who ? `${who.name}, ` : ''}${t.status === 'expired' ? '만료' : taskPhase(t)} ${when(t.updated_at)}</small>${t.queuePosition != null && html`<small>기기·폴더 대기열 ${t.queuePosition}번 (실행 검토)</small>`}${t.hold && html`<small class="held-text">${t.hold.windows.map((w) => holdLimit(w, now)).join(', ')}${canSwitch(t)}</small>`}<small class="task-meta"><span>${t.label}, <${TaskModel} execution=${t.execution} />${t.requested ? ` (요청은 ${LABEL[t.requested.backend]})` : ''}</span><${TaskMachine} task=${t} devices=${state.devices} /></small>
     ${waitReason(t) && html`<small>${waitReason(t)}</small>`}
-    ${t.worktree && !worktreeBlocking(t) && html`<small>${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}${t.status === 'queued' && !t.hold && !t.queueWait && t.worktree.reason ? ` · ${t.worktree.reason}` : ''}</small>`}</div><//><${TaskCheckout} task=${t} devices=${state.devices} surface="list" /></div></li>`; })}</ul>`}<//>`;
+    ${t.worktree && !integrating(t) && html`<small>${worktreeLabel(t.worktree)} · ${worktreeStatus(t.worktree)}${t.status === 'queued' && !t.hold && !t.queueWait && t.worktree.reason ? ` · ${t.worktree.reason}` : ''}</small>`}</div><//><${TaskCheckout} task=${t} devices=${state.devices} surface="list" /></div></li>`; })}</ul>`}<//>`;
 }
 
 function QueueDetails({ task: t, pid, tasks, reload }) {
@@ -101,8 +98,8 @@ function QueueDetails({ task: t, pid, tasks, reload }) {
   const relative = move === 'before' || move === 'after', anchorId = Number(anchor);
   return html`<section class="stack" aria-label="작업 대기열 정보">
     ${t.queueWait && html`<p><b>대기 사유:</b> ${t.queueWait}</p>`}${t.held && t.status !== 'queued' && html`<p>다음 배정 보류: ${t.held.reason}</p>`}
-    ${t.goal?.reason && !t.worktree?.integration && html`<p><b>목표 결과:</b> ${t.goal.reason}</p>`}
-    ${t.dependencies?.length > 0 && html`<div><b>선행 작업</b><ul>${t.dependencies.map((d) => html`<li key=${d.id}><${Link} to=${`/p/${pid}/tasks/${d.id}`}>${taskNumber(d.id)}<//> · ${outcome[d.status] ?? d.status}${d.ok ? '' : ' (아직 충족하지 않음)'}</li>`)}</ul></div>`}
+    ${t.goal?.reason && !integrating(t) && html`<p><b>목표 결과:</b> ${t.goal.reason}</p>`}
+    ${t.dependencies?.length > 0 && html`<div><b>선행 작업</b><ul>${t.dependencies.map((d) => html`<li key=${d.id}><${Link} to=${`/p/${pid}/tasks/${d.id}`}>${taskNumber(d.id)}<//> · ${INTEGRATION[d.integration] ?? outcome[d.status] ?? d.status}${d.ok ? '' : ' (아직 충족하지 않음)'}</li>`)}</ul></div>`}
     ${t.goal?.decision && html`<p><b>완료로 정한 까닭:</b> ${t.goal.decision.reason} <small>(${when(t.goal.decision.at)})</small></p>`}
     ${t.status === 'queued' && html`<form class="buttons" onSubmit=${(e) => { e.preventDefault(); post('move', { [move]: relative ? anchorId : true }); }}>
       <small>기기·폴더 대기열 ${t.queuePosition}번</small><select aria-label="대기열 이동 위치" value=${move} onChange=${(e) => setMove(e.target.value)}><option value="first">맨 앞으로</option><option value="last">맨 뒤로</option><option value="before">작업 앞으로</option><option value="after">작업 뒤로</option></select>
@@ -124,7 +121,7 @@ function TaskView({ pid, id, state, tasks }) {
   const result = news && !active ? `${t.id}:${news.result}` : undefined; // 제목의 상태나 마지막 보고의 끝이 보이면 확인한 것이다.
   const send = (e) => { e.preventDefault(); if (dictation.active) return; run(() => api('POST', `/tasks/${id}/send`, { text })).then((ok) => { if (ok) { set(''); reload(); } }); };
   return pane(html`<div class="pad stack"><${Link} class="backlink" to=${`/p/${pid}/tasks`}><${Icon} name="back" />모든 작업<//>
-    <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><div class="task-checkout-row"><h2><span class="task-number">${taskNumber(t.id)}</span> ${t.title}</h2><${TaskCheckout} task=${t} devices=${state.devices} surface="detail" /></div><p class="dim task-meta" data-result=${result}><span><i class=${dot(t)} />${taskPhase(t)}, ${t.label}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
+    <div class="lead"><${Portrait} who=${faceOf(state, t)} size="medium" /><div><div class="task-checkout-row"><h2><span class="task-number">${taskNumber(t.id)}</span> ${t.title}</h2><${TaskCheckout} task=${t} devices=${state.devices} surface="detail" /></div><p class="dim task-meta" data-result=${result}><span><i class=${taskDot(t)} />${taskPhase(t)}, ${t.label}</span><${TaskMachine} task=${t} devices=${state.devices} /></p>
       <${ExecutionInfo} task=${t} />
       ${t.editPaths && html`<p class="dim">등록한 수정 경로: ${t.editPaths.join(', ')}</p>`}
       ${t.requested && html`<p class="requested">요청한 AI: ${brainName(t.requested)}</p>`}
@@ -134,7 +131,7 @@ function TaskView({ pid, id, state, tasks }) {
     <${QueueDetails} task=${t} pid=${pid} tasks=${tasks} reload=${reload} />
     ${queued && html`<${ExecutionEditor} key=${JSON.stringify([t.executionEdit?.revision, t.backend, t.model, t.effort])} task=${t} online=${online} onSaved=${reload} />`}
     ${t.hold && html`<${HoldNote} task=${t} />`}
-    ${t.worktree && html`<${TaskWorktree} id=${id} worktree=${t.worktree} reload=${reload} />`}
+    ${t.worktree && html`<${TaskWorktree} id=${id} worktree=${t.worktree} note=${integrating(t) && t.goal?.reason} reload=${reload} />`}
     <${MediaScope} pid=${pid} className="stack" detail=${ArtifactDetail}>
       <ol class="log">${log.map((l) => html`<li key=${l.id} data-row=${l.id} data-long data-result=${l === last ? result : undefined} class=${l.kind}>${l.kind === 'text' || l.kind === 'user' ? html`<${Markdown} text=${l.body} plain=${l.kind === 'user'} /><${LinkedFiles} text=${l.body} pid=${pid} />` : l.kind === 'switch' ? html`<${SwitchLog} body=${l.body} />` : l.kind === 'execution' ? html`<${ExecutionLog} body=${l.body} />` : l.kind === 'queue-event' ? html`<${QueueLog} body=${l.body} />` : l.kind === 'tool' ? html`<code>${actionText(l.body)}</code>` : html`<p>${l.kind === 'host' ? hostText(l.body) : l.body}</p>`}</li>`)}
         ${t.status === 'running' && html`<li class="waiting">일하고 있습니다</li>`}</ol>
@@ -142,7 +139,7 @@ function TaskView({ pid, id, state, tasks }) {
     <//>
     <form class="stack" data-row="reply" onSubmit=${send}><textarea ref=${box} rows="3" aria-label="이 작업에 이어서 지시" placeholder="이 작업에 이어서 지시" value=${text} onInput=${(e) => set(e.target.value)} />
       <${DictationPanel} of=${dictation} disabled=${busy} />
-      <div class="buttons"><button class="primary" title=${dictation.active ? '받아쓰기를 마친 뒤 지시할 수 있습니다' : undefined} disabled=${!text.trim() || busy || dictation.active || t.worktree?.status === 'integrating'}>${active ? '지시하기' : '이어서 지시'}</button>${(active || t.status === 'blocked') && t.worktree?.status !== 'integrating' && html`<button type="button" class="quiet" onClick=${() => attempt(() => api('POST', `/tasks/${id}/stop`))}>작업 중단</button>`}<${DictationButton} of=${dictation} disabled=${busy} /></div></form></div>`);
+      <div class="buttons"><button class="primary" title=${dictation.active ? '받아쓰기를 마친 뒤 지시할 수 있습니다' : undefined} disabled=${!text.trim() || busy || dictation.active || t.worktree?.status === 'integrating'}>${active ? '지시하기' : '이어서 지시'}</button>${(active || t.status === 'blocked' || t.status === 'integration') && t.worktree?.status !== 'integrating' && html`<button type="button" class="quiet" onClick=${() => attempt(() => api('POST', `/tasks/${id}/stop`))}>작업 중단</button>`}<${DictationButton} of=${dictation} disabled=${busy} /></div></form></div>`);
 }
 
 function QueueLog({ body }) {

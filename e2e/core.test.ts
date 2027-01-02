@@ -789,7 +789,7 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
     await b.click('.panel .backlink');
     f.release('edit-right');
     for (const w of [left, right]) await waitTask(hub, w.task, (x) => x.goal?.outcome === 'integration', '커밋을 확인하면 통합 대기');
-    for (const w of [left, right]) await b.text(row(w.task), '통합 준비됨');
+    for (const w of [left, right]) await b.text(row(w.task), '통합 승인 대기');
     await hub.api('POST', `/tasks/${left.task}/integrate`, { head: base }, 409);
     await hub.api('POST', `/tasks/${left.task}/integrate`, { head: head(left.cwd) }, 403, { 'x-aoz-run': left.runId });
     for (const w of [left, right]) {

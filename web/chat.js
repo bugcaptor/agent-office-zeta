@@ -36,7 +36,9 @@ const Message = memoRows(({ m, lead, worker, pid }) => {
   if (m.role === 'notice') return html`<article class="notice" data-message-id=${m.id} data-counted=${m.meta.quiet ? undefined : ''}><${Markdown} text=${m.body} />${m.meta.retry && html`<button onClick=${() => attempt(() => api('POST', `/projects/${pid}/retry`))}>다시 시도</button>`}</article>`;
   if (m.meta.kind === 'task') {
     const [head, ...rest] = m.body.split('\n'), title = /"(.*)" \(/.exec(head)?.[1] ?? '';
-    return html`<details class="event" data-message-id=${m.id} data-result=${m.meta.result ? `${m.meta.taskId}:${m.meta.result}` : undefined}><summary>${worker && html`<${Portrait} who=${worker} size="tiny" />`}<i class=${'dot ' + (m.meta.status === 'success' ? 'done' : STATUS[m.meta.status] ? m.meta.status : 'blocked')} />${worker ? `${worker.name}, ` : ''}작업 ${taskNumber(m.meta.taskId)} ${STATUS[m.meta.status] ?? OUTCOME[m.meta.status] ?? '확인 필요'}${title && `: ${title}`}</summary>
+    // 0.11.0까지는 통합하지 못한 것도 통합 대기와 같은 상태로 적었다.
+    const status = m.meta.status === 'integration' && /\) not integrated \(/.test(head) ? 'review' : m.meta.status;
+    return html`<details class="event" data-message-id=${m.id} data-result=${m.meta.result ? `${m.meta.taskId}:${m.meta.result}` : undefined}><summary>${worker && html`<${Portrait} who=${worker} size="tiny" />`}<i class=${'dot ' + (status === 'success' ? 'done' : STATUS[status] ? status : 'blocked')} />${worker ? `${worker.name}, ` : ''}작업 ${taskNumber(m.meta.taskId)} ${STATUS[status] ?? OUTCOME[status] ?? '확인 필요'}${title && `: ${title}`}</summary>
       <${Markdown} text=${hostText(rest.join('\n'))} /><${LinkedFiles} text=${rest.join('\n')} pid=${pid} /><${Link} to=${`/p/${pid}/tasks/${m.meta.taskId}`}>작업 기록 보기<//></details>`;
   }
   return html`<details class="event" data-message-id=${m.id}><summary>${m.meta.kind === 'message' ? `온 메시지: ${hostText(m.meta.from)}` : m.meta.kind === 'error' ? '명령을 처리하지 못해 다시 알림' : '찾아본 내용'}</summary>

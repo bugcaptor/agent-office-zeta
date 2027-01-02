@@ -11,6 +11,7 @@ import { Characters, pickFace } from './characters.ts';
 import type { Devices, DeviceView } from './devices.ts';
 import { IMAGE_BACKENDS, type Caller, type Engine, type SessionCaller } from './engine.ts';
 import type { Brain } from './fallback.ts';
+import { advancing } from './integration.ts';
 import { ACTIVE, byUrgency, ISSUE_PRIORITIES, ISSUE_STATUSES, ISSUE_TYPES, Issues, type Issue } from './issues.ts';
 import type { Hold } from './quota.ts';
 import type { Character, Message, Project, RunRow, Store, Task } from './store.ts';
@@ -218,10 +219,12 @@ export class Control {
   taskView(t: Task, run = this.taskRun(t.id)): object {
     const requested = this.requested(t, this.p.engine.fallback.requested(t.id)) ?? undefined;
     const { source: executionSource, backend, model, effort, effortState } = taskDisplay(t, lastTaskExecution(run));
-    return { id: t.id, displayId: taskNumber(t.id), project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, queuePosition: t.status === 'queued' ? this.p.engine.taskQueue.list(t.project_id).find((q) => q.id === t.id)?.queuePosition : undefined, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t, run?.meta.checkout), updated: new Date(t.updated_at).toISOString() };
+    return { id: t.id, displayId: taskNumber(t.id), project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: this.p.engine.goals.status(t), queuePosition: t.status === 'queued' ? this.p.engine.taskQueue.list(t.project_id).find((q) => q.id === t.id)?.queuePosition : undefined, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t, run?.meta.checkout), updated: new Date(t.updated_at).toISOString() };
   }
   taskMode(t: Pick<Task, 'id' | 'status' | 'device_id' | 'project_id'>, checkout?: unknown) {
-    const { engine } = this.p, worktree = engine.worktrees.view(t.id);
+    const { engine } = this.p, view = engine.worktrees.view(t.id), phase = engine.goals.phase(t);
+    /** phase: 통합의 단계. attention만 누가 손대야 하고 나머지는 정상 진행이다. */
+    const worktree = view && { ...view, phase };
     const goal = engine.goals.goal(t), { held } = engine.goals.state(t.id);
     const scope = engine.worktrees.record(t.id), editPaths = !worktree?.requested && scope?.paths.length ? scope.paths : undefined;
     return { goal, ...(editPaths ? { editPaths } : {}), dependencies: engine.dependencies(t), queueWait: engine.taskWait(t), held,
@@ -252,7 +255,7 @@ export class Control {
       ORDER BY t.id DESC`, pid, pid)
       .map(({ runCheckout, run_device_id, run_device_name, origin, runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported, ...t }) => {
         const hold = this.hold(t), last = lastTaskExecution({ runBackend, runModel, runEffort, runStatus, runStartedAt, modelReported });
-        return { ...t, ...this.taskMode(t, runCheckout && JSON.parse(runCheckout)), hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
+        return { ...t, status: this.p.engine.goals.status(t), ...this.taskMode(t, runCheckout && JSON.parse(runCheckout)), hold, execution: taskDisplay(t, last), alternatives: hold ? this.p.engine.fallback.brief(t.id) : null, requested: this.requested(t, origin ? JSON.parse(origin) : null), executionDevice: this.taskDevice(t, run_device_id, run_device_name) };
       });
     type Listed = (typeof list)[number];
     const running: (Listed & { queuePosition: null })[] = [], other: typeof running = [], queued = new Map<number, Listed>();
@@ -281,9 +284,11 @@ export class Control {
       permissionDenialDetails: details, ...(executable ? { claudeLaunch: { executable, launcher, launchCwd, cliVersion, cliCwd } } : {}) };
   }
   async taskResult(tid: number, wait: unknown, timeout: unknown): Promise<unknown> {
-    const done = !wait || await this.wait(() => !['queued', 'running'].includes(this.task(tid).status), timeout), t = this.task(tid), run = this.taskRun(tid);
+    // 승인한 통합은 저절로 끝나므로 그것까지 기다린다. 승인을 기다리는 작업은 부른 쪽이 할 일이라 돌려준다.
+    const moving = (t: Task): boolean => t.status === 'queued' || t.status === 'running' || advancing(this.p.engine.goals.phase(t));
+    const done = !wait || await this.wait(() => !moving(this.task(tid)), timeout), t = this.task(tid), run = this.taskRun(tid);
     const lastExecution = lastTaskExecution(run);
-    return { ...this.taskView(t, run), ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !['queued', 'running'].includes(t.status), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
+    return { ...this.taskView(t, run), ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !moving(t), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
   }
 
   /** cancel: 통합하지 않고, 기다리는 승인만 거둔다 */
@@ -319,13 +324,13 @@ export class Control {
   showIssue(i: Issue, from: unknown): object {
     const chars = [...i.body], offset = whole('offset', from, 0), end = Math.min(offset + ISSUE_BODY, chars.length);
     return { ...this.issueLine(i), created: new Date(i.createdAt).toISOString(), body: chars.slice(offset, end).join(''), ...(end < chars.length ? { bodyLength: chars.length, nextOffset: end } : {}),
-      tasks: this.issueTasks(i).slice(-10).map((t) => ({ id: t.id, displayId: taskNumber(t.id), title: t.title, status: t.status })) };
+      tasks: this.issueTasks(i).slice(-10).map((t) => ({ id: t.id, displayId: taskNumber(t.id), title: t.title, status: this.p.engine.goals.status(t) })) };
   }
   issueTasks(i: Issue): Task[] { return i.taskIds.map((n) => this.p.store.task(n)).filter((t) => t?.project_id === i.projectId) as Task[]; }
 
   /** 이슈 하나를 작업으로 맡긴다. 화면과 명령이 함께 쓴다. 배정은 task start와 같은 길을 거치고, 작업과 연결은 함께 남거나 함께 사라진다. */
   beginIssue(i: Issue, { again, ...a }: any, hops = 0, by: Actor = 'browser'): number {
-    const screen = by === 'browser', names = (list: Task[]): string => list.map((t) => screen ? taskNumber(t.id) : `task ${t.id} (${taskNumber(t.id)}, ${t.status})`).join(', ');
+    const screen = by === 'browser', names = (list: Task[]): string => list.map((t) => screen ? taskNumber(t.id) : `task ${t.id} (${taskNumber(t.id)}, ${this.p.engine.goals.status(t)})`).join(', ');
     if (!ACTIVE.includes(i.status)) throw new HttpError(409, screen ? '보류했거나 끝낸 이슈입니다. 다시 연 뒤 작업으로 전환하세요' : `이슈 ${i.id}은(는) ${i.status} 상태입니다. 다시 하려면 먼저 issue update로 status를 open으로 바꾸세요`);
     const tasks = this.issueTasks(i), open = tasks.filter((t) => t.status !== 'done' && t.status !== 'stopped'), done = tasks.filter((t) => t.status === 'done');
     if (open.length) throw new HttpError(409, `이슈 ${i.id}에는 끝맺지 않은 작업이 있습니다: ${names(open)}. ${screen ? '그 작업에 이어서 지시하거나, 끝맺거나 중단하세요' : 'task send로 이어 하거나 task done, task stop으로 정하세요'}`);

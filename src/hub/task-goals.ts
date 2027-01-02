@@ -1,8 +1,10 @@
 import type { Action } from './actions.ts';
-import type { RunRow, Store, Task } from './store.ts';
+import { advancing, awaiting, integrationPhase, type IntegrationPhase } from './integration.ts';
+import type { RunRow, Store, Task, TaskStatus } from './store.ts';
+import type { WorktreeRecord } from './worktrees.ts';
 
 export type Actor = 'browser' | 'cli' | `lead:${string}` | 'scheduler' | 'worker-host';
-/** integration: 작업 브랜치에 커밋했고 원래 브랜치에 합치는 일만 남았다. review: 총괄이 정할 차례다. */
+/** integration: 작업 브랜치에 커밋했고 원래 브랜치에 합치는 일만 남았다. 문제가 아니다. review: 총괄이 정할 차례다. 통합의 충돌과 실패도 여기 든다. */
 export type Outcome = 'success' | 'review' | 'partial' | 'failed' | 'stopped' | 'integration';
 export interface Goal {
   outcome: Outcome;
@@ -50,12 +52,26 @@ export class TaskGoals {
   /** 끝난 작업의 결과. 작업의 상태가 기준이고, 기록은 최신 실행의 것일 때만 까닭을 보탠다. */
   goal(t: Pick<Task, 'id' | 'status'>): Goal | null {
     if (t.status === 'queued' || t.status === 'running') return null;
-    const saved = this.read<Goal>(t.id, 'goal'), runId = this.lastRun(t.id)?.id;
-    const mine = saved && (!saved.runId || saved.runId === runId) ? { outcome: saved.outcome, runId: saved.runId, reason: saved.reason, decision: saved.decision } : undefined;
+    const { runId, mine } = this.reported(t.id), record = this.worktree(t), phase = integrationPhase(t.status, mine?.outcome, record);
+    if (phase === 'approval') return mine!;
+    if (advancing(phase)) return { outcome: 'integration', runId, reason: record!.reason ?? '승인한 커밋을 원래 브랜치에 통합하는 중입니다' };
+    // 0.11.0까지는 충돌하거나 실패한 통합도 통합 대기로 적었다.
+    if (phase === 'attention' && mine?.outcome === 'integration') return { outcome: 'review', runId, reason: record!.reason ?? mine.reason };
     if (t.status === 'blocked') return mine && mine.outcome !== 'success' ? mine : { outcome: 'review', runId };
     const outcome = t.status === 'done' ? 'success' : t.status;
     return mine?.outcome === outcome ? mine : { outcome, runId };
   }
+  private reported(id: number): { runId?: string; mine?: Goal } {
+    const saved = this.read<Goal>(id, 'goal'), runId = this.lastRun(id)?.id;
+    return { runId, mine: saved && (!saved.runId || saved.runId === runId) ? { outcome: saved.outcome, runId: saved.runId, reason: saved.reason, decision: saved.decision } : undefined };
+  }
+  private worktree(t: Pick<Task, 'id' | 'status'>): WorktreeRecord | undefined { return t.status === 'queued' || t.status === 'running' ? undefined : this.read(t.id, 'worktree'); }
+  phase(t: Pick<Task, 'id' | 'status'>): IntegrationPhase | undefined {
+    const record = this.worktree(t);
+    return record?.spec ? integrationPhase(t.status, this.reported(t.id).mine?.outcome, record) : undefined;
+  }
+  /** 밖에 보이는 상태. 통합만 남은 작업을 막힌 작업과 가른다. */
+  status(t: Pick<Task, 'id' | 'status'>): TaskStatus | 'integration' { return awaiting(this.phase(t)) ? 'integration' : t.status; }
   setGoal(id: number, value: Goal) { this.add(id, 'goal', value); }
   /** 마지막 결과의 번호. 화면이 대화의 보고와 작업 목록의 결과가 같은 것인지 안다. */
   result(id: number): number | undefined { return this.row(id, 'goal')?.id; }

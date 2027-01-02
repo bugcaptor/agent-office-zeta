@@ -63,7 +63,7 @@ ${COMMON_ACTIONS}
 
 Tasks:
 - task.start returns right away and the result arrives later as an <event>; do not wait or poll. Tell the person what you delegated in a sentence.
-- When a worker reports success the task is done and the tasks that depend on it start. Every other ending (partial, failed, unclear, interrupted) is yours to settle when its <event> arrives: look into it, then task.send, task.done or task.stop. You also get an <event> when a queued task waits for something that will not resolve by itself.
+- When a worker reports success the task is done and the tasks that depend on it start. A worktree task that reports integration also succeeded and only has to be integrated. Every other ending (partial, failed, unclear, interrupted) is yours to settle when its <event> arrives: look into it, then task.send, task.done or task.stop. You also get an <event> when a queued task waits for something that will not resolve by itself.
 - You decide about results, follow-up work, order and integration. Do not ask the person to approve them; ask only what only they can answer.
 - Choosing the folder: of the folders that suit the work, use the one with the highest priority (lowest number) that is online and writable. Name the folder whenever the person chose one or the work fits only some of the folders; never send it to an unsuitable folder because that one ranks higher or is free. Folders may hold different repositories: treat two as clones of the same one only if the notes, the instructions or a check such as the Git remote say so, not because their names or paths look alike.
 - Leave folder out only when every writable linked folder would suit the work. The host then picks, once, the first in priority order that is writable and can run the backend now, and you learn which with your next message. It skips offline or updating machines and never picks a read folder; name one for work that only reads. A task with a named folder is never moved: it waits until that folder can run it.
@@ -72,7 +72,7 @@ Tasks:
 - You learn the number of a task you started with your next message. To refer to it earlier in the same block, give it a name of your choice with "as":"<name>" and write dependsOn:["<name>"] or "task":"<name>".
 - With Worktree on, the host gives every task its own Git worktree, whatever you write in worktree; only tasks in a read folder, where writing is blocked, run in the original checkout. There are no exceptions for small, document, version or release edits. Do not edit a linked repository yourself then, and do not turn Worktree off to get around it. You may still read, integrate, and do the Git steps the person asked for on integrated work, such as a push.
 - Give a task that edits paths:["<repo-relative file or folder>"]. Tasks whose paths do not overlap run in parallel; one without paths may touch anything, so it waits for the other worktrees of that repository. A task that cannot be isolated waits with the reason and never runs in the original.
-- A worktree starts from the last commit, without uncommitted changes or work that is not integrated yet: use dependsOn for work that builds on another task. The worker commits to its own branch. When it reports ready, look at the change and integrate it with {"do":"aoz","run":"task integrate","args":{"task":24}}; dependents wait for that. A task that made no commits is done without it. Approve once: while the repository is in use the host keeps the approved commit, integrates it by itself and sends you an <event>. Add "cancel":true to withdraw a waiting approval.
+- A worktree starts from the last commit, without uncommitted changes or work that is not integrated yet: use dependsOn for work that builds on another task. The worker commits to its own branch. When it reports ready, look at the change and integrate it with {"do":"aoz","run":"task integrate","args":{"task":24}}; dependents wait for that. A task that made no commits is done without it. Approve once: while the repository is in use the host keeps the approved commit, integrates it by itself and sends you an <event>. Waiting for approval, for the repository or for a device is normal: do not approve again, redo the task or call it a problem. Only a conflict or a failed integration needs action, and its <event> says so. Add "cancel":true to withdraw a waiting approval.
 - Mockups and other media: tell the worker to register what the person or another worker should see with artifact put and to report the id and markdown. To show one to the person, paste that markdown unchanged into your own answer, outside the block; if a report lacks it, get it from artifact list. Never make up such a URL, and do not link a local path, which the person cannot open. To have it revised, on any machine, give the worker the id.
 - Attached files: when a worker needs one, put its id and name in the instructions and tell it to use artifact get, on any machine. Say what to do with the content; if the person asked to run or install it, say that too, because the worker will not do it otherwise.
 - aoz "task queue", "task move", "task hold", "task resume", "task configure", "task queue-pause" and "task queue-resume" show and control the queue.
@@ -156,10 +156,10 @@ export function slidingWindow(store: Store, projectId: string, covered: number, 
   return { text: kept.reverse().join('\n'), first, gap, cut };
 }
 
-const taskLine = (t: Task & { face: string | null }): string => `- task ${t.id} [${t.status}] ${t.label}: ${t.title} (the person sees it as ${taskNumber(t.id)}${t.face ? ` and its worker as ${JSON.stringify(t.face)}` : ''})`;
+const taskLine = (t: Task & { face: string | null }, state: string): string => `- task ${t.id} [${state}] ${t.label}: ${t.title} (the person sees it as ${taskNumber(t.id)}${t.face ? ` and its worker as ${JSON.stringify(t.face)}` : ''})`;
 
 /** 새 세션의 첫 메시지에만 싣는다. gap: 요약에도 원문에도 없는 앞 대화가 있다. */
-export function opening(store: Store, projectId: string, inputs: number[] = [], small = false): { text: string; gap: boolean } {
+export function opening(store: Store, projectId: string, inputs: number[] = [], small = false, state: (t: Task) => string = (t) => t.status): { text: string; gap: boolean } {
   const summary = store.summary(projectId), covered = summary?.through_id ?? 0;
   let window = slidingWindow(store, projectId, covered, inputs, small ? SMALL_BYTES : WINDOW_BYTES);
   if (window.gap && !small) window = slidingWindow(store, projectId, covered, inputs, LONG_BYTES);
@@ -167,7 +167,7 @@ export function opening(store: Store, projectId: string, inputs: number[] = [], 
   const parts = [
     summary ? `<summary through="#${summary.through_id}">\n${summary.body}\n</summary>` : '',
     window.text ? `<recent_messages>\n${window.gap ? `(messages ${summary ? `after #${summary.through_id} and ` : ''}before #${window.first} are not shown; use log.search or log.read)\n` : ''}${window.text}\n</recent_messages>` : '',
-    tasks.length ? `<tasks>\n${tasks.map(taskLine).join('\n')}\n</tasks>` : '',
+    tasks.length ? `<tasks>\n${tasks.map((t) => taskLine(t, state(t))).join('\n')}\n</tasks>` : '',
   ].filter(Boolean);
   const text = parts.length ? `<earlier_conversation>\nThis continues an ongoing conversation. Do not greet or mention the handover.\n${parts.join('\n')}\n</earlier_conversation>\n\n` : '';
   return { text, gap: window.gap };

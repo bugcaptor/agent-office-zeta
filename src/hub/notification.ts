@@ -12,9 +12,9 @@ export interface Notification {
 
 export const replyNotice = (projectId: string, runId: string): Notification => ({ type: 'notification', id: `${runId}:reply`, projectId, kind: 'reply' });
 
-/** 끝난 작업의 알림. 아직 끝나지 않았거나 멈춘 작업은 알리지 않는다. ref: 이 결과를 낳은 실행 */
+/** 끝난 작업의 알림. 아직 끝나지 않았거나 멈춘 작업, 문제없이 통합을 기다리는 작업은 알리지 않는다. ref: 이 결과를 낳은 실행 */
 export function taskNotice(t: { id: number; project_id: string }, goal: Goal | null, ref: string): Notification | null {
-  if (!goal || goal.outcome === 'stopped') return null;
+  if (!goal || goal.outcome === 'stopped' || goal.outcome === 'integration') return null;
   const kind = goal.outcome === 'success' ? 'task-done' : goal.outcome === 'failed' ? 'task-failed' : 'task-review';
   return { type: 'notification', id: `${ref}:${kind}`, projectId: t.project_id, kind, taskId: t.id };
 }

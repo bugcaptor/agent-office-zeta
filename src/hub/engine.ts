@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { INTEGRATION } from '../../web/integration.js';
 import { taskNumber, taskRef } from '../../web/task-number.js';
 import { noTokens, type BackendId, type RunEvent, type RunSpec, type Tokens } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
@@ -16,6 +17,7 @@ import type { Devices } from './devices.ts';
 import { pickFace } from './characters.ts';
 import { Fallback, type Origin } from './fallback.ts';
 import { broken, windowIn } from './failure.ts';
+import { advancing } from './integration.ts';
 import { Memory, type Applied, type Change } from './memory.ts';
 import { replyNotice, taskNotice, type Notification } from './notification.ts';
 import { compactRequest, earlierWork, opening, readMessages, renderMessage, SESSION_ENV, settingsBlock, slidingWindow, SMALL_BYTES, systemPrompt, TASK_RESULT_GUIDE, turn, WINDOW_BYTES, WORKER_PREFACE, WORKTREE_WORKER, type FolderView } from './prompt.ts';
@@ -371,7 +373,7 @@ export class Engine {
     let prompt: string, system: string | undefined, past = { text: '', gap: false };
     if (choice.fresh) {
       system = systemPrompt(project, folders, memory, policy);
-      past = opening(this.store, projectId, ids, small);
+      past = opening(this.store, projectId, ids, small, (t) => this.taskState(t));
       prompt = past.text + turn(inputs, [], late);
     } else {
       const notes = this.memoryNews(session!, memory);
@@ -1071,38 +1073,52 @@ export class Engine {
     this.pumpAll();
   }
   private async integrateNow(t: Task, head: unknown, actor: Actor) {
-    const view = await this.worktrees.integrate(t, () => this.emit({ type: 'task', projectId: t.project_id, id: t.id }), head, () => {
+    let started = false;
+    const view = await this.worktrees.integrate(t, () => { started = true; this.emit({ type: 'task', projectId: t.project_id, id: t.id }); }, head, () => {
       const runId = this.goals.lastRun(t.id)?.id;
       this.goals.setGoal(t.id, { outcome: 'success', runId });
       this.goals.audit(t.id, actor, 'Worktree 통합', runId);
       this.store.update('tasks', { id: t.id }, { status: 'done', updated_at: Date.now() });
-    }, actor);
-    if (view?.status === 'integrated') this.notifyTask(t.id); // 충돌이나 실패는 이미 알린 통합 대기가 이어지는 것이다
+    }, actor).catch((e) => { if (started) this.integrationFailed(t, actor); throw e; });
+    if (view?.status === 'integrated') this.notifyTask(t.id); else this.integrationFailed(t, actor);
     return view;
+  }
+  /** 통합이 충돌하거나 실패했으면 정상 대기를 끝내고 정할 일로 남긴다. 승인이 남아 저절로 이어지는 것은 그대로 둔다. */
+  private integrationFailed(t: Task, actor: Actor): void {
+    const now = this.store.task(t.id);
+    if (now && this.goals.phase(now) === 'attention') this.needDecision(now, actor, `통합하지 못했습니다: ${this.worktrees.view(t.id)?.reason ?? '까닭을 알 수 없습니다'}`);
+  }
+  private needDecision(t: Task, actor: Actor, reason: string): void {
+    this.store.tx(() => {
+      const runId = this.goals.lastRun(t.id)?.id;
+      this.goals.setGoal(t.id, { outcome: 'review', runId, reason });
+      this.goals.audit(t.id, actor, reason, runId);
+      this.store.update('tasks', { id: t.id }, { status: 'blocked', updated_at: Date.now() });
+    });
+    this.emit({ type: 'task', projectId: t.project_id, id: t.id });
+    this.notifyTask(t.id, id('note'));
   }
   /** 승인해 둔 통합을 차례로 시작하고, 끝난 결과를 총괄에게 알린다. 아직 기다리거나 결과를 확인하는 중이면 알리지 않는다. */
   private integrateApproved(): void {
     if (this.paused) return;
     for (const { task: t, approval, stale } of this.worktrees.due((t) => this.emit({ type: 'task', projectId: t.project_id, id: t.id }))) {
-      if (stale) this.reportIntegration(t, approval.head);
+      if (stale) this.reportIntegration(t, approval.head, true);
       else this.settle(this.integrateNow(t, approval.head, approval.actor as Actor).catch(() => { /* 까닭은 작업 기록에 있다 */ }).then(() => this.reportIntegration(t, approval.head)));
     }
   }
-  private reportIntegration(t: Task, head: string): void {
+  private reportIntegration(t: Task, head: string, stale = false): void {
     const w = this.worktrees.view(t.id), now = this.store.task(t.id), last = this.goals.lastRun(t.id), ok = w?.status === 'integrated';
     if (!w || !now || w.integration) return;
     const why = w.reason ?? w.status, active = now.status === 'queued' || now.status === 'running'; // 다시 일하는 작업은 그 실행의 결과로 알린다
+    if (active) { if (stale) this.goals.audit(t.id, 'scheduler', `통합하지 않음: ${why}`, last?.id); return; }
+    // 시작한 통합의 실패는 integrateNow가 이미 적었다. 멈추거나 끝맺은 작업은 다시 열지 않는다.
+    if (stale && (now.status === 'blocked' || now.status === 'failed')) this.needDecision(now, 'scheduler', `통합하지 않았습니다: ${why}`);
     this.store.tx(() => {
-      if (!ok) this.goals.audit(t.id, 'scheduler', `승인한 통합을 마치지 못함: ${why}`, last?.id);
-      if (active) return;
-      if (!ok && now.status === 'blocked') this.goals.setGoal(t.id, { ...this.goals.goal(now)!, reason: `승인한 통합을 마치지 못했습니다: ${why}` });
-      this.store.addMessage({ project_id: t.project_id, role: 'event', state: 0, meta: { kind: 'task', taskId: t.id, status: ok ? 'success' : 'integration', result: this.goals.result(t.id), hops: last?.meta.chain?.hops ?? 0 },
+      this.store.addMessage({ project_id: t.project_id, role: 'event', state: 0, meta: { kind: 'task', taskId: t.id, status: ok ? 'success' : 'review', result: this.goals.result(t.id), hops: last?.meta.chain?.hops ?? 0 },
         body: `task ${t.id} "${t.title}" (${t.label}) ${ok ? 'integrated' : 'not integrated'} (the person sees this task as ${taskNumber(t.id)})\n${ok ? `The approved commit ${head} waited for the repository and is now on ${w.baseBranch ?? 'the original branch'}.${w.reason ? `\n(host: ${w.reason})` : ''}`
-          : `The approval of commit ${head} has ended: ${why}`}` });
+          : `The approval of commit ${head} has ended and this needs your decision: ${why}\nThe commit and its worktree are kept. Solve the cause, with task.send if the worker should change its commit, then integrate again; or settle it with task.stop.`}` });
     });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
-    if (active) return;
-    if (!ok) this.notifyTask(t.id, id('note'));
     this.emit({ type: 'project', id: t.project_id });
     queueMicrotask(() => this.tick(t.project_id));
   }
@@ -1124,8 +1140,13 @@ export class Engine {
       const goal = prior && this.goals.goal(prior);
       // 별도 브랜치에서 한 일은 합쳐야 끝난다. 커밋이 없어 합칠 것이 없거나 총괄이 합치지 않고 끝맺었으면 그대로 끝난 것이다.
       const ok = prior?.project_id === t.project_id && prior.status === 'done' && (!w?.spec || w.status === 'integrated' || w.status === 'empty' || !!goal?.decision);
-      return { id, ok, status: prior ? goal?.outcome ?? prior.status : 'missing' };
+      return { id, ok, status: prior ? goal?.outcome ?? prior.status : 'missing', integration: prior ? this.goals.phase(prior) : undefined };
     });
+  }
+  /** 총괄에게 보이는 작업의 상태. 통합만 남은 것을 막힌 것으로 읽지 않게 한다. */
+  private taskState(t: Pick<Task, 'id' | 'status'>): string {
+    const phase = this.goals.phase(t);
+    return phase === 'approval' ? 'ready to integrate' : phase === 'queued' ? 'integration approved, runs by itself' : phase === 'integrating' ? 'integrating' : phase === 'attention' ? 'integration failed, needs a decision' : t.status;
   }
   /** CLI 문제로 세워 둔 작업을 다시 본다. 점검 결과가 바뀔 때와 주기적으로 부른다. */
   retryIll(): void {
@@ -1140,7 +1161,7 @@ export class Engine {
     if (state.held) return state.held.reason;
     if (this.goals.pause().paused) return '허브 전체 대기열 일시정지';
     const pending = this.dependencies(t).filter((d) => !d.ok);
-    if (pending.length) return `선행 작업 완료 대기: ${pending.map((d) => name(d.id)).join(', ')}`;
+    if (pending.length) return `선행 작업 완료 대기: ${pending.map((d) => `${name(d.id)}${d.integration ? ` (${INTEGRATION[d.integration]})` : ''}`).join(', ')}`;
   }
   taskWait(t: Pick<Task, 'id' | 'project_id' | 'device_id' | 'status'>, name: (id: number) => string = taskNumber) {
     if (t.status !== 'queued') return;
@@ -1180,14 +1201,16 @@ export class Engine {
     if (this.paused || this.goals.pause().paused || this.store.project(pid)?.archived !== 0) return;
     // Preserve queue order during a short Git probe in this lane. A known failure,
     // dependency, quota/approval wait or a different lane must not reserve this slot.
-    const checking = new Set<string>(), earlier = new Map<string, WorktreePlan[]>(), stuck = new Map<number, string>();
+    const checking = new Set<string>(), earlier = new Map<string, WorktreePlan[]>(), stuck = new Map<number, string>(), ready = new Set<number>();
     for (const { id: tid } of this.taskQueue.list(pid)) {
       const queued = this.store.task(tid);
       if (queued?.status !== 'queued' || !queued.next_prompt) continue;
       if (this.taskGate(queued)) {
         // 끝났는데 성공하지 못한 선행 작업은 누군가 정하기 전에는 풀리지 않는다.
-        const ended = this.goals.state(tid).held ? [] : this.dependencies(queued).filter((d) => !d.ok && d.status !== 'queued' && d.status !== 'running' && !this.worktrees.record(d.id)?.approval);
-        if (ended.length) stuck.set(tid, `it depends on ${ended.map((d) => `task ${d.id} (${d.status}, ${this.goals.lastRun(d.id)?.id ?? 'never ran'})`).join(', ')}`);
+        const ended = this.goals.state(tid).held ? [] : this.dependencies(queued).filter((d) => !d.ok && d.status !== 'queued' && d.status !== 'running' && !advancing(d.integration));
+        // 통합만 남은 선행 작업은 문제가 아니다. 승인을 잊지 않게 따로 알린다.
+        if (ended.length && ended.every((d) => d.integration === 'approval')) ready.add(tid);
+        if (ended.length) stuck.set(tid, `it depends on ${ended.map((d) => `task ${d.id} (${d.integration === 'approval' ? 'finished, nothing wrong: integrate it once you have looked at the change' : d.status}, ${this.goals.lastRun(d.id)?.id ?? 'never ran'})`).join(', ')}`);
         continue;
       }
       if (!this.accepts(queued.device_id)) continue;
@@ -1274,18 +1297,21 @@ export class Engine {
       this.quota.clear(t.id);
       this.emit({ type: 'task', projectId: pid, id: t.id });
     }
-    if (stuck.size) this.tellStuck(pid, stuck);
+    if (stuck.size) this.tellStuck(pid, stuck, ready);
   }
 
   /** 저절로 풀리지 않는 대기를 총괄에게 한 번 알린다. 총괄이 아직 볼 소식이 있으면 그 턴이 끝난 뒤에 다시 본다. */
-  private tellStuck(pid: string, stuck: Map<number, string>): void {
+  private tellStuck(pid: string, stuck: Map<number, string>, ready: Set<number>): void {
     if (this.finishing || this.conversationRun(pid) || this.store.one('SELECT 1 FROM messages WHERE project_id=? AND state=0', pid)) return;
     const fresh = [...stuck].filter(([id, why]) => this.goals.state(id).told !== why);
     if (!fresh.length) return;
     this.store.tx(() => {
       for (const [id, why] of fresh) this.goals.save(id, { ...this.goals.state(id), told: why });
-      this.store.addMessage({ project_id: pid, role: 'event', state: 0, meta: { kind: 'task', hops: Math.max(...fresh.map(([id]) => this.taskChain(id)?.hops ?? 0)) },
-        body: `These queued tasks will not start until you settle what they wait for:\n${fresh.map(([id, why]) => `- ${taskRef(id)} "${this.store.task(id)!.title}": ${why}`).join('\n')}` });
+      for (const normal of [false, true]) {
+        const some = fresh.filter(([id]) => ready.has(id) === normal);
+        if (some.length) this.store.addMessage({ project_id: pid, role: 'event', state: 0, meta: { kind: 'task', ...(normal ? { status: 'integration' } : {}), hops: Math.max(...some.map(([id]) => this.taskChain(id)?.hops ?? 0)) },
+          body: `${normal ? 'Nothing is wrong. These queued tasks start by themselves once the finished work they build on is integrated' : 'These queued tasks will not start until you settle what they wait for'}:\n${some.map(([id, why]) => `- ${taskRef(id)} "${this.store.task(id)!.title}": ${why}`).join('\n')}` });
+      }
     });
     this.emit({ type: 'project', id: pid });
     queueMicrotask(() => this.tick(pid));
@@ -1323,7 +1349,7 @@ export class Engine {
       goal.reason = `Worktree를 만들지 못해 실행하지 않았습니다. 원본에서 대신 실행하지 않습니다: ${e.error ?? opened.reason}. 원인을 해결한 뒤 이어서 지시하면 다시 만듭니다`;
     const isolated = run.meta.worktree ? this.worktrees.finish(t.id, run, runOk, stopped, runOk ? undefined : goal.reason) : null;
     // 고칠 것이 없던 작업은 커밋이 없어도 끝난 것이다. 통합할 것도 없다.
-    if (isolated && isolated !== 'empty' && goal.outcome === 'success') goal = isolated === 'ready' ? { ...goal, outcome: 'integration', reason: '원래 브랜치에 통합 대기' } : { ...goal, outcome: 'review', reason: this.worktrees.view(t.id)?.reason ?? 'Worktree에서 커밋을 확인하지 못했습니다' };
+    if (isolated && isolated !== 'empty' && goal.outcome === 'success') goal = isolated === 'ready' ? { ...goal, outcome: 'integration', reason: '작업을 마쳤습니다. 총괄이 변경을 확인하고 통합합니다' } : { ...goal, outcome: 'review', reason: this.worktrees.view(t.id)?.reason ?? 'Worktree에서 커밋을 확인하지 못했습니다' };
 
     // 실행 중에 받은 지시가 있으면 이어서 하고, 그 결과까지 한 번에 알린다.
     const again = !!t.next_prompt && runOk && !stopped && !host;
@@ -1338,7 +1364,7 @@ export class Engine {
     const denied = [...new Set(e.permissionDenials?.map((d) => d.tool))];
     const note = [goal.reason,
       asked && asked.backend !== run.backend && `(host: ran on ${[run.backend, run.model].filter(Boolean).join(' ')} instead of ${[asked.backend, asked.model].filter(Boolean).join(' ')}, as allowed by the subscription fallback policy)`,
-      w?.canIntegrate && `(host: committed on ${w.branch} at ${w.head}, changing ${w.changedPaths?.join(', ')}. Not integrated yet; use aoz "task integrate")`,
+      w?.canIntegrate && `(host: committed on ${w.branch} at ${w.head}, changing ${w.changedPaths?.join(', ')}. ${goal.outcome === 'integration' ? 'The task succeeded; integration is its normal next step, not a problem. Look at the change and approve it once with' : 'Not integrated yet; use'} aoz "task integrate")`,
       isolated === 'empty' && goal.outcome === 'success' && '(host: it made no commits, so there is nothing to integrate)',
       w?.retainedScratch && `(host: verification files were left at ${JSON.stringify(w.retainedScratch)})`,
       denied.length && `(host: these tool calls were denied: ${denied.join(', ')})`,

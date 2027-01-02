@@ -88,7 +88,7 @@ export function setup(t: TestContext) {
   const folder = (name: string): string => { const path = join(f.home, name); mkdirSync(path); return realpathSync(path); };
   const task = async (hub: Daemon, pid: string, label: string, name: string, steps: Step[], more: object = {}): Promise<number> =>
     (await hub.api('POST', `/projects/${pid}/tasks`, { folder: label, title: name, instructions: `PROGRAM ${JSON.stringify({ name, steps })}`, ...more })).id;
-  const settled = (hub: Daemon, id: number) => eventually(async () => { const { task } = await hub.api('GET', `/tasks/${id}`); return ['done', 'blocked', 'failed', 'stopped'].includes(task.status) && task.goal?.reason !== '데몬 명령의 결과를 기다립니다' && task; }, `작업 ${id} 종료`, 30_000);
+  const settled = (hub: Daemon, id: number) => eventually(async () => { const { task } = await hub.api('GET', `/tasks/${id}`); return ['done', 'integration', 'blocked', 'failed', 'stopped'].includes(task.status) && task.goal?.reason !== '데몬 명령의 결과를 기다립니다' && task; }, `작업 ${id} 종료`, 30_000);
   const said = (name: string, turn: number): string => readFileSync(join(f.gates, `${name}-${turn}.txt`), 'utf8');
   const aoz = async (hub: Daemon, ...args: string[]): Promise<any> => JSON.parse((await promisify(execFile)(process.execPath, [join(root, 'bin/aoz.mjs'), ...args], { env: { ...f.env, AOZ_HOME: hub.data, AOZ_PORT: new URL(hub.origin).port } })).stdout);
   return { f, folder, task, settled, said, aoz };

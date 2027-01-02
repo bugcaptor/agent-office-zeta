@@ -1,9 +1,10 @@
-import { api, Dialog, Field, go, html, Icon, Link, Markdown, taskStatus, toast, useBusy, useData, useEffect, useLayoutEffect, useRef, useState, when } from '/lib.js';
+import { api, Dialog, Field, go, html, Icon, Link, Markdown, toast, useBusy, useData, useEffect, useLayoutEffect, useRef, useState, when } from '/lib.js';
 import { ArtifactDetail } from '/artifacts.js';
 import { LinkedFiles } from '/file-upload.js';
 import { MediaScope } from '/media.js';
 import { Pane } from '/pane.js';
 import { taskNumber } from '/task-number.js';
+import { taskPhase } from '/worktree.js';
 
 const TYPES = { bug: '버그', improvement: '개선', idea: '아이디어', feature: '기능' };
 const PRIORITIES = { urgent: '긴급', high: '높음', normal: '보통', low: '낮음' };
@@ -148,7 +149,7 @@ function IssueView({ pid, id, view }) {
       ${issue.status === 'resolved' && turn('closed', '이슈 닫기', '이슈를 닫았습니다')}</div>
     ${issue.body.trim() ? html`<${MediaScope} pid=${pid} className="issue-body" detail=${ArtifactDetail}><${Markdown} text=${issue.body} /><${LinkedFiles} text=${issue.body} pid=${pid} /><//>` : html`<p class="dim">적어 둔 내용이 없습니다.</p>`}
     <section class="stack issue-tasks" aria-label="연결된 작업"><h3>연결된 작업</h3>
-      ${issue.taskIds.length ? html`<ul>${tasks.map((t) => { const tid = t.id; return html`<li key=${tid}><${Link} to=${`/p/${pid}/tasks/${tid}`}><b><span class="task-number">${taskNumber(tid)}</span> ${t.title}</b><small>${taskStatus(t) ?? t.status}</small><//>
+      ${issue.taskIds.length ? html`<ul>${tasks.map((t) => { const tid = t.id; return html`<li key=${tid}><${Link} to=${`/p/${pid}/tasks/${tid}`}><b><span class="task-number">${taskNumber(tid)}</span> ${t.title}</b><small>${taskPhase(t) ?? t.status}</small><//>
         <button type="button" class="ghost" disabled=${busy} aria-label=${`작업 ${taskNumber(tid)} 연결 풀기`} title="연결 풀기" onClick=${() => act(() => link('DELETE', tid), '연결을 풀었습니다. 작업은 그대로입니다')}><${Icon} name="close" /></button></li>`; })}</ul>` : html`<p class="dim">연결된 작업이 없습니다.</p>`}
       ${!ended && html`<div class="buttons"><button type="button" class="primary" disabled=${busy || !!blocked} onClick=${() => convert(true)}><${Icon} name="run" />작업으로 전환</button>${blocked && html`<small>${blocked}</small>`}</div>`}
       <${LinkTask} tasks=${view.tasks.filter((t) => !issue.taskIds.includes(t.id))} busy=${busy} onLink=${(tid) => act(() => link('PUT', tid), '작업을 연결했습니다')} /></section>

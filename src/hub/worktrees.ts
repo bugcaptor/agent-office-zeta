@@ -7,6 +7,7 @@ import { errorText, HttpError } from '../util.ts';
 import type { Devices, DeviceView } from './devices.ts';
 import type { RunRow, Store, Task } from './store.ts';
 
+export type { Record as WorktreeRecord };
 export interface WorktreeInput { worktree?: unknown; paths?: unknown; dependsOn?: unknown }
 type State = 'requested' | 'serial' | 'waiting' | 'preparing' | 'running' | 'ready' | 'dirty' | 'empty' | 'failed' | 'stopped' | 'integrating' | 'conflict' | 'integrated';
 /** 통합을 승인한 커밋. 원본이 비기를 기다리거나 기기의 결과를 확인하는 동안만 남는다. */
@@ -17,6 +18,8 @@ interface Record {
   spec?: WorktreeSpec; workspace?: Workspace; result?: WorktreeResult; resultRun?: string; retryIntegration?: boolean; integratedHead?: string; approval?: Approval;
   /** 커밋 없이 완료해 체크아웃을 치운다. 이어서 일하면 새로 만든다 */
   released?: true;
+  /** 통합하려다 충돌하거나 실패했다. 이어서 일하거나 통합하면 지운다 */
+  unmerged?: true;
 }
 interface Inspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace; /** 진행 중인 Git 조작 때문에 거절했다. 끝나면 저절로 풀린다 */ busy?: true }
 interface Probe { seen: number; result?: Inspection; error?: string }
@@ -290,7 +293,7 @@ export class Worktrees {
   begin(t: Task, p: WorktreePlan) {
     const r = this.record(t.id) ?? (p.spec ? { requested: false, paths: [], dependsOn: [], status: 'requested' as const } : null);
     if (!r) return;
-    if (p.spec) this.save(t.id, { ...r, spec: p.spec, workspace: p.workspace, status: 'preparing', reason: undefined, retryIntegration: false, approval: undefined,
+    if (p.spec) this.save(t.id, { ...r, spec: p.spec, workspace: p.workspace, status: 'preparing', reason: undefined, retryIntegration: false, unmerged: undefined, approval: undefined,
       result: undefined, resultRun: undefined });
     else this.save(t.id, { ...r, status: 'serial', reason: r.status === 'serial' ? r.reason : undefined });
   }
@@ -315,7 +318,7 @@ export class Worktrees {
       this.save(t.id, { requested: r.requested, paths: r.paths, dependsOn: r.dependsOn, status: 'requested' });
       this.store.update('tasks', { id: t.id }, { native_id: null });
     } else if (r?.spec && t.status !== 'running') {
-      this.save(t.id, { ...r, status: 'waiting', reason: '같은 Worktree에서 이어 실행 대기', retryIntegration: false, approval: undefined });
+      this.save(t.id, { ...r, status: 'waiting', reason: '같은 Worktree에서 이어 실행 대기', retryIntegration: false, unmerged: undefined, approval: undefined });
     }
   }
   /** 커밋 없이 완료한 작업의 체크아웃을 치운다. 기기가 변경을 찾아 거절하면 그대로 두고, 이어서 일할 때 다시 쓴다. */
@@ -370,6 +373,9 @@ export class Worktrees {
   }
   /** 통합을 승인한다. 지금 시작할 수 없으면 승인한 커밋을 적어 두고 기다리게 한다. queued: 이번에 기다리기 시작했다 */
   approve(t: Task, expectedHead: unknown, actor: string): 'now' | 'queued' | 'waiting' {
+    // 이미 승인한 커밋이면 통합하는 중이거나 기기가 끊겼어도 그대로 이어 간다. 다시 승인한 것은 오류가 아니다.
+    const head = this.record(t.id)?.approval?.head;
+    if (head && (expectedHead === undefined || expectedHead === head) && (this.merging.has(t.id) || !this.devices.online(t.device_id))) return 'waiting';
     const r = this.approvable(t, expectedHead);
     if (r.status === 'integrating') return 'now';
     const why = this.hold(t, false) ?? this.occupied(t, r);
@@ -424,7 +430,7 @@ export class Worktrees {
       const status = result.status === 'integrated' || result.status === 'conflict' || result.status === 'dirty' ? result.status : result.status === 'interrupted' ? 'integrating' : 'failed';
       this.store.tx(() => {
         this.save(t.id, { ...done, result: { ...r.result, ...result, head: r.result?.head, reason: result.reason, ...(status === 'integrated' ? { path: result.path } : {}) },
-          status, reason: result.reason, integratedHead: status === 'integrated' ? result.head : undefined, retryIntegration: status !== 'integrated' && status !== 'dirty' });
+          status, reason: result.reason, integratedHead: status === 'integrated' ? result.head : undefined, retryIntegration: status !== 'integrated' && status !== 'dirty', unmerged: status === 'integrated' ? undefined : true });
         if (status === 'integrated') integrated();
       });
     } catch (e) {
@@ -434,9 +440,9 @@ export class Worktrees {
       const again = code === 503 || code === 504;
       if (again) this.retry.set(t.id, Date.now() + RETRY_MS);
       const reason = status === 'failed' ? errorText(e)
-        : `기기의 통합 결과 확인 필요: ${errorText(e)}. ${again ? '연결되면 같은 승인으로 저절로 확인합니다. 다시 승인하지 않아도 됩니다.' : '다시 통합을 요청해 상태를 확인하세요.'}`;
-      this.save(t.id, { ...done, ...(again ? { approval } : {}), status, retryIntegration: status === 'failed', reason });
-      throw again ? new HttpError(code, reason) : e;
+        : `기기의 통합 결과 확인 ${again ? '대기' : '필요'}: ${errorText(e)}. ${again ? '연결되면 같은 승인으로 저절로 확인합니다. 다시 승인하지 않아도 됩니다.' : '다시 통합을 요청해 상태를 확인하세요.'}`;
+      this.save(t.id, { ...done, ...(again ? { approval } : { unmerged: true as const }), status, retryIntegration: status === 'failed', reason });
+      if (!again) throw e; // 승인이 남았으면 실패가 아니라 기다리는 것이다
     } finally { this.merging.delete(t.id); this.reset(t.device_id); changed(); this.wake(); }
     return this.view(t.id);
   }

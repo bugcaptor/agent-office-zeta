@@ -1,4 +1,5 @@
-import { api, Confirm, Field, html, useBusy, useData, useState, when } from '/lib.js';
+import { api, Confirm, Field, html, OUTCOME, taskStatus, useBusy, useData, useState, when } from '/lib.js';
+import { INTEGRATION } from '/integration.js';
 import { taskNumber } from '/task-number.js';
 
 const STATUS = {
@@ -6,9 +7,14 @@ const STATUS = {
   ready: '통합 준비됨', dirty: '커밋되지 않은 변경 있음', empty: '변경 없음', failed: '실패', stopped: '중단',
   integrating: '통합 중', conflict: '통합 충돌', integrated: '통합됨',
 };
-// 승인 없이 통합 중으로 남은 것은 기기가 결과를 정하지 못한 통합이다.
-export const worktreeStatus = (w) => w.integration?.state === 'waiting' ? '승인됨, 통합 대기' : w.status === 'integrating' && !w.integration ? '통합 결과 확인 필요' :
-  !w.requested && w.status === 'serial' ? '조건 충족' : STATUS[w.status] ?? w.status;
+/** 손대야 하는 통합. 무엇이 문제인지까지 적는다. 승인 없이 통합 중으로 남은 것은 기기가 결과를 정하지 못한 통합이다. */
+const PROBLEM = { conflict: '통합 충돌', failed: '통합 실패', dirty: '통합 실패 (커밋되지 않은 변경)', integrating: '통합 결과 확인 필요' };
+export const worktreeStatus = (w) => w.phase ? (w.phase === 'attention' && PROBLEM[w.status]) || INTEGRATION[w.phase] : !w.requested && w.status === 'serial' ? '조건 충족' : STATUS[w.status] ?? w.status;
+/** 통합이 끝나지 않은 작업의 Worktree. 이때는 작업의 결과보다 통합의 단계가 지금의 상태다. */
+export const integrating = (t) => t.worktree?.phase && t.worktree.phase !== 'integrated' ? t.worktree : null;
+export const taskPhase = (t) => integrating(t) ? worktreeStatus(t.worktree) : t.status === 'queued' && t.held ? '보류' : OUTCOME[t.goal?.outcome] ?? taskStatus(t);
+/** 정상 대기와 통합 중은 완료와 같은 색으로, 손대야 하는 것만 실패와 같은 색으로 칠한다. */
+export const taskDot = (t) => { const w = integrating(t); return `dot ${w ? { approval: 'integration', queued: 'integration', integrating: 'integrating' }[w.phase] ?? 'blocked' : t.held || t.hold ? 'held' : t.status}`; };
 export const worktreeLabel = (w) => w.requested ? 'Git worktree' : '선행 작업';
 const onOff = (value) => value ? '켜짐' : '꺼짐';
 const approver = (by) => by === 'browser' ? '웹 사용자' : by === 'cli' ? 'CLI' : '프로젝트 총괄';
@@ -45,7 +51,7 @@ export function WorktreePolicy({ pid }) {
     ${Object.keys(patch).length > 0 && html`<div class="buttons"><button type="button" class="primary" disabled=${busy} onClick=${save}>정책 저장</button><button type="button" class="quiet" disabled=${busy} onClick=${() => setEdits({})}>되돌리기</button></div>`}`);
 }
 
-export function TaskWorktree({ id, worktree: w, reload }) {
+export function TaskWorktree({ id, worktree: w, note, reload }) {
   const [busy, run] = useBusy();
   const post = (body) => async () => { await run(() => api('POST', `/tasks/${id}/integrate`, body)); await reload(); };
   const approved = w.integration, waiting = approved?.state === 'waiting';
@@ -54,10 +60,10 @@ export function TaskWorktree({ id, worktree: w, reload }) {
     ['확인한 커밋', w.head], ['승인한 커밋', approved?.head], ['통합 커밋', w.integratedHead !== w.head ? w.integratedHead : null], ['바뀐 경로', w.changedPaths?.join(', ')], ['작업 범위', w.paths?.join(', ')], ['선행 작업', w.dependsOn?.map(taskNumber).join(', ')],
   ].filter(([, value]) => value);
   return html`<section class="stack" data-row="worktree"><h3>${worktreeLabel(w)} · ${worktreeStatus(w)}</h3>
-    ${w.reason && html`<p class="dim">${w.reason}</p>`}
+    ${(w.reason ?? note) && html`<p class=${w.phase === 'attention' ? 'bad-text' : 'dim'}>${w.reason ?? note}</p>`}
     ${facts.length > 0 && html`<dl class="facts">${facts.map(([label, value]) => html`<dt>${label}</dt><dd><code>${value}</code></dd>`)}</dl>`}
     ${approved && html`<p class="dim">승인: ${approver(approved.approvedBy)}, ${when(approved.approvedAt)}. 다시 승인하지 않아도 됩니다.${waiting ? ' 이어서 지시하면 승인을 거둡니다.' : ''}</p>`}
     ${waiting && html`<div class="buttons"><${Confirm} key="cancel" type="button" disabled=${busy} label="통합 승인 거두기" again="승인 거두기 확인" onConfirm=${post({ cancel: true })} /></div>`}
-    ${w.canIntegrate && html`<div class="buttons"><${Confirm} key=${w.head} type="button" disabled=${busy} label=${w.status === 'integrating' ? '통합 결과 다시 확인' : '원래 브랜치에 통합'} again="통합 확인" onConfirm=${post({ head: w.head })} /></div>`}
+    ${w.canIntegrate && html`<div class="buttons"><${Confirm} key=${w.head} type="button" disabled=${busy} label=${w.status === 'integrating' ? '통합 결과 다시 확인' : w.phase === 'attention' ? '다시 통합' : '원래 브랜치에 통합'} again="통합 확인" onConfirm=${post({ head: w.head })} /></div>`}
   </section>`;
 }

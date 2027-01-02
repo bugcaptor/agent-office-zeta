@@ -231,7 +231,7 @@ test('사람이 중단한 작업은 알리지 않는다', { timeout }, async (t)
   assert.deepEqual(sse.notices, []);
 });
 
-test('Worktree 작업은 통합 대기와 통합 완료를 따로 알리고, 충돌은 거듭 알리지 않는다', { timeout }, async (t) => {
+test('Worktree 작업은 정상 통합 대기를 확인 필요로 알리지 않고, 통합 완료와 충돌만 알린다', { timeout }, async (t) => {
   const { f, hub, device, repo } = await setup(t);
   f.git(repo, 'init', '--quiet', '--initial-branch=main', '--template=');
   for (const job of ['left', 'right']) writeFileSync(join(repo, `${job}.txt`), `before ${job}\n`);
@@ -243,11 +243,10 @@ test('Worktree 작업은 통합 대기와 통합 완료를 따로 알리고, 충
     const from = sse.notices.length;
     const tid = (await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', title: job, instructions: `Fixture job: edit-${job}`, worktree: true, paths: [`${job}.txt`] })).id as number;
     f.release(`edit-${job}`);
-    await eventually(async () => (await hub.api('GET', `/tasks/${tid}`)).task.status === 'blocked', `${job} 통합 대기`);
+    await eventually(async () => (await hub.api('GET', `/tasks/${tid}`)).task.status === 'integration', `${job} 통합 대기`);
     await quiet(hub);
     const { runId } = await started(f, `edit-${job}`), list = sse.notices.slice(from);
-    assert.deepEqual(kinds(list), ['task-review', 'reply'], job);
-    assert.deepEqual(list[0], { type: 'notification', id: `${runId}:task-review`, projectId: id, kind: 'task-review', taskId: tid });
+    assert.deepEqual(kinds(list), ['reply'], `${job}: 통합할 차례라는 것은 총괄만 알면 된다`);
     return { tid, runId };
   };
   const { tid, runId } = await make('left');
@@ -265,5 +264,5 @@ test('Worktree 작업은 통합 대기와 통합 완료를 따로 알리고, 충
   await quiet(hub);
   const { task } = await hub.api('GET', `/tasks/${clash.tid}`);
   assert.deepEqual([task.status, task.worktree.status], ['blocked', 'conflict']);
-  assert.deepEqual(sse.notices.slice(from), []);
+  assert.deepEqual(sse.notices.slice(from).map(({ kind, taskId }) => [kind, taskId]), [['task-review', clash.tid]], '실제 충돌은 그때 한 번 알린다');
 });
