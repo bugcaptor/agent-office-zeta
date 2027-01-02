@@ -175,6 +175,8 @@ button.ghost > .news-results { position: absolute; top: -.25rem; right: 55%; hei
   .media-modal button { min-height: 2.75rem; }
 }
 @media (pointer: coarse) { .media-shortcuts { display: none; } }
+.screen-dialog .media-modal > header { flex-wrap: wrap; } .screen-dialog .media-modal > header > div:first-child { flex: 1 1 12rem; } .screen-dialog [aria-disabled=true] { opacity: .5; cursor: default; } .screen-dialog .bad-text { overflow-wrap: anywhere; } .screen-empty { flex: 1; display: grid; place-content: center; min-height: 8rem; padding: .6rem; text-align: center; word-break: keep-all; border-radius: 8px; background: var(--sunk); }
+@media (max-width: 720px), (pointer: coarse) { .device > header > .screen-open, .screen-dialog .media-modal button { min-height: 44px; } }
 .media-gone { word-break: keep-all; display: grid; place-content: center; text-align: center; border: 1px dashed var(--line); border-radius: 8px; background: var(--sunk); } .media-gone.image { aspect-ratio: 16 / 9; }
 .media-links { display: flex; flex-wrap: wrap; gap: .25rem .9rem; } .artifact-detail { border-top: 1px solid var(--line); padding-top: .5rem; }
 

@@ -2,6 +2,7 @@ import { ACCESS, api, attempt, Confirm, copy, device, Dialog, duration, Field, h
 import { CLAUDE_UPDATE, ClaudePermissionSelect, FolderDialog } from '/folders.js';
 import { HealthRow, Trouble } from '/health.js';
 import { Lan } from '/lan.js';
+import { ScreenButton } from '/screen.js';
 import { Tailnet } from '/settings.js';
 import { ListButton } from '/unread.js';
 
@@ -24,6 +25,7 @@ function DeviceCard({ d, limits }) {
   return html`<section class=${'device' + (d.online ? '' : ' off')}><header><${Icon} name="device" />
       <input class="title" aria-label="기기 이름" disabled=${!d.online} value=${name ?? d.name} onInput=${(e) => setName(e.target.value)} onBlur=${rename} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) e.target.blur(); }} />
       <small>${PLATFORM[d.platform] ?? d.platform}${d.self ? ', 이 허브' : ''}${d.version ? `, ${d.version}` : ''}${d.update?.once ? ', 대화로 업데이트 가능' : ''}${d.online ? '' : `, 꺼짐 (${when(d.lastSeen)})`}</small>
+      <${ScreenButton} d=${d} />
       ${d.online && html`<button class="ghost" title="설치된 도구 다시 찾기" aria-label="설치된 도구 다시 찾기" onClick=${() => attempt(() => device(d.id, 'device.refresh'), '다시 찾았습니다')}><${Icon} name="refresh" /></button>`}
       ${!d.self && html`<${Confirm} label="기기 빼기" again="정말 빼기" onConfirm=${() => attempt(() => api('DELETE', `/devices/${d.id}`), '기기를 뺐습니다')} />`}</header>
     <div class="backends">${d.backends.map((b) => { const l = limits?.find((x) => x.backend === b.id); return html`<div key=${b.id} class=${b.ready ? '' : 'off'}><div class="row"><b>${b.label}</b><small>${b.ready ? b.detail : b.kind === 'api' ? '키 없음' : '설치 안 됨'}</small></div>

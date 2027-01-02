@@ -8,13 +8,22 @@ export { render, useCallback, useEffect, useLayoutEffect, useRef, useState };
 export { Markdown } from './markdown.js';
 export { EFFORTS, RECEIVER } from './backends.js';
 
-export async function api(method, path, body) {
+const DOWN = '데몬에 연결하지 못했습니다. 켜져 있는지 확인하세요.';
+async function request(method, path, body, more) {
   const raw = body instanceof Blob;
-  const r = await fetch('/api' + path, { method, headers: { 'x-aoz': '1', ...(raw ? {} : { 'content-type': 'application/json' }) }, body: raw ? body : body === undefined ? undefined : JSON.stringify(body) })
-    .catch(() => { throw new Error('데몬에 연결하지 못했습니다. 켜져 있는지 확인하세요.'); });
+  const r = await fetch('/api' + path, { ...more, method, headers: { 'x-aoz': '1', ...(raw ? {} : { 'content-type': 'application/json' }) }, body: raw ? body : body === undefined ? undefined : JSON.stringify(body) })
+    .catch(() => { throw new Error(DOWN); });
+  if (r.ok) return r;
   const v = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(v.error || `요청이 실패했습니다 (${r.status})`), { status: r.status });
-  return v;
+  throw Object.assign(new Error(v.error || `요청이 실패했습니다 (${r.status})`), { status: r.status });
+}
+export const api = async (method, path, body) => (await request(method, path, body)).json().catch(() => ({}));
+/** 기기의 현재 화면을 새로 찍어 받는다. 브라우저에도 남기지 않는다. */
+export async function screenshot(id, signal) {
+  const r = await request('POST', `/devices/${id}/screenshot`, {}, { signal, cache: 'no-store' });
+  const blob = await r.blob().catch(() => { throw new Error(DOWN); });
+  if (!/^image\/(png|jpeg)$/.test(blob.type) || !blob.size) throw new Error('받은 화면이 올바른 이미지가 아닙니다. 다시 시도하세요.');
+  return blob;
 }
 export const device = (id, method, params) => api('POST', `/devices/${id}/call`, { method, params });
 
