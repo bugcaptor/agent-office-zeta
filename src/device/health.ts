@@ -177,9 +177,14 @@ export class HealthMonitor {
       this.record(); // 설치와 로그인의 결과는 느린 조회를 기다리지 않는다
       await Promise.all(CLI_IDS.filter((cli) => this.clis[cli]).map((cli) => this.lookup(cli)));
       this.versionsAt = at;
+    } else if (this.updater) {
+      // 사람이 터미널에서 바꾼 것은 다음 조회를 기다리지 않는다.
+      await Promise.all(CLI_IDS.filter((cli) => { const v = this.versions[cli], now = this.host.version?.(cli); return this.clis[cli] && v && v.status !== 'unknown' && now && now !== v.current; }).map((cli) => this.lookup(cli)));
     }
     this.forced = false;
     const claude = this.clis.claude;
+    // 그사이 사람이 고쳤다. 필수 업데이트만 허락한 것을 새 버전의 설치로 넓히지 않는다.
+    if (this.pending.get('claude') === 'retired' && claude?.update !== 'available-here') this.pending.delete('claude');
     if (this.on && this.autoUpdate && claude?.update === 'available-here' && claude.since !== this.tried && !this.host.using('claude')) {
       this.tried = claude.since;
       void this.request('claude', 'retired');

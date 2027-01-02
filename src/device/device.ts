@@ -58,7 +58,7 @@ export class Device {
   onEvent: Sink = () => {};
   onChange: () => void = () => {};
 
-  /** updater: CLI의 최신 버전 조회와 설치. 없으면 설치와 로그인만 점검한다. 통합 지점: src/cli/updates/index.ts의 { inspect: inspectUpdate, apply: applyUpdate }를 기본값으로 준다. */
+  /** updater: CLI의 최신 버전 조회와 설치. 없으면 설치와 로그인만 점검한다. 데몬은 src/cli/updates의 것을 준다(src/main.ts). */
   constructor(updater?: CliUpdater) {
     this.health = new HealthMonitor({
       detect: () => this.detect(),

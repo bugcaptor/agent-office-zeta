@@ -11,7 +11,7 @@ const backends = Object.entries(LABELS).map(([id, label]) => ({ id, label, kind:
 const info = (status: string, more: Partial<Info> = {}): { at: number; pending: boolean; versionInfo: Info } => ({ at: 1, pending: false, versionInfo: { current: '1.0.0', latest: status === 'current' ? '1.0.0' : '1.1.0', method: 'npm', status, ...more } });
 const health = (clis: object, more = {}) => ({ on: true, hours: 24, autoUpdate: false, autoInstall: false, at: 1, next: null, busy: false, clis, ...more });
 const LIST = [
-  { id: 'hub', name: '허브', self: true, platform: 'darwin', health: health({ claude: info('available', { method: 'native' }), codex: info('available'), pi: info('manual', { method: 'brew', detail: 'brew upgrade로 업데이트하세요' }), agy: info('unknown', { latest: undefined, method: 'unknown', detail: '응답이 없습니다' }) }) },
+  { id: 'hub', name: '허브', self: true, platform: 'darwin', health: health({ claude: info('available', { method: 'native' }), codex: info('available', { method: 'npm:latest' }), pi: info('manual', { method: 'homebrew:claude-code@latest', detail: 'brew upgrade로 업데이트하세요' }), agy: info('unknown', { latest: undefined, method: 'unknown', detail: '응답이 없습니다' }) }) },
   { id: 'far', name: '아주-긴-이름의-연구실-기기'.repeat(4), platform: 'win32', health: health({ codex: info('available', { current: '1.0.0-beta.20270101.abcdef0123456789', latest: '1.1.0-beta.20270102.abcdef0123456789' }), claude: info('current') }) },
   { id: 'old', name: '예전 기기', platform: 'linux', version: '0.7.0', health: { on: true, hours: 24, autoUpdate: false, at: 1, next: null, busy: false, clis: { claude: { at: 1, problem: '이 버전을 더 쓸 수 없습니다', since: 1, update: 'available-here' }, codex: { at: 1 } } } },
   { id: 'ancient', name: '점검 없는 기기', platform: 'linux', version: '0.3.0' },
@@ -77,7 +77,7 @@ test('CLI마다 현재·최신 버전, 설치 방식, 상태를 보이고 예전
   assert.match(labels[4], /AI 도구$/, '꺼진 기기는 업데이트할 수 없다');
   assert.equal(await b.js(`document.querySelectorAll('.device-panel').length`), 0, '접혀 있다');
   for (const { id } of LIST) await unfold(b, id);
-  for (const [n, parts] of [[1, ['1.0.0 → 1.1.0', '업데이트 가능 · 공식 설치 프로그램']], [2, ['업데이트 가능 · npm']], [3, ['1.0.0 → 1.1.0', '수동 업데이트 · Homebrew', 'brew upgrade로']], [4, ['1.0.0', '최신 버전 조회 실패 · 설치 방식 모름', '응답이 없습니다']]] as const) for (const x of parts) await b.text(cli('hub', n), x);
+  for (const [n, parts] of [[1, ['1.0.0 → 1.1.0', '업데이트 가능 · 공식 설치 프로그램']], [2, ['업데이트 가능 · npm']], [3, ['1.0.0 → 1.1.0', '수동 업데이트 · Homebrew (claude-code@latest)', 'brew upgrade로']], [4, ['1.0.0', '최신 버전 조회 실패 · 설치 방식 모름', '응답이 없습니다']]] as const) for (const x of parts) await b.text(cli('hub', n), x);
   assert.deepEqual(await names(b, `${panel('hub')} .backends`), ['Claude Code 업데이트', 'Codex 업데이트']);
   await b.text(cli('far', 1), '최신 · npm');
   await b.text(panel('old'), '이 버전을 더 쓸 수 없습니다'); await b.text(panel('old'), '데몬을 업데이트하면');

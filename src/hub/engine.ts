@@ -1128,7 +1128,8 @@ export class Engine {
       if (ill) {
         this.ill.add(pid);
         const label = device!.backends.find((b) => b.id === queued.backend)?.label ?? queued.backend;
-        stuck.set(tid, `${label} on ${device!.name} cannot run: ${ill}. It starts by itself once that is fixed; tell the person what to do, or give the work to another backend if they prefer`);
+        // 업데이트는 곧 끝나고 저절로 이어지므로 총괄을 부르지 않는다.
+        if (device!.health?.updating !== queued.backend) stuck.set(tid, `${label} on ${device!.name} cannot run: ${ill}. It starts by itself once that is fixed; tell the person what to do, or give the work to another backend if they prefer`);
         this.quota.lapse(tid);
         this.noteWait(queued, `${label} 사용 불가: ${ill}`);
         continue;

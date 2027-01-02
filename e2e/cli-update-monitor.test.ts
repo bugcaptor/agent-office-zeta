@@ -171,6 +171,23 @@ test('최신판 자동 설치는 따로 허락해야 하고, 실패하거나 취
   assert.equal(s.create().view().autoInstall, true);
 });
 
+test('기다리던 Claude 필수 업데이트는 그사이 고쳐졌으면 거두고, 새 버전의 설치로 넓히지 않는다', async () => {
+  const s = setup({ claude: ['1.0.0', '1.1.0'] });
+  s.m.set({ autoUpdate: true });
+  const file = join(home, 'data/health.json'); writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), pending: [['claude', 'retired']] }));
+  const later = s.create();
+  await later.check(); await idle(later);
+  assert.deepEqual([later.view().clis.claude!.pending, later.view().clis.claude!.versionInfo!.status, s.applied], [false, 'available', []]);
+});
+
+test('터미널에서 바꾼 버전은 다음 조회 때가 아니어도 점검하면 보인다', async () => {
+  const s = setup(), { m } = s;
+  await m.check(); s.installed.codex![0] = '1.1.0';
+  await m.check(false);
+  assert.deepEqual([m.view().clis.codex!.versionInfo!.status, s.inspected], ['current', 2]);
+  await m.check(false); assert.equal(s.inspected, 2);
+});
+
 test('기기가 보낸 버전 정보는 아는 것만 남기고, 예전 기기의 값에는 더하지 않는다', () => {
   const at = Date.now(), old = { on: true, hours: 24, autoUpdate: false, at, next: at, busy: false, clis: { claude: { at } } };
   assert.deepEqual(publicHealth(old), old);
@@ -263,6 +280,7 @@ test('HTTP: 인증과 연결을 지키고, 예전 기기에는 모르는 명령�
   await new Promise((ok) => setTimeout(ok, 500));
   assert.equal((await hub.api('GET', `/tasks/${task}`)).task.status, 'queued');
   assert.ok(!sent.includes('new run.start'));
+  assert.ok(!JSON.stringify(await hub.api('GET', `/projects/${id}/messages`)).includes('cannot run'), '곧 풀릴 대기로 총괄을 부르지 않는다');
   ws.send(JSON.stringify({ t: 'info', info: { id: 'dev_new', name: 'dev_new', platform: 'linux', version: '0', workspaceLeases: 1, ...info, health: health({ autoInstall: false }) } }));
   await eventually(() => sent.includes('new run.start'), '업데이트가 끝나면 시작');
 });

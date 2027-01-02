@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { reap } from './cli/orphans.ts';
+import { applyUpdate, inspectUpdate } from './cli/updates/index.ts';
 import { Device } from './device/device.ts';
 import { HubLink } from './device/link.ts';
 import { flag, guide, opHelp, OPS } from './hub/control.ts';
@@ -138,7 +139,7 @@ async function serve(): Promise<void> {
   if (other) throw new Error(`같은 데이터 폴더를 쓰는 데몬이 이미 켜져 있습니다 (pid ${other})`);
   const store = new Store();
   if (once && store.one<{ user_version: number }>('PRAGMA user_version')?.user_version !== DATA_EPOCH) throw new Error('데몬과 DB 스키마가 맞지 않습니다');
-  const device = new Device(), link = new HubLink(device);
+  const device = new Device({ inspect: inspectUpdate, apply: applyUpdate }), link = new HubLink(device);
   const devices = new Devices(store, device), engine = new Engine(store, devices);
   // 이 기기가 다른 허브에도 붙어 있으면 그 허브가 시킨 실행의 이벤트는 그쪽으로 보낸다.
   const local = device.onEvent, changed = device.onChange;

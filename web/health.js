@@ -2,7 +2,9 @@ import { api, attempt, Confirm, device, Dialog, Field, html, Icon, Link, useBusy
 
 const HOURS = [6, 12, 24, 72, 168], span = (h) => (h % 24 ? `${h}시간` : `${h / 24}일`);
 
-const METHOD = { native: '공식 설치 프로그램', brew: 'Homebrew', homebrew: 'Homebrew', unknown: '설치 방식 모름' };
+const METHOD = { native: '공식 설치 프로그램', brew: 'Homebrew', homebrew: 'Homebrew', winget: 'WinGet', system: '운영체제 패키지', unknown: '설치 방식 모름', none: '설치 안 됨' };
+/** 기기는 `방식:채널`로 보낸다. 기본 채널은 적지 않는다. */
+const methodOf = (v) => { const [kind, ...rest] = v.method.split(':'), channel = rest.join(':'); return (METHOD[kind] ?? kind) + (channel && channel !== 'latest' ? ` (${channel})` : ''); };
 const STATUS = { current: '최신', available: '업데이트 가능', manual: '수동 업데이트', unknown: '최신 버전 조회 실패' };
 const labelOf = (d, id) => d.backends.find((b) => b.id === id)?.label ?? id;
 /** 버전 비교와 예약을 아는 데몬인지. 예전 기기는 더 쓸 수 없게 된 Claude Code만 업데이트할 수 있다. */
@@ -16,7 +18,7 @@ export function Version({ d, b }) {
   const v = d.health?.clis[b.id]?.versionInfo;
   if (!v) return html`<small>${b.ready ? b.detail : b.kind === 'api' ? '키 없음' : '설치 안 됨'}</small>`;
   const newer = v.latest && v.latest !== v.current;
-  return html`<small class="cli-version" role="img" aria-label=${`현재 ${v.current}${v.latest ? `, 최신 ${v.latest}` : ''}`}>${v.current}${newer && html` → <b>${v.latest}</b>`}</small>`;
+  return html`<small class="cli-version" role="img" aria-label=${`현재 ${v.current || '버전 모름'}${v.latest ? `, 최신 ${v.latest}` : ''}`}>${v.current || '버전 모름'}${newer && html` → <b>${v.latest}</b>`}</small>`;
 }
 
 /** 기기 카드의 도구 하나에 붙는 버전 상태, 문제, 업데이트 단추. 단추는 상태가 바뀌어도 같은 것이라 초점이 남는다. */
@@ -32,7 +34,7 @@ export function Cli({ d, id }) {
     sending.current = false;
   };
   const text = now ? (d.online ? '업데이트하는 중' : '업데이트하던 중에 꺼져 지금 상태를 알 수 없음') : c.pending ? '업데이트 예약됨, 이 CLI로 하던 일이 끝나면 시작' : null;
-  return html`${v && html`<small class="cli-state"><span class=${`cli-${v.status}`}>${STATUS[v.status] ?? STATUS.unknown}</span> · ${METHOD[v.method] ?? v.method}</small>`}
+  return html`${v && html`<small class="cli-state"><span class=${`cli-${v.status}`}>${STATUS[v.status] ?? STATUS.unknown}</span> · ${methodOf(v)}</small>`}
     ${v?.detail && v.status !== 'current' && html`<small>${v.detail}</small>`}
     ${c.problem && html`<small class="bad-text">${c.problem}</small>`}
     ${c.updateError && !now && html`<small class="bad-text">업데이트 실패: ${c.updateError}</small>`}
@@ -98,8 +100,9 @@ function advance() {
   if (!timer && batch.some((x) => open(x) || x.idle)) timer = setTimeout(() => { api('GET', '/state').then((s) => { latest = s; }, () => null).then((failed) => { timer = null; if (failed === null) { for (const x of batch ?? []) x.idle = x.lost = undefined; } advance(); }); }, 2000);
   show();
 }
-function startAll(devices) {
-  batch = devices.flatMap((d) => updates(d).map((cli) => ({ device: d.id, name: d.name, cli, label: labelOf(d, cli), state: 'wait' })));
+function startAll(state) {
+  latest = state; // 화면이 막 열려 아직 기기 상태를 받아 두지 않았을 수 있다
+  batch = state.devices.flatMap((d) => updates(d).map((cli) => ({ device: d.id, name: d.name, cli, label: labelOf(d, cli), state: 'wait' })));
   advance();
 }
 function cancelAll() {
@@ -117,7 +120,7 @@ export function UpdateAll({ state }) {
   const going = batch?.some(open), count = (s) => batch.filter((x) => x.state === s).length;
   if (!batch && !total) return null;
   return html`<section class="cli-all" aria-label="AI CLI 일괄 업데이트">
-    ${!going && total > 0 && html`<div class="row"><span>업데이트할 수 있는 AI CLI ${total}개, 기기 ${targets.length}대</span><${Confirm} label="모두 업데이트" again=${`${total}개 업데이트 시작`} onConfirm=${() => startAll(state.devices)} /></div>`}
+    ${!going && total > 0 && html`<div class="row"><span>업데이트할 수 있는 AI CLI ${total}개, 기기 ${targets.length}대</span><${Confirm} label="모두 업데이트" again=${`${total}개 업데이트 시작`} onConfirm=${() => startAll(state)} /></div>`}
     ${batch && html`<div class="row"><b role="status">${going ? '일괄 업데이트 중' : count('reserved') ? '일괄 업데이트 예약 남음' : '일괄 업데이트 끝'}: ${Object.keys(SAY).filter(count).map((s) => `${SAY[s]} ${count(s)}`).join(', ')}</b>
         ${(count('wait') > 0 || count('reserved') > 0) && html`<button onClick=${cancelAll}>남은 업데이트 취소</button>`}
         ${!going && html`<button class="quiet" onClick=${() => { batch = null; show(); }}>결과 닫기</button>`}</div>

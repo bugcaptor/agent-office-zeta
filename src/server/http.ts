@@ -40,6 +40,8 @@ const HEADERS = {
   'content-security-policy': `default-src 'self'; script-src 'self' 'sha256-${MAP_HASH}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cross-origin-resource-policy': 'same-origin',
 };
+/** 기기에 설치된 프로그램을 바꾸는 요청. 사람의 화면에서만 받는다. */
+const INSTALLS = new Set(['health.set', 'health.update', 'health.cancel']);
 /** 화면에서 기기에 바로 부를 수 있는 요청. 실행은 프로젝트를 거쳐서만 한다. */
 const DEVICE_CALLS = new Set(['folders.add', 'folders.update', 'folders.remove', 'dirs.list', 'models.list', 'secrets.set', 'device.rename', 'device.refresh', 'health.check', 'health.set', 'health.update', 'health.cancel']);
 
@@ -691,6 +693,7 @@ export class HttpHub {
     on('POST', '/devices/:id/call', async (req, [did]) => {
       const b = await json(req);
       if (!DEVICE_CALLS.has(b.method)) throw new HttpError(400, '부를 수 없는 요청입니다');
+      if (INSTALLS.has(b.method)) person(req);
       return devices.call(did, b.method, b.params ?? {});
     });
     // 사람이 연 화면의 요청만 받는다. 브라우저는 POST에 늘 Origin을 붙이고(값은 serve가 본다), 세션과 aoz 명령은 붙이지 않는다.
