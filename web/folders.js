@@ -2,6 +2,11 @@ import { ACCESS, device, Dialog, Field, html, Icon, useBusy, useEffect, useRef, 
 
 const same = (s) => s.normalize('NFC').toLowerCase();
 const fine = () => matchMedia('(pointer: fine)').matches;
+/** 이름은 기기 이름이나 다른 연결에 따라 바뀌므로 연결은 기기와 폴더로 찾는다. 같은 폴더를 여러 별칭으로 이은 것(alias)은 이름까지 맞아야 한다. */
+export function findLink(links, l) {
+  const own = links.filter((x) => x.device_id === l.device_id && x.folder_id === l.folder_id);
+  return own.find((x) => x.label === l.label) ?? (own.length === 1 && !l.alias ? own[0] : undefined);
+}
 const HINT = { full: '폴더 밖도 바꿀 수 있습니다. Claude는 기본적으로 자동 판단을 사용합니다.', read: '파일을 고치지 못합니다.', work: '폴더 안을 고칩니다. 위험한 명령은 각 CLI가 막지만 Pi에는 막는 장치가 없습니다.' };
 export const CLAUDE_UPDATE = 'Claude full 작업을 하려면 실행 기기의 AOZ를 업데이트하세요.';
 

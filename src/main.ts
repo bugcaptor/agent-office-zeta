@@ -151,7 +151,7 @@ async function serve(): Promise<void> {
       engine.updateInFlight() || devices.inFlight() || http.inFlight() ? '처리 중인 요청이 끝나기를 기다립니다.' : link.blocker();
   const updates = device.updates = new DaemonUpdates();
   const http = new HttpHub({ store, device, devices, engine, link }, port);
-  devices.onChange = link.onChange = () => { http.broadcast({ type: 'devices' }); engine.retryIll(); };
+  devices.onChange = link.onChange = () => { engine.folders.sync(); http.broadcast({ type: 'devices' }); engine.retryIll(); };
   // 앞선 데몬이 남긴 실행을 멈춘 뒤에 새 일을 시작한다. 시험 중에는 기존 실행도 건드리지 않는다.
   const prepare = (): Promise<unknown> => Promise.all([device.detect(), reap()]);
   const start = (): void => {

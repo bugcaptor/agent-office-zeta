@@ -67,6 +67,7 @@ CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, instructions TEXT
   backend TEXT NOT NULL, model TEXT, effort TEXT, work_backend TEXT NOT NULL, work_model TEXT, work_effort TEXT,
   character_id TEXT, solo INTEGER NOT NULL DEFAULT 0, max_context INTEGER NOT NULL DEFAULT 100000, archived INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, position INTEGER);
 CREATE TABLE project_folders(project_id TEXT NOT NULL, device_id TEXT NOT NULL, folder_id TEXT NOT NULL, label TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0,
+  auto INTEGER, known TEXT, former TEXT,
   PRIMARY KEY(project_id, label));
 CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}',
   state INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
@@ -90,7 +91,7 @@ CREATE TABLE cumulative(native_id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE devices(id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, info TEXT NOT NULL, last_seen INTEGER NOT NULL);
 `;
 
-const JSON_COLUMNS = new Set(['meta', 'seen', 'info']);
+const JSON_COLUMNS = new Set(['meta', 'seen', 'info', 'known', 'former']);
 
 export class Store {
   readonly db: DatabaseSync;
@@ -108,6 +109,8 @@ export class Store {
     if (user_version <= 4) this.tx(() => { this.db.exec(DAILY_USAGE); this.db.exec('PRAGMA user_version=5'); });
     if (user_version <= 5) this.tx(() => { this.db.exec('CREATE INDEX runs_task_started ON runs(task_id, started_at)'); this.db.exec('PRAGMA user_version=6'); });
     if (!this.one(`SELECT 1 FROM pragma_table_info('project_folders') WHERE name='position'`)) this.orderFolders();
+    // 이름을 저절로 붙였는지와 예전 이름. 비어 있으면 아직 구분하지 않은 것이며 folders.ts가 정한다. 이전 데몬도 그대로 읽고 쓰므로 스키마 버전은 올리지 않는다.
+    if (!this.one(`SELECT 1 FROM pragma_table_info('project_folders') WHERE name='auto'`)) this.tx(() => this.db.exec('ALTER TABLE project_folders ADD COLUMN auto INTEGER; ALTER TABLE project_folders ADD COLUMN known TEXT; ALTER TABLE project_folders ADD COLUMN former TEXT'));
     // 비어 있으면 만든 순서다. 이전 데몬도 그대로 읽고 쓰므로 스키마 버전은 올리지 않는다.
     if (!this.one(`SELECT 1 FROM pragma_table_info('projects') WHERE name='position'`)) this.db.exec('ALTER TABLE projects ADD COLUMN position INTEGER');
     // 읽지 않은 결과를 찾을 때 긴 작업 기록을 훑지 않는다. 이전 데몬도 그대로 쓰므로 스키마 버전은 올리지 않는다.

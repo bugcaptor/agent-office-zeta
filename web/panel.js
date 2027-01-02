@@ -4,6 +4,7 @@ import { LeadTab } from '/character.js';
 import { DictationButton, DictationPanel, useDictation } from '/dictation-ui.js';
 import { brainName, ProjectFallback, SwitchCard, SwitchLog } from '/fallback.js';
 import { LinkedFiles } from '/file-upload.js';
+import { findLink } from '/folders.js';
 import { INTEGRATION } from '/integration.js';
 import { IssuesTab } from '/issues.js';
 import { MediaScope } from '/media.js';
@@ -214,12 +215,13 @@ function Settings({ view, state }) {
  */
 const folderEdits = new Map();
 const sameFolder = (a, b) => a.device_id === b.device_id && a.folder_id === b.folder_id;
-/** 같은 변경을 두 번 얹어도 결과가 같다. 이름(label)이 연결의 정체이고, 아직 이름을 받지 못한 연결은 늘 끝에 있다. */
+/** 같은 변경을 두 번 얹어도 결과가 같다. 그사이 이름이 바뀌었어도 같은 연결을 찾는다. 아직 이름을 받지 못한 연결은 늘 끝에 있다. */
 const applyEdit = (list, e) => {
   if (e.add) return list.some((l) => sameFolder(l, e.add)) ? list : [...list, e.add];
-  if (e.remove) return list.filter((l) => l.label !== e.remove);
-  if (e.order) { const rank = (l) => (e.order.includes(l.label) ? e.order.indexOf(l.label) : e.order.length); return [...list].sort((a, b) => rank(a) - rank(b)); }
-  return list.map((l) => (l.label === e.label ? { ...l, note: e.note } : l));
+  if (e.remove) { const gone = findLink(list, e.remove); return list.filter((l) => l !== gone); }
+  if (e.order) { const order = e.order.map((o) => findLink(list, o)), rank = (l) => (order.includes(l) ? order.indexOf(l) : order.length); return [...list].sort((a, b) => rank(a) - rank(b)); }
+  const own = findLink(list, e.link);
+  return list.map((l) => (l === own ? { ...l, note: e.note } : l));
 };
 async function saveFolders(pid, s) {
   if (s.saving) return;
@@ -258,23 +260,26 @@ function LinkedFolder({ link: l, folder: f, rank, last, edit, move }) {
   // 쓰던 설명은 목록이 다시 그려지거나 줄이 옮겨져도 남고, 화면을 떠나면 저장한다.
   const [draft, setDraft] = useState(null), typed = useRef(null);
   const write = (v) => { typed.current = v; setDraft(v); };
-  const commit = () => { const note = typed.current; if (note === null) return; write(null); if (note !== l.note) edit({ label: l.label, note }); };
+  const commit = () => { const note = typed.current; if (note === null) return; write(null); if (note !== l.note) edit({ link: l, note }); };
   const leave = useRef(commit);
   leave.current = commit;
   useEffect(() => () => leave.current(), []);
   const device = f && `${f.device.name}${f.device.online ? '' : ' (꺼짐)'}`, name = l.label ?? f?.name ?? '폴더';
-  const arrow = (to, label, off) => html`<button type="button" class=${`ghost ${to}`} data-move=${to} aria-label=${`${name} ${label}`} title=${label} aria-disabled=${off} onClick=${() => { if (!off) move(l.label, to); }}><${Icon} name="up" /></button>`;
+  const arrow = (to, label, off) => html`<button type="button" class=${`ghost ${to}`} data-move=${to} aria-label=${`${name} ${label}`} title=${label} aria-disabled=${off} onClick=${() => { if (!off) move(l, to); }}><${Icon} name="up" /></button>`;
   return html`<li data-label=${l.label}><span class="rank">${rank}순위</span>
     <div class="linked-name"><b>${name}</b>${f && html`<span class="task-machine"><${Icon} name="device" /><span>${device}</span></span>`}</div>
-    ${l.label && html`<div class="linked-actions">${arrow('up', '위로', rank === 1)}${arrow('down', '아래로', last)}<button type="button" class="ghost" aria-label=${`${name} 연결 풀기`} title="연결 풀기" onClick=${() => edit({ remove: l.label })}><${Icon} name="close" /></button></div>`}
+    ${l.label && html`<div class="linked-actions">${arrow('up', '위로', rank === 1)}${arrow('down', '아래로', last)}<button type="button" class="ghost" aria-label=${`${name} 연결 풀기`} title="연결 풀기" onClick=${() => edit({ remove: l })}><${Icon} name="close" /></button></div>`}
     <small>${f ? `${f.path}, ${ACCESS[f.access]}` : '기기에서 등록이 풀린 폴더'}</small>
     ${l.label ? html`<input aria-label=${`${name} 설명`} placeholder="무엇이 있는 폴더인지 (선택)" maxlength="300" value=${draft ?? l.note} onInput=${(e) => write(e.target.value)} onChange=${(e) => { write(e.target.value); commit(); }} />` : html`<small>아직 저장되지 않았습니다.</small>`}</li>`;
 }
 
 function Folders({ pid, linked: initial, state }) {
-  const { list: linked, saving, saved, error, edit, retry, discard } = useFolders(pid, initial);
+  const { list, saving, saved, error, edit, retry, discard } = useFolders(pid, initial);
+  const linked = list.map((l) => ({ ...l, alias: list.filter((x) => sameFolder(x, l)).length > 1 }));
   const [moved, setMoved] = useState(null), rows = useRef(null);
   const all = state.devices.flatMap((d) => d.folders.map((f) => ({ ...f, device: d })));
+  // 이름이 바뀌어도 쓰던 설명과 초점이 남게 한다.
+  const linkKey = (l) => `${l.device_id} ${l.folder_id}${l.alias ? ` ${l.label}` : ''}`;
   const find = (l) => all.find((f) => f.id === l.folder_id && f.device.id === l.device_id);
   const groups = state.devices.map((device) => ({
     device,
@@ -285,17 +290,17 @@ function Folders({ pid, linked: initial, state }) {
     if (groups.some((g) => g.device.id === device_id && g.folders.some((f) => f.id === folder_id)))
       edit({ add: { device_id, folder_id } });
   };
-  const labels = linked.filter((l) => l.label).map((l) => l.label);
-  const move = (label, to) => {
-    const order = [...labels], from = order.indexOf(label), at = from + (to === 'up' ? -1 : 1);
+  const named = linked.filter((l) => l.label);
+  const move = (link, to) => {
+    const order = [...named], from = order.indexOf(link), at = from + (to === 'up' ? -1 : 1);
     if (from < 0 || at < 0 || at >= order.length) return;
     [order[from], order[at]] = [order[at], order[from]];
-    setMoved({ label, to, text: `${label}: ${linked.length}개 중 ${at + 1}순위로 옮김` });
+    setMoved({ link, to, text: `${link.label}: ${linked.length}개 중 ${at + 1}순위로 옮김` });
     edit({ order });
   };
   // 줄이 옮겨지면 브라우저가 초점을 잃을 수 있다. 같은 버튼으로 이어서 옮길 수 있게 따라간다.
   useLayoutEffect(() => {
-    const row = moved && [...rows.current.children].find((li) => li.dataset.label === moved.label), button = row?.querySelector(`[data-move=${moved.to}]`);
+    const row = moved && rows.current.children[linked.indexOf(findLink(linked, moved.link))], button = row?.querySelector(`[data-move=${moved.to}]`);
     if (!button) return;
     button.focus({ preventScroll: true });
     row.scrollIntoView({ block: 'nearest' });
@@ -303,7 +308,7 @@ function Folders({ pid, linked: initial, state }) {
   return html`<fieldset><legend>폴더</legend>
     ${linked.length === 0 ? html`<p class="dim">연결한 폴더가 없으면 대화만 할 수 있습니다.</p>`
       : html`<p class="dim">새 작업은 쓸 수 있는 저장소 가운데 순위가 높은 곳에 먼저 맡깁니다. 저장소를 직접 지정한 작업과 이미 있는 작업은 그대로입니다. 대화를 실행할 기기는 이 순서와 별개입니다.</p>`}
-    <ol class="linked" aria-label="연결된 폴더 순위" ref=${rows}>${linked.map((l, i) => html`<${LinkedFolder} key=${l.label ?? `${l.device_id} ${l.folder_id}`} link=${l} folder=${find(l)} rank=${i + 1} last=${i >= labels.length - 1} edit=${edit} move=${move} />`)}</ol>
+    <ol class="linked" aria-label="연결된 폴더 순위" ref=${rows}>${linked.map((l, i) => html`<${LinkedFolder} key=${linkKey(l)} link=${l} folder=${find(l)} rank=${i + 1} last=${i >= named.length - 1} edit=${edit} move=${move} />`)}</ol>
     ${linked.length > 0 && html`<p class="dim linked-status" role="status">${[moved?.text, saving ? '저장하는 중' : error ? '저장하지 못함' : saved && '저장함'].filter(Boolean).join(' · ')}</p>`}
     ${error && !saving && html`<div class="buttons"><p class="bad-text">폴더 변경을 저장하지 못했습니다: ${error}</p><button type="button" onClick=${retry}>폴더 변경 다시 저장</button><button type="button" class="quiet" onClick=${() => { setMoved(null); discard(); }}>폴더 변경 되돌리기</button></div>`}
     ${groups.length > 0 && html`<select aria-label="폴더 연결" value="" onChange=${(e) => { add(e.target.value); e.target.value = ''; }}>

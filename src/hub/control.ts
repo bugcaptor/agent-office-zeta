@@ -85,8 +85,8 @@ export class Control {
     const { store, device } = this.p, pid = id('prj');
     const backend = backendId(b.backend ?? device.info().backends.find((x) => x.ready)?.id ?? 'claude');
     const row = { device_id: device.id, backend, work_backend: backend, created_at: Date.now(), ...this.fields(b), solo, id: pid };
-    const folders = this.links(pid, b.folders ?? []);
-    store.tx(() => { store.insert('projects', row); for (const f of folders) store.insert('project_folders', f); });
+    const folders = this.p.engine.folders.prepare(pid, b.folders ?? []);
+    store.tx(() => { store.insert('projects', row); folders(); });
     this.changed(pid);
     return { id: pid };
   }
@@ -124,29 +124,10 @@ export class Control {
     this.changed(pid);
   }
 
-  /** 목록의 차례를 우선순위로 적고, 이름을 주지 않은 폴더에는 폴더 이름으로 겹치지 않게 붙인다. */
-  private links(pid: string, list: any[]): { project_id: string; device_id: string; folder_id: string; label: string; note: string; position: number }[] {
-    if (!Array.isArray(list)) throw new HttpError(400, 'folders가 필요합니다');
-    const used = new Set(list.map((f) => String(f.label ?? '').trim()).filter(Boolean)), named = list.filter((f) => String(f.label ?? '').trim()).length;
-    if (used.size < named) throw new HttpError(400, '폴더 이름이 겹칩니다');
-    return list.map((f, position) => {
-      let label = String(f.label ?? '').trim();
-      if (!label) {
-        const name = this.p.devices.get(String(f.device_id))?.folders.find((x) => x.id === f.folder_id)?.name;
-        if (name === undefined) throw new HttpError(400, '기기에 등록되지 않은 폴더입니다');
-        const base = name.replace(/[^\p{L}\p{N} ._-]/gu, '').replace(/^[^\p{L}\p{N}]+/u, '').slice(0, 50).trim() || 'folder';
-        label = base;
-        for (let n = 2; used.has(label); n++) label = `${base}-${n}`;
-        used.add(label);
-      }
-      if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,59}$/u.test(label)) throw new HttpError(400, `폴더 이름이 올바르지 않습니다: ${label}`);
-      return { project_id: pid, device_id: String(f.device_id), folder_id: String(f.folder_id), label, note: clip(String(f.note ?? '').trim(), 300), position };
-    });
-  }
   setFolders(pid: string, list: any[]): void {
-    const { store } = this.p, rows = this.links(pid, list);
-    if (rows.length && store.project(pid)?.solo) throw new HttpError(400, '캐릭터와의 대화에는 폴더를 연결할 수 없습니다. 프로젝트를 만드세요');
-    store.tx(() => { store.run('DELETE FROM project_folders WHERE project_id=?', pid); for (const r of rows) store.insert('project_folders', r); });
+    const { store } = this.p, save = this.p.engine.folders.prepare(pid, list);
+    if (list.length && store.project(pid)?.solo) throw new HttpError(400, '캐릭터와의 대화에는 폴더를 연결할 수 없습니다. 프로젝트를 만드세요');
+    store.tx(save);
     this.p.engine.recheckQueue(pid);
     this.changed(pid);
   }
@@ -544,10 +525,10 @@ export const OPS: Record<string, Op> = {
   'project update': { doc: '준 값만 바꾼다', args: { project, name: { doc: '새 이름' }, ...settings, archived: { doc: '보관(true)하거나 꺼낸다(false)' } },
     run: (c, a) => { const p = c.project(a.project); c.updateProject(p, { ...withDevice(c, a), ...(a.archived === undefined ? {} : { archived: String(a.archived) === 'true' }) }); return projectView(c, c.project(p.id)); } },
   'project delete': { person: true, doc: '대화, 기억, 작업 기록까지 지운다', args: { project }, confirm: () => '프로젝트의 대화와 기억을 되돌릴 수 없게 지웁니다.', run: (c, a) => c.deleteProject(c.project(a.project)) },
-  'project link': { doc: '등록된 폴더를 프로젝트에 연결한다. 우선순위는 맨 끝이다', args: { project, folder: { doc: '등록된 폴더의 이름, id 또는 경로', required: true }, device, label: { doc: '프로젝트 안에서 부를 이름' }, note: { doc: '무엇이 있는 폴더인지' } },
+  'project link': { doc: '등록된 폴더를 프로젝트에 연결한다. 우선순위는 맨 끝이다', args: { project, folder: { doc: '등록된 폴더의 이름, id 또는 경로', required: true }, device, label: { doc: '프로젝트 안에서 부를 별칭. 빼면 폴더 이름을 쓰고, 겹치면 폴더명(기기명)으로 저절로 구분한다' }, note: { doc: '무엇이 있는 폴더인지' } },
     run: (c, a) => { const p = c.project(a.project), f = c.folder(a.folder, a.device); c.setFolders(p.id, [...linked(c, p), { device_id: f.device.id, folder_id: f.id, label: a.label, note: a.note }]); return projectView(c, p); } },
   'project unlink': { doc: '폴더 연결을 푼다', args: { project, label: { doc: '프로젝트 안에서 부르는 이름', required: true } },
-    run: (c, a) => { const p = c.project(a.project), list = linked(c, p), rest = list.filter((f) => f.label !== a.label); if (rest.length === list.length) throw new HttpError(404, `연결되지 않은 이름: ${a.label}`); c.setFolders(p.id, rest); return projectView(c, p); } },
+    run: (c, a) => { const p = c.project(a.project), list = linked(c, p), hit = c.p.engine.folders.find(p.id, a.label), rest = list.filter((f) => f.label !== hit?.label); if (!hit) throw new HttpError(404, `연결되지 않은 이름: ${a.label}`); c.setFolders(p.id, rest); return projectView(c, p); } },
 
   'chat list': { open: true, doc: '프로젝트 없이 캐릭터와 이어 가는 대화', run: (c) => c.p.store.all<Project>('SELECT * FROM projects WHERE solo=1 AND archived=0 ORDER BY created_at').map((p) => c.sessionView(p)) },
   'chat open': { doc: '캐릭터와의 대화를 연다. 있으면 이어 간다. 말은 session send로 보내고 --project에 캐릭터 이름을 준다', args: { character, backend: { doc: `새로 열 때 대화를 맡을 AI: ${BACKENDS}` }, model: { doc: '새로 열 때 쓸 모델' } }, run: (c, a) => c.sessionView(c.p.store.project(c.openChat(c.character(a.character), a).id)!) },
@@ -583,7 +564,7 @@ export const OPS: Record<string, Op> = {
 
   'task list': { open: true, doc: '작업 목록 (최근 30개)', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.store.all<Task>('SELECT * FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 30', c.project(a.project).id) : c.p.store.all<Task>('SELECT * FROM tasks ORDER BY id DESC LIMIT 30')).map((t) => c.taskView(t)) },
   'task show': { open: true, doc: '작업 상태와 결과', args: { task: taskArg, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.taskResult(c.task(a.task).id, a.wait, a.timeout) },
-  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름. 생략하면 연결한 폴더 가운데 새 작업에 쓸 수 있는 우선순위가 가장 높은 것을 고른다' }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: 'Worktree 사용을 켜지 않았으면 켤 때까지 기다린다. 켠 프로젝트에서는 빼거나 false로 적어도 읽기 권한 폴더의 작업 말고는 모두 별도 Git worktree에서 실행한다', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). 겹치지 않는 작업끼리 함께 실행한다. 빼면 범위를 몰라 같은 저장소의 다른 Worktree와 차례로 실행한다' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' } },
+  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름. project show에 나온다. 생략하면 연결한 폴더 가운데 새 작업에 쓸 수 있는 우선순위가 가장 높은 것을 고른다' }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: 'Worktree 사용을 켜지 않았으면 켤 때까지 기다린다. 켠 프로젝트에서는 빼거나 false로 적어도 읽기 권한 폴더의 작업 말고는 모두 별도 Git worktree에서 실행한다', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). 겹치지 않는 작업끼리 함께 실행한다. 빼면 범위를 몰라 같은 저장소의 다른 Worktree와 차례로 실행한다' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' } },
     run: (c, a, by) => {
       const p = c.project(a.project);
       return c.taskResult(c.p.engine.startTask(p.id, taskStartArgs(a), hopsOf(by), actor(by)), a.wait, a.timeout);

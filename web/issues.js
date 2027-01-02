@@ -1,6 +1,7 @@
 import { api, Dialog, Field, go, html, Icon, Link, Markdown, toast, useBusy, useData, useEffect, useLayoutEffect, useRef, useState, when } from '/lib.js';
 import { ArtifactDetail } from '/artifacts.js';
 import { LinkedFiles } from '/file-upload.js';
+import { findLink } from '/folders.js';
 import { MediaScope } from '/media.js';
 import { Pane } from '/pane.js';
 import { taskNumber } from '/task-number.js';
@@ -164,17 +165,19 @@ function LinkTask({ tasks, busy, onLink }) {
 
 /** 작업은 여기서 누를 때만 만든다. 등록과 연결은 허브가 한 번에 하며, 겹친 시작은 거절한다. */
 function Convert({ issue, path, view, tasks, onClose, reload }) {
-  const [title, setTitle] = useState(issue.title.slice(0, 120)), [text, setText] = useState(`${issueNumber(issue.id)}: ${issue.title}${issue.body.trim() ? `\n\n${issue.body.trim()}` : ''}`), [folder, setFolder] = useState('');
+  const [title, setTitle] = useState(issue.title.slice(0, 120)), [text, setText] = useState(`${issueNumber(issue.id)}: ${issue.title}${issue.body.trim() ? `\n\n${issue.body.trim()}` : ''}`), [picked, setPicked] = useState(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), going = useRef(false);
   const done = tasks.filter((t) => t.status === 'done').map((t) => taskNumber(t.id));
+  // 창을 연 사이 이름이 바뀌어도 고른 폴더에 맡기고, 연결이 풀렸으면 다른 폴더로 보내지 않는다.
+  const folder = picked && findLink(view.folders, picked), lost = !!picked && !folder;
   const close = () => { if (!going.current) onClose(); };
   const start = async (e) => {
     e.preventDefault();
-    if (going.current || !title.trim() || !text.trim()) return;
+    if (going.current || lost || !title.trim() || !text.trim()) return;
     going.current = true; setBusy(true); setError('');
     try {
       // 끝낸 작업이 있다는 안내를 보고 누른 것만 다시 맡기겠다는 뜻이다.
-      const { id } = await api('POST', `${path}/start`, { title: title.trim(), instructions: text, ...(folder && { folder }), ...(done.length && { again: true }) });
+      const { id } = await api('POST', `${path}/start`, { title: title.trim(), instructions: text, ...(folder && { folder: folder.label }), ...(done.length && { again: true }) });
       toast(`작업 ${taskNumber(id)}을(를) 등록하고 연결했습니다`);
     } catch (err) {
       await reload(); // 그사이 다른 곳에서 시작했거나 답만 받지 못했으면 연결된 작업이 보인다
@@ -189,8 +192,8 @@ function Convert({ issue, path, view, tasks, onClose, reload }) {
     <p>누르면 작업을 대기열에 등록하고 조건이 맞으면 바로 시작합니다. 이 이슈는 진행 중으로 바뀝니다.</p>
     ${done.length > 0 && html`<p class="outside">이 이슈로 끝낸 작업 ${done.join(', ')}이(가) 있습니다. 시작하면 새 작업을 하나 더 만듭니다.</p>`}
     <${Field} label="작업 제목"><input required maxlength="120" value=${title} onInput=${(e) => setTitle(e.target.value)} /><//>
-    <${Field} label="폴더"><select value=${folder} onChange=${(e) => setFolder(e.target.value)}><option value="">우선순위에 따라 자동</option>${view.folders.map((l) => html`<option key=${l.label} value=${l.label}>${l.label}</option>`)}</select><//>
+    <${Field} label="폴더"><select value=${(folder ?? picked)?.label ?? ''} onChange=${(e) => setPicked(view.folders.find((l) => l.label === e.target.value) ?? null)}><option value="">우선순위에 따라 자동</option>${lost && html`<option value=${picked.label} disabled>${picked.label} (연결이 풀림)</option>`}${view.folders.map((l) => html`<option key=${l.label} value=${l.label}>${l.label}</option>`)}</select><//>
     <${Field} label="지시" hint="작업자는 이 지시와 폴더만 봅니다. 필요한 것을 모두 적으세요."><textarea required rows="9" value=${text} onInput=${(e) => setText(e.target.value)} /><//>
     ${error && html`<p class="bad-text" role="alert">${error}</p>`}
-    <div class="buttons"><button class="primary" disabled=${busy || !title.trim() || !text.trim()}>${busy ? '등록하는 중' : '작업 시작'}</button><button type="button" class="quiet" disabled=${busy} onClick=${close}>취소</button></div></form><//>`;
+    <div class="buttons"><button class="primary" disabled=${busy || lost || !title.trim() || !text.trim()}>${busy ? '등록하는 중' : '작업 시작'}</button><button type="button" class="quiet" disabled=${busy} onClick=${close}>취소</button></div></form><//>`;
 }

@@ -17,6 +17,7 @@ import type { Devices } from './devices.ts';
 import { pickFace } from './characters.ts';
 import { Fallback, type Origin } from './fallback.ts';
 import { broken, windowIn } from './failure.ts';
+import { ProjectFolders } from './folders.ts';
 import { advancing } from './integration.ts';
 import { Memory, type Applied, type Change } from './memory.ts';
 import { replyNotice, taskNotice, type Notification } from './notification.ts';
@@ -79,6 +80,7 @@ export class Engine {
   readonly taskExecution: TaskExecution;
   readonly taskQueue: TaskQueue;
   readonly goals: TaskGoals;
+  readonly folders: ProjectFolders;
   readonly worktrees: Worktrees;
   private store: Store;
   private devices: Devices;
@@ -125,6 +127,8 @@ export class Engine {
     this.taskExecution = new TaskExecution(store, devices);
     this.taskQueue = new TaskQueue(store);
     this.goals = new TaskGoals(store);
+    this.folders = new ProjectFolders(store, devices);
+    this.folders.onRename = (id) => this.emit({ type: 'project', id });
     this.worktrees = new Worktrees(store, devices, () => this.pumpAll());
     this.worktrees.hold = (t, auto) => this.paused ? '데몬 업데이트 또는 신규 배정 정지가 끝나기를 대기' : auto && !this.linkedTask(t, false) ? '프로젝트 보관 해제 또는 폴더 연결 대기' :
       !this.devices.online(t.device_id) ? '실행 기기 연결 대기' : !this.accepts(t.device_id) ? '실행 기기가 새 일을 받기를 대기' :
@@ -143,6 +147,7 @@ export class Engine {
   start(held = false): void {
     this.paused = held;
     this.quota.load();
+    this.folders.sync();
     if (held) {
       // Prepare the actual startup reads before reporting trial health. Do not replay or
       // dispatch jobs until the update process has durably promoted this version.
@@ -863,7 +868,7 @@ export class Engine {
   /** folder를 빼면 우선순위에 따라 고른다. 준 값이 틀렸으면 다른 폴더로 바꾸지 않고 거절한다. */
   /** also: 작업과 함께 남거나 함께 사라져야 하는 기록을 같은 트랜잭션에서 남긴다. */
   startTask(pid: string, a: { folder?: string; title?: string; instructions: string; backend?: string; model?: string; effort?: string; readOnly?: unknown } & WorktreeInput, hops = 0, actor: Actor = 'browser', also?: (tid: number) => void): number {
-    const p = this.store.project(pid)!, links = this.store.folders(pid), auto = a.folder === undefined, given = auto ? undefined : links.find((f) => f.label === a.folder);
+    const p = this.store.project(pid)!, links = this.store.folders(pid), auto = a.folder === undefined, given = auto ? undefined : this.folders.find(pid, a.folder);
     if (p.archived || p.solo) throw new HttpError(409, '활성 프로젝트에만 작업을 등록할 수 있습니다');
     this.checkHops(hops, actor);
     if (!auto && !given) throw new HttpError(400, `no linked folder "${a.folder}"; linked: ${links.map((f) => f.label).join(', ') || 'none'}`);
