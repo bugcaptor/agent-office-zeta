@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { taskNumber, taskRef } from '../../web/task-number.js';
 import { noTokens, type BackendId, type RunEvent, type RunSpec, type Tokens } from '../cli/types.ts';
 import { backendId } from '../device/device.ts';
 import { unwell } from '../device/health.ts';
@@ -366,7 +367,7 @@ export class Engine {
     } else {
       const notes = this.memoryNews(session!, memory);
       if (settings !== session!.seen.settings) notes.push(`project settings are now:\n${settings}`);
-      notes.push(...started.flatMap((m) => (m.meta.started as { id: number; title: string; folder?: string }[]).map((t) => `you started task ${t.id} ${JSON.stringify(t.title)}${t.folder === undefined ? '' : ` in folder ${JSON.stringify(t.folder)}, picked by priority`}`)));
+      notes.push(...started.flatMap((m) => (m.meta.started as { id: number; title: string; folder?: string }[]).map((t) => `you started task ${t.id} ${JSON.stringify(t.title)}${t.folder === undefined ? '' : ` in folder ${JSON.stringify(t.folder)}, picked by priority`} (the person sees it as ${taskNumber(t.id)})`)));
       prompt = turn(inputs, notes, late);
     }
     this.launch(project, choice.fresh ? null : session!, spoke ? 'chat' : 'event', prompt, system,
@@ -783,7 +784,7 @@ export class Engine {
       case 'task.stop': this.settle(this.stopTask(this.ownTask(pid, a.task), lead).catch((e) => log('작업 중단 실패:', errorText(e)))); return null;
       case 'task.read': {
         const t = this.ownTask(pid, a.task), goal = this.goals.goal(t);
-        return `[${goal?.outcome ?? t.status}] ${clip([this.taskWait(t) ?? goal?.reason, goal?.decision?.reason, t.result].filter(Boolean).join('\n') || '(no report yet)', 16_000, '… [cut]')}`;
+        return `[${goal?.outcome ?? t.status}] ${clip([this.taskWait(t, taskRef) ?? goal?.reason, goal?.decision?.reason, t.result].filter(Boolean).join('\n') || '(no report yet)', 16_000, '… [cut]')}`;
       }
       case 'memory.read': {
         const m = this.memory(pid), keys = Array.isArray(a.keys) ? a.keys.map(String) : [String(a.key ?? '')];
@@ -1062,16 +1063,17 @@ export class Engine {
     this.ill.clear();
     for (const pid of ill) this.pump(pid);
   }
-  private taskGate(t: Pick<Task, 'id' | 'project_id'>): string | undefined {
+  /** name: 선행 작업을 부르는 꼴. 사람에게는 #89, 에이전트에게는 명령에 쓸 번호도 함께 준다. */
+  private taskGate(t: Pick<Task, 'id' | 'project_id'>, name: (id: number) => string = taskNumber): string | undefined {
     const state = this.goals.state(t.id);
     if (state.held) return state.held.reason;
     if (this.goals.pause().paused) return '허브 전체 대기열 일시정지';
     const pending = this.dependencies(t).filter((d) => !d.ok);
-    if (pending.length) return `선행 작업 완료 대기: ${pending.map((d) => `#${d.id}`).join(', ')}`;
+    if (pending.length) return `선행 작업 완료 대기: ${pending.map((d) => name(d.id)).join(', ')}`;
   }
-  taskWait(t: Pick<Task, 'id' | 'project_id' | 'device_id' | 'status'>) {
+  taskWait(t: Pick<Task, 'id' | 'project_id' | 'device_id' | 'status'>, name: (id: number) => string = taskNumber) {
     if (t.status !== 'queued') return;
-    return this.taskGate(t) ?? (this.paused || this.devices.holding(t.device_id) ? '데몬 업데이트/신규 배정 정지 대기' :
+    return this.taskGate(t, name) ?? (this.paused || this.devices.holding(t.device_id) ? '데몬 업데이트/신규 배정 정지 대기' :
       !this.devices.online(t.device_id) ? '실행 기기 연결 대기' : !this.accepts(t.device_id) ? '기기에 남은 이전 실행이 멈추기를 대기' : this.quota.hold(t.id) ? '구독 사용량 회복 또는 대체 승인 대기' : this.waitReasons.get(t.id));
   }
   private noteWait(t: Task, reason: string) {
@@ -1095,7 +1097,7 @@ export class Engine {
     });
     this.quota.clear(tid);
     this.fallback.done(tid);
-    this.store.addMessage({ project_id: pid, role: 'event', state: 0, meta: { kind: 'task', taskId: tid, status: 'blocked', result: this.goals.result(tid), hops: chain.hops }, body: `task ${tid} blocked: ${error}` });
+    this.store.addMessage({ project_id: pid, role: 'event', state: 0, meta: { kind: 'task', taskId: tid, status: 'blocked', result: this.goals.result(tid), hops: chain.hops }, body: `${taskRef(tid)} blocked: ${error}` });
     this.emit({ type: 'task', projectId: pid, id: tid });
     this.emit({ type: 'project', id: pid });
     this.notifyTask(tid, id('note')); // 실행하지 못했으니 앞선 실행의 알림과 겹치지 않게 한다
@@ -1207,7 +1209,7 @@ export class Engine {
     this.store.tx(() => {
       for (const [id, why] of fresh) this.goals.save(id, { ...this.goals.state(id), told: why });
       this.store.addMessage({ project_id: pid, role: 'event', state: 0, meta: { kind: 'task', hops: Math.max(...fresh.map(([id]) => this.taskChain(id)?.hops ?? 0)) },
-        body: `These queued tasks will not start until you settle what they wait for:\n${fresh.map(([id, why]) => `- task ${id} "${this.store.task(id)!.title}": ${why}`).join('\n')}` });
+        body: `These queued tasks will not start until you settle what they wait for:\n${fresh.map(([id, why]) => `- ${taskRef(id)} "${this.store.task(id)!.title}": ${why}`).join('\n')}` });
     });
     this.emit({ type: 'project', id: pid });
     queueMicrotask(() => this.tick(pid));
@@ -1284,7 +1286,7 @@ export class Engine {
       this.goals.setGoal(t.id, { outcome: 'review', runId, reason });
       this.goals.audit(t.id, 'scheduler', reason, runId);
       this.store.addMessage({ project_id: t.project_id, role: 'event', state: 0, meta: { kind: 'task', taskId: t.id, result: this.goals.result(t.id) },
-        body: `task ${t.id} interrupted (run ${runId}): ${reason}` });
+        body: `${taskRef(t.id)} interrupted (run ${runId}): ${reason}` });
       return true;
     })) this.notifyTask(t.id);
   }
@@ -1334,7 +1336,7 @@ export class Engine {
     const mins = Math.round((Date.now() - run.started_at) / 60_000), face = this.store.character(t.character_id)?.name;
     const report = [note, clip(result, RESULT_CHARS, `\n… [cut; task.read ${t.id} for the full report]`)].filter(Boolean).join('\n\n');
     this.store.addMessage({ project_id: t.project_id, role: 'event', state: halted ? 3 : 0, meta: { kind: 'task', taskId: t.id, status, result: this.goals.result(t.id), hops: chain.hops },
-      body: `task ${t.id} "${t.title}" (${t.label}) ${status} (run ${run.id}) after ${mins || '<1'} min${e.error && e.text ? ` with error: ${e.error}` : ''}${face ? ` (the person sees this worker as ${JSON.stringify(face)})` : ''}\n${report}` });
+      body: `task ${t.id} "${t.title}" (${t.label}) ${status} (run ${run.id}) after ${mins || '<1'} min${e.error && e.text ? ` with error: ${e.error}` : ''} (the person sees this task as ${taskNumber(t.id)}${face ? ` and its worker as ${JSON.stringify(face)}` : ''})\n${report}` });
     if (!wake) return; // finish() wakes the lead and scheduler after committing the terminal state.
     this.emit({ type: 'project', id: t.project_id });
     this.tick(t.project_id);

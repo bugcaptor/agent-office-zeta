@@ -1,4 +1,5 @@
 import { attempt, go, html, toast, useBus, useBusy, useEffect, useLayoutEffect, useState } from '/lib.js';
+import { taskNumber } from '/task-number.js';
 
 // 설정과 이미 처리한 id는 이 브라우저에만 있고 같은 주소의 탭이 함께 쓴다.
 const KEY = 'aoz.notifications', SEEN = 'aoz.notifications.seen', VIEW = 'aoz.view ', WORKER = '/notification-worker.js';
@@ -117,7 +118,7 @@ async function receive({ id, projectId, kind, taskId }, projects) {
     try { localStorage.setItem(SEEN, JSON.stringify([...seen, id].slice(-300))); } catch { /* 같은 tag의 알림은 브라우저가 하나로 합친다 */ }
     return !(await watched(path));
   });
-  if (first) await show(projects?.find((p) => p.id === projectId)?.name ?? 'Agent Office Zeta', kind === 'reply' ? label : `작업 ${task ? `#${taskId} ` : ''}${label}`, id, path);
+  if (first) await show(projects?.find((p) => p.id === projectId)?.name ?? 'Agent Office Zeta', kind === 'reply' ? label : `작업 ${task ? `${taskNumber(taskId)} ` : ''}${label}`, id, path);
 }
 
 /** 앱이 열린 동안 서버가 보내는 알림을 받는다. 지난 기록은 읽지 않으므로 처음 열거나 다시 연결해도 옛 일은 알리지 않는다. */

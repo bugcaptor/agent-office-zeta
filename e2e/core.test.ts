@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { browser, el, type Browser } from './browser.ts';
 import { eventually, fixture, project, root, type Daemon } from './fixture.ts';
+import { taskNumber } from '../web/task-number.js';
 
 const timeout = 55_000;
 const sendChat = async (b: Browser, message: string) => {
@@ -134,8 +135,8 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
     };
 
     await b.open(`${path}/${queued}`);
-    await b.text('.panel h2 .task-number', `#${queued}`);
-    await b.text(`${source} .task-number`, `#${running}`);
+    await b.text('.panel h2 .task-number', taskNumber(queued));
+    await b.text(`${source} .task-number`, taskNumber(running));
     const trigger = `${source} + [data-checkout="default"] button`, popup = `#task-checkout-summary-${running}`;
     const shown = () => b.wait(`${el(popup)}.matches(':popover-open') && ${el(popup)}.innerText.includes('${branch}')`, '기본 실행 브랜치 표시');
     assert.ok(!await b.js(`${el('.task-summary')}.innerText.includes('${branch}')`));
@@ -155,7 +156,7 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
     await b.js(`${el(source)}.focus()`);
     await enter(); // 작업 상세를 열어 둔 상태에서 키보드로 목록으로 이동
     await focused();
-    for (const task of [running, queued, ended]) assert.equal(await b.js(`${el(`${row(task)} .task-number`)}.textContent`), `#${task}`);
+    for (const task of [running, queued, ended]) assert.equal(await b.js(`${el(`${row(task)} .task-number`)}.textContent`), taskNumber(task));
     await b.text(row(queued), '기기·폴더 대기열 1번 (실행 검토)');
     assert.equal(await b.js(`${el(`${row(ended)} a`)}.classList.contains('task-muted')`), true);
 
@@ -182,7 +183,7 @@ test('Chrome 데스크톱·모바일에서 진행 작업 번호로 목록의 해
     await b.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await focused();
     await b.click(target);
-    await b.text('.panel h2 .task-number', `#${running}`); // 목록 행은 계속 상세 링크로 동작
+    await b.text('.panel h2 .task-number', taskNumber(running)); // 목록 행은 계속 상세 링크로 동작
   });
 });
 
@@ -615,7 +616,7 @@ test('기기 페어링·대기열 보존/보류/재개·중단과 메시지 경�
     const failure = await waitTask(hub, release, (x) => x.goal?.outcome === 'failed', '테스트 실패 보고');
     assert.match(failure.result, /릴리스하지 못했습니다/);
     assert.equal(failure.lastExecution.status, 'done', '실행 종료는 목표 성공과 다르다');
-    await b.text(row(child), `#${release}`);
+    await b.text(row(child), taskNumber(release));
     assert.equal((await detail(hub, child)).dependencies[0].ok, false);
     assert.ok(!existsSync(join(f.gates, 'after-release.started')));
     const stuck = () => hub.api('GET', `/projects/${id}`).then(({ messages }) => messages.filter((m: any) => m.role === 'event' && m.body.includes('will not start until you settle') && m.body.includes(`task ${child} `)));

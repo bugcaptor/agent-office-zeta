@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { eventually, fixture, project, type Daemon } from './fixture.ts';
+import { taskNumber } from '../web/task-number.js';
 
 const timeout = 55_000;
 const task = async (hub: Daemon, id: number) => (await hub.api('GET', `/tasks/${id}`)).task;
@@ -81,7 +82,7 @@ test('총괄은 맡긴 작업의 번호를 알고, 한 블록에서 이름으로
   const lead = () => JSON.parse(readFileSync(join(f.gates, 'lead.started'), 'utf8')).prompt as string;
   await say(hub, id, '번호를 알려 줘');
   await answer(hub, id, '번호를 알려 줘');
-  assert.match(lead(), new RegExp(`you started task ${first} "앞 작업"\\nyou started task ${second} "뒤 작업"`));
+  assert.match(lead(), new RegExp(`you started task ${first} "앞 작업" \\(the person sees it as ${taskNumber(first)}\\)\\nyou started task ${second} "뒤 작업"`));
   await say(hub, id, '한 번만 알린다');
   await answer(hub, id, '한 번만 알린다');
   assert.doesNotMatch(lead(), /you started task/);

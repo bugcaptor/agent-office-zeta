@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { attach, browser, el, type Browser, type Tab } from './browser.ts';
 import { eventually, fixture, project } from './fixture.ts';
+import { taskNumber } from '../web/task-number.js';
 
 /**
  * 실제 권한 창과 운영체제 알림은 띄우지 않는다. 권한, 표시, 초점만 대역이고 설정, 탭 사이의 잠금, 서비스 워커 등록과 메시지는 진짜다.
@@ -237,16 +238,16 @@ test('이벤트마다 한 탭만 한 번 알리고 보고 있는 화면은 건�
   };
   web.emit({ id: '1', projectId: a, kind: 'reply', body: '비밀 본문', error: '/비밀/경로' });
   await expect(1, '답변은 한 번');
-  web.emit({ id: '2', projectId: a, kind: 'task-done', taskId: 7 });
+  web.emit({ id: '2', projectId: a, kind: 'task-done', taskId: 137 });
   await expect(2, '완료');
-  web.emit({ id: '3', projectId: b, kind: 'task-failed', taskId: 8 });
+  web.emit({ id: '3', projectId: b, kind: 'task-failed', taskId: 255 });
   await expect(3, '실패');
-  web.emit({ id: '4', projectId: b, kind: 'task-review', taskId: 9 });
+  web.emit({ id: '4', projectId: b, kind: 'task-review', taskId: 1000 });
   await expect(4, '확인 필요');
   const list = await all();
   assert.deepEqual(list.map((n) => [n.title, n.body, n.data.path]).sort(), [
-    ['가 프로젝트', '새 답변', `/p/${a}`], ['가 프로젝트', '작업 #7 완료', `/p/${a}/tasks/7`],
-    ['나 프로젝트', '작업 #8 실패', `/p/${b}/tasks/8`], ['나 프로젝트', '작업 #9 확인 필요', `/p/${b}/tasks/9`],
+    ['가 프로젝트', '새 답변', `/p/${a}`], ['가 프로젝트', '작업 #89 완료', `/p/${a}/tasks/137`],
+    ['나 프로젝트', '작업 #FF 실패', `/p/${b}/tasks/255`], ['나 프로젝트', '작업 #3E8 확인 필요', `/p/${b}/tasks/1000`],
   ].sort());
   assert.doesNotMatch(JSON.stringify(list), /비밀/);
 
@@ -418,7 +419,7 @@ test('실제 데몬의 답변과 작업 결과가 실제 권한과 SSE를 거쳐
       for (const x of tabs) await x.js('shown.length = 0');
     };
     await expect([], [], '켜기 전의 일은 알리지 않는다');
-    const reply = ['통합 프로젝트', '새 답변', chat], result = (n: number, text: string) => ['통합 프로젝트', `작업 #${n} ${text}`, `${chat}/tasks/${n}`];
+    const reply = ['통합 프로젝트', '새 답변', chat], result = (n: number, text: string) => ['통합 프로젝트', `작업 ${taskNumber(n)} ${text}`, `${chat}/tasks/${n}`];
 
     await say('새 질문');
     await expect(['reply'], [reply], '답변');

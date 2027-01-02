@@ -1,6 +1,7 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { composePortraitPrompt } from '../../web/prompt.js';
+import { taskNumber } from '../../web/task-number.js';
 import { isAccess, type CliId, type PermissionDenial } from '../cli/types.ts';
 import { backendId, type Device, type Folder } from '../device/device.ts';
 import type { HubLink } from '../device/link.ts';
@@ -181,7 +182,7 @@ export class Control {
     return { project: p.name, id: p.id, chat: p.solo ? true : undefined, state: s.running ? (s.running.kind === 'compact' ? 'compacting' : 'answering') : s.waitingForDevice ? 'device_offline' : this.pending(p.id) ? 'pending' : 'idle',
       runningFor: s.running ? `${Math.round((now - s.running.startedAt) / 1000)}s` : undefined,
       session: st && { backend: st.backend, model: st.model, turns: st.turns, contextTokens: st.tokens, maxContext: st.maxContext, lastUsed: new Date(st.lastUsedAt).toISOString(), cacheWarmMinutes: Math.max(0, Math.round((st.warmUntil - now) / 60_000)), summarized: st.summarized, nextTurn: st.next.reason },
-      activeTasks: this.p.store.all<Pick<Task, 'id' | 'title' | 'status' | 'project_id' | 'device_id'>>('SELECT id,title,status,project_id,device_id FROM tasks WHERE project_id=? AND status IN (\'queued\',\'running\') ORDER BY id', p.id).map((t) => ({ id: t.id, title: t.title, status: t.status, waiting: this.p.engine.taskWait(t) })) };
+      activeTasks: this.p.store.all<Pick<Task, 'id' | 'title' | 'status' | 'project_id' | 'device_id'>>('SELECT id,title,status,project_id,device_id FROM tasks WHERE project_id=? AND status IN (\'queued\',\'running\') ORDER BY id', p.id).map((t) => ({ id: t.id, displayId: taskNumber(t.id), title: t.title, status: t.status, waiting: this.p.engine.taskWait(t) })) };
   }
   messageView = (m: Message): object => ({ id: m.id, role: m.role, at: new Date(m.created_at).toISOString(), body: clip(m.body, 8_000, '… [cut]'), ...(m.meta.actions?.length ? { actions: m.meta.actions } : {}), ...(m.state === 1 ? {} : { state: ['waiting', '', 'failed', 'next_turn'][m.state] }) });
   async say(p: Project, text: string, wait: boolean, timeout: unknown): Promise<unknown> {
@@ -214,7 +215,7 @@ export class Control {
   taskView(t: Task, run = this.taskRun(t.id)): object {
     const requested = this.requested(t, this.p.engine.fallback.requested(t.id)) ?? undefined;
     const { source: executionSource, backend, model, effort, effortState } = taskDisplay(t, lastTaskExecution(run));
-    return { id: t.id, project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, queuePosition: t.status === 'queued' ? this.p.engine.taskQueue.list(t.project_id).find((q) => q.id === t.id)?.queuePosition : undefined, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t, run?.meta.checkout), updated: new Date(t.updated_at).toISOString() };
+    return { id: t.id, displayId: taskNumber(t.id), project: this.p.store.project(t.project_id)?.name, folder: t.label, title: t.title, status: t.status, queuePosition: t.status === 'queued' ? this.p.engine.taskQueue.list(t.project_id).find((q) => q.id === t.id)?.queuePosition : undefined, waiting: this.waiting(t), character: this.p.store.character(t.character_id)?.name, backend, model, effort, effortState, executionSource, requested, ...this.taskMode(t, run?.meta.checkout), updated: new Date(t.updated_at).toISOString() };
   }
   taskMode(t: Pick<Task, 'id' | 'status' | 'device_id' | 'project_id'>, checkout?: unknown) {
     const { engine } = this.p, worktree = engine.worktrees.view(t.id);
@@ -227,7 +228,7 @@ export class Control {
   queueView(pid: string) {
     return this.p.engine.taskQueue.list(pid).map(({ id, device_id, folder_id, label, title, queuePosition }) => {
       const t = { id, device_id, project_id: pid, status: 'queued' as const }, mode = this.taskMode(t);
-      return { id, deviceId: device_id, folderId: folder_id, folder: label, title, queuePosition, ...mode, waiting: mode.queueWait ?? this.waiting(t)?.for };
+      return { id, displayId: taskNumber(id), deviceId: device_id, folderId: folder_id, folder: label, title, queuePosition, ...mode, waiting: mode.queueWait ?? this.waiting(t)?.for };
     });
   }
   projectTasks(pid: string) {
@@ -440,7 +441,7 @@ function taskStartArgs(a: Parameters<Engine['startTask']>[1] & { depends_on?: un
   };
 }
 
-const taskArg: Arg = { doc: '작업 번호', type: 'number', required: true };
+const taskArg: Arg = { doc: '작업 번호. 10진수이며, 화면의 #89는 137이다', type: 'number', required: true };
 const actor = (by: Caller) => by.kind === 'project' ? `lead:${by.project.id}` as const : 'cli' as const;
 /** 사람의 말 없이 이어진 횟수. 배정이 끝없이 이어지는 것을 막는다. */
 const hopsOf = (by: Caller) => by.kind === 'project' ? by.chain.hops + (by.chain.person ? 0 : 1) : 0;
@@ -506,7 +507,7 @@ export const OPS: Record<string, Op> = {
     } },
 
   'task list': { open: true, doc: '작업 목록 (최근 30개)', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.store.all<Task>('SELECT * FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 30', c.project(a.project).id) : c.p.store.all<Task>('SELECT * FROM tasks ORDER BY id DESC LIMIT 30')).map((t) => c.taskView(t)) },
-  'task show': { open: true, doc: '작업 상태와 결과', args: { task: { doc: '작업 번호', type: 'number', required: true }, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.taskResult(c.task(a.task).id, a.wait, a.timeout) },
+  'task show': { open: true, doc: '작업 상태와 결과', args: { task: taskArg, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.taskResult(c.task(a.task).id, a.wait, a.timeout) },
   'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름. 생략하면 연결한 폴더 가운데 새 작업에 쓸 수 있는 우선순위가 가장 높은 것을 고른다' }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). Worktree 작업에 필요하다' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' } },
     run: (c, a, by) => {
       const p = c.project(a.project);
@@ -541,11 +542,11 @@ export const OPS: Record<string, Op> = {
     before: { doc: '이 대기 작업 번호 앞으로', type: 'number' }, after: { doc: '이 대기 작업 번호 뒤로', type: 'number' },
   }, run: (c, a, by) => c.p.engine.moveTask(by.kind === 'project' ? by.project.id : undefined, a.task, a, actor(by)) },
 
-  'task run': { doc: '사용량 회복을 기다리는 작업을 예상과 관계없이 한 번 지금 시작한다. 공급자의 한도를 다 썼으면 시작하지 않는다', args: { task: { doc: '작업 번호', type: 'number', required: true } }, run: async (c, a) => { await c.p.engine.runTask(c.task(a.task)); return c.taskView(c.task(a.task)); } },
+  'task run': { doc: '사용량 회복을 기다리는 작업을 예상과 관계없이 한 번 지금 시작한다. 공급자의 한도를 다 썼으면 시작하지 않는다', args: { task: taskArg }, run: async (c, a) => { await c.p.engine.runTask(c.task(a.task)); return c.taskView(c.task(a.task)); } },
 
-  'task models': { doc: '대기 작업을 실행할 기기의 모델과 지원하는 effort를 확인한다', args: { task: { doc: '작업 번호', type: 'number', required: true }, backend: { doc: BACKENDS } }, run: (c, a) => c.p.engine.taskExecution.options(c.task(a.task).id, a.backend) },
+  'task models': { doc: '대기 작업을 실행할 기기의 모델과 지원하는 effort를 확인한다', args: { task: taskArg, backend: { doc: BACKENDS } }, run: (c, a) => c.p.engine.taskExecution.options(c.task(a.task).id, a.backend) },
   'task configure': { doc: '대기 작업 하나의 AI, 모델, effort나 선행 작업을 바꾼다. 준 값만 바꾼다', args: {
-    task: { doc: '작업 번호', type: 'number', required: true }, backend: { doc: BACKENDS }, model: { doc: '이 기기의 모델. ""이면 CLI 기본 모델' }, effort: { doc: '모델이 지원하는 생각 깊이. ""이면 기본값' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열). ""이면 없음' },
+    task: taskArg, backend: { doc: BACKENDS }, model: { doc: '이 기기의 모델. ""이면 CLI 기본 모델' }, effort: { doc: '모델이 지원하는 생각 깊이. ""이면 기본값' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열). ""이면 없음' },
   }, run: async (c, a, by) => {
     const t = ownTask(c, a.task, by), { dependsOn } = dependsOnArg(a);
     if (dependsOn !== undefined) c.p.engine.setDependencies(t, dependsOn, actor(by));
@@ -554,7 +555,7 @@ export const OPS: Record<string, Op> = {
     return c.taskView(c.task(t.id));
   } },
 
-  'task face': { doc: '작업을 알아볼 캐릭터를 바꾼다', args: { task: { doc: '작업 번호', type: 'number', required: true }, character }, run: (c, a) => { c.setTaskFace(c.task(a.task), c.character(a.character).id); return c.taskView(c.task(a.task)); } },
+  'task face': { doc: '작업을 알아볼 캐릭터를 바꾼다', args: { task: taskArg, character }, run: (c, a) => { c.setTaskFace(c.task(a.task), c.character(a.character).id); return c.taskView(c.task(a.task)); } },
 
   'artifact list': { open: true, doc: '프로젝트에 등록한 시안(그림, 영상, 소리)을 새것부터 본다. id와 주소, 대화에 붙일 마크다운이 나온다. 만든 기기가 꺼져 있어도 된다', args: { project: { doc: 'CLI에서는 프로젝트 이름이나 id. 세션에서는 빼면 자기 프로젝트다' }, limit: { doc: '개수 (기본 20, 최대 50)', type: 'number' } }, run: (c, a, by) => {
     if (by.kind === 'cli' && !a.project) throw new HttpError(400, '--project가 필요합니다');
@@ -658,6 +659,7 @@ Agent Office Zeta는 이 컴퓨터에서 도는 데몬이다. 프로젝트마다
 - <필수> 값은 순서대로 쓰거나 --이름 값으로 준다. 프로젝트, 기기, 폴더는 이름으로 부른다.
 - 이 컴퓨터가 다른 허브의 기기라면 --hub를 붙여 그 허브에서 실행한다. 프로젝트와 세션은 허브에 있다.
 - 긴 글은 값에 -를 주고 표준 입력으로 넘긴다.
+- 작업 번호는 명령과 JSON의 id에서 10진수다. 화면에는 #과 대문자 16진수로 보인다(137은 #89). 사용자에게는 displayId로 말하고, 사용자가 말한 #89는 137로 바꿔 쓴다.
 - 먼저 aoz status --json으로 지금 상태를 본다. 한 명령의 자세한 설명은 aoz <명령> --help.
 - 데몬에 연결하지 못하면 샌드박스가 127.0.0.1 접속을 막는지 먼저 본다. 데몬이 꺼져 있으면 aoz install로 켠다.
 

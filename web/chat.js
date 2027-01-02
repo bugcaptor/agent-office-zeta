@@ -13,10 +13,11 @@ import { DictationButton, DictationPanel, useDictation } from '/dictation-ui.js'
 import { MediaScope } from '/media.js';
 import { MAX_MEDIA, MEDIA_ACCEPT } from '/media-source.js';
 import { TaskCheckout } from '/task-checkout.js';
+import { actionText, hostText, taskNumber } from '/task-number.js';
 import { ListButton, NewResults, resultLabel, useUnread } from '/unread.js';
 
 const DID = { 'task.start': '작업 시작', 'task.send': '작업에 이어서 지시', 'task.stop': '작업 중단', 'task.read': '작업 결과 읽기', 'memory.save': '기억함', 'memory.read': '기억 읽기', 'memory.forget': '기억 지움', 'log.search': '지난 대화 찾기', 'log.read': '지난 대화 읽기', aoz: '데몬 명령' };
-const did = (a) => { const i = a.indexOf(' '); const k = i < 0 ? a : a.slice(0, i); return `${DID[k] ?? k}${i < 0 ? '' : `: ${a.slice(i + 1)}`}`; };
+const did = (action) => { const a = actionText(action), i = a.indexOf(' '); const k = i < 0 ? a : a.slice(0, i); return `${DID[k] ?? k}${i < 0 ? '' : `: ${a.slice(i + 1)}`}`; };
 
 const sameFace = (a, b) => a?.id === b?.id && a?.avatar === b?.avatar && a?.name === b?.name;
 const memoRows = (render, same) => class extends Component {
@@ -31,11 +32,11 @@ const Message = memoRows(({ m, lead, worker, pid }) => {
   if (m.role === 'notice') return html`<article class="notice" data-message-id=${m.id} data-counted=${m.meta.quiet ? undefined : ''}><${Markdown} text=${m.body} />${m.meta.retry && html`<button onClick=${() => attempt(() => api('POST', `/projects/${pid}/retry`))}>다시 시도</button>`}</article>`;
   if (m.meta.kind === 'task') {
     const [head, ...rest] = m.body.split('\n'), title = /"(.*)" \(/.exec(head)?.[1] ?? '';
-    return html`<details class="event" data-message-id=${m.id} data-result=${m.meta.result ? `${m.meta.taskId}:${m.meta.result}` : undefined}><summary>${worker && html`<${Portrait} who=${worker} size="tiny" />`}<i class=${'dot ' + (m.meta.status === 'success' ? 'done' : STATUS[m.meta.status] ? m.meta.status : 'blocked')} />${worker ? `${worker.name}, ` : ''}작업 ${m.meta.taskId ?? ''} ${STATUS[m.meta.status] ?? OUTCOME[m.meta.status] ?? '확인 필요'}${title && `: ${title}`}</summary>
-      <${Markdown} text=${rest.join('\n')} /><${Link} to=${`/p/${pid}/tasks/${m.meta.taskId}`}>작업 기록 보기<//></details>`;
+    return html`<details class="event" data-message-id=${m.id} data-result=${m.meta.result ? `${m.meta.taskId}:${m.meta.result}` : undefined}><summary>${worker && html`<${Portrait} who=${worker} size="tiny" />`}<i class=${'dot ' + (m.meta.status === 'success' ? 'done' : STATUS[m.meta.status] ? m.meta.status : 'blocked')} />${worker ? `${worker.name}, ` : ''}작업 ${taskNumber(m.meta.taskId)} ${STATUS[m.meta.status] ?? OUTCOME[m.meta.status] ?? '확인 필요'}${title && `: ${title}`}</summary>
+      <${Markdown} text=${hostText(rest.join('\n'))} /><${Link} to=${`/p/${pid}/tasks/${m.meta.taskId}`}>작업 기록 보기<//></details>`;
   }
-  return html`<details class="event" data-message-id=${m.id}><summary>${m.meta.kind === 'message' ? `온 메시지: ${m.meta.from}` : m.meta.kind === 'error' ? '명령을 처리하지 못해 다시 알림' : '찾아본 내용'}</summary>
-    ${m.meta.kind === 'message' ? html`<${Markdown} text=${m.body} plain />` : html`<pre>${m.body}</pre>`}</details>`;
+  return html`<details class="event" data-message-id=${m.id}><summary>${m.meta.kind === 'message' ? `온 메시지: ${hostText(m.meta.from)}` : m.meta.kind === 'error' ? '명령을 처리하지 못해 다시 알림' : '찾아본 내용'}</summary>
+    ${m.meta.kind === 'message' ? html`<${Markdown} text=${hostText(m.body)} plain />` : html`<pre>${hostText(m.body)}</pre>`}</details>`;
 }, (a, b) => a.m === b.m && a.pid === b.pid && sameFace(a.lead, b.lead) && sameFace(a.worker, b.worker));
 
 function TimeDivider({ divider }) {
@@ -102,14 +103,14 @@ function RunningTasks({ tasks, devices, url }) {
   const now = useNow(30_000);
   return html`<ul>${tasks.map((t) => {
     const meta = [taskDeviceName(t, devices), t.startedAt != null && `${duration(now - t.startedAt)} 경과`].filter(Boolean).join(' · ');
-    return html`<li class="task-checkout-row" key=${t.id}><${Link} class="task-summary-item" to=${`${url}#task-${t.id}`} aria-description="작업 목록에서 보기"><i class="dot running" aria-hidden="true" /><span class="task-number">#${t.id}</span><span title=${t.title}>${t.title}</span>${meta && html`<small>${meta}</small>`}<//><${TaskCheckout} task=${t} devices=${devices} surface="summary" /></li>`;
+    return html`<li class="task-checkout-row" key=${t.id}><${Link} class="task-summary-item" to=${`${url}#task-${t.id}`} aria-description="작업 목록에서 보기"><i class="dot running" aria-hidden="true" /><span class="task-number">${taskNumber(t.id)}</span><span title=${t.title}>${t.title}</span>${meta && html`<small>${meta}</small>`}<//><${TaskCheckout} task=${t} devices=${devices} surface="summary" /></li>`;
   })}</ul>`;
 }
 
 /** 대기열 맨 앞의 회복 대기 작업 하나만 보인다. 나머지는 수로 알 수 있다. */
 function HeldTask({ task: t, devices, url }) {
   const now = useNow(30_000), text = t.hold.windows.map((w) => holdLimit(w, now)).join(', ') + canSwitch(t);
-  return html`<div class="task-checkout-row"><${Link} class="task-summary-item held" to=${`${url}/${t.id}`} title=${`${t.title}\n${text}`}><i class="dot held" aria-hidden="true" /><span class="task-number">#${t.id}</span><span>${t.title}</span><small>${text}</small><//><${TaskCheckout} task=${t} devices=${devices} surface="summary" /></div>`;
+  return html`<div class="task-checkout-row"><${Link} class="task-summary-item held" to=${`${url}/${t.id}`} title=${`${t.title}\n${text}`}><i class="dot held" aria-hidden="true" /><span class="task-number">${taskNumber(t.id)}</span><span>${t.title}</span><small>${text}</small><//><${TaskCheckout} task=${t} devices=${devices} surface="summary" /></div>`;
 }
 
 export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {

@@ -1,4 +1,5 @@
 import { api, Confirm, Field, html, useBusy, useData, useState } from '/lib.js';
+import { taskNumber } from '/task-number.js';
 
 const STATUS = {
   requested: '요청됨', serial: '기존 방식으로 실행', waiting: '대기 중', preparing: '준비 중', running: '작업 중',
@@ -46,7 +47,7 @@ export function TaskWorktree({ id, worktree: w, reload }) {
   const integrate = async () => { await run(() => api('POST', `/tasks/${id}/integrate`, { head: w.head })); await reload(); };
   const facts = [
     ['저장소', w.repo], ['worktree 경로', w.path], ['작업 브랜치', w.branch], ['기준 브랜치', w.baseBranch], ['기준 커밋', w.base],
-    ['확인한 커밋', w.head], ['통합 커밋', w.integratedHead !== w.head ? w.integratedHead : null], ['바뀐 경로', w.changedPaths?.join(', ')], ['작업 범위', w.paths?.join(', ')], ['선행 작업', w.dependsOn?.map((tid) => `#${tid}`).join(', ')],
+    ['확인한 커밋', w.head], ['통합 커밋', w.integratedHead !== w.head ? w.integratedHead : null], ['바뀐 경로', w.changedPaths?.join(', ')], ['작업 범위', w.paths?.join(', ')], ['선행 작업', w.dependsOn?.map(taskNumber).join(', ')],
   ].filter(([, value]) => value);
   return html`<section class="stack" data-row="worktree"><h3>${worktreeLabel(w)} · ${worktreeStatus(w)}</h3>
     ${w.reason && html`<p class="dim">${w.reason}</p>`}
