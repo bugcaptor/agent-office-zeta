@@ -33,7 +33,10 @@ export function useProjectOrder(projects, reload) {
     edit, busy, order, entry, close,
     notes: edit ? changes(edit.base, projects, ids, order) : [],
     start: () => set({ base: { ids, names: new Map(projects.map((p) => [p.id, p.name])) }, draft: ids, said: null, error: null }),
-    move: (draft, id) => set((e) => e && { ...e, draft, error: null, said: `${projects.find((p) => p.id === id)?.name ?? '프로젝트'}: ${draft.length}개 중 ${draft.indexOf(id) + 1}번째` }),
+    move: (next, id) => {
+      const draft = fit(next, ids), at = draft.indexOf(id); // 끄는 사이에 목록이 달라졌을 수 있다. 끌던 것이 사라졌으면 자리를 말하지 않는다.
+      set((e) => e && { ...e, draft, error: null, said: at < 0 ? null : `${projects[ids.indexOf(id)].name}: ${draft.length}개 중 ${at + 1}번째` });
+    },
     save: async () => {
       if (same(order, ids)) { close(); return; }
       setBusy(true);
@@ -58,7 +61,7 @@ export function OrderBar({ edit, notes, busy, save, close }) {
   return html`<div class="order-bar"><header><h2 ref=${title} tabindex="-1">순서 편집</h2><button class="quiet" disabled=${busy} onClick=${close}>취소</button><button class="primary" disabled=${busy} onClick=${save}>${busy ? '저장 중' : '저장'}</button></header>
     <p class="order-said" role="status">${edit.said ?? HINT}</p>
     <div role="status">${notes.map((n) => html`<p key=${n} class="order-note">${n}</p>`)}</div>
-    <div role="alert">${edit.error && html`<p class="order-note bad">저장하지 못했습니다. ${edit.error} 고친 순서는 그대로 있으니 확인하고 다시 저장하세요.</p>`}</div></div>`;
+    <div role="alert">${edit.error && html`<p class="order-note bad">저장하지 못했습니다. ${edit.error.replace(/\.?$/, '.')} 고친 순서는 그대로 있으니 확인하고 다시 저장하세요.</p>`}</div></div>`;
 }
 
 export function OrderList({ state, projects, order, busy, move }) {

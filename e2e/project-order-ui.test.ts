@@ -1,59 +1,44 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { createServer, request, type ServerResponse } from 'node:http';
+import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { browser, el, type Browser, type Tab } from './browser.ts';
-import { fixture } from './fixture.ts';
+import { eventually, fixture, type Daemon } from './fixture.ts';
 import { chrome } from './fixture-unread.ts';
 
 const timeout = 120_000;
 type Page = Pick<Browser, 'js' | 'wait' | 'send'>;
 
-/** 데몬 앞에 서서 순서 저장과 그 순서로 내려오는 상태만 흉내 낸다. 나머지는 임시 폴더의 진짜 데몬이 답한다. */
+/** 데몬 앞에 서서 순서 저장을 적고 잠시 붙잡는다. 저장과 상태는 모두 임시 폴더의 진짜 데몬이 답한다. */
 async function front(origin: string) {
-  const to = new URL(origin), streams = new Set<ServerResponse>(), puts: { type: string; ids: string[] }[] = [];
-  let order: string[] = [], refuse: { status: number; error: string } | null = null, gate: Promise<void> | null = null;
-  const emit = () => { for (const s of streams) s.write(`data: ${JSON.stringify({ type: 'project', id: 'order' })}\n\n`); };
-  const rank = (id: string) => (order.includes(id) ? order.indexOf(id) : order.length);
+  const to = new URL(origin), puts: { type: string; ids: string[]; status?: number }[] = [];
+  let gate: Promise<void> | null = null;
   const server = createServer(async (req, res) => {
     const headers = { ...req.headers, host: to.host, ...(req.headers.origin && { origin }) };
-    if (req.method === 'PUT' && req.url === '/api/projects/order') {
-      let body = '';
-      for await (const chunk of req) body += chunk;
-      puts.push({ type: req.headers['content-type']!, ...JSON.parse(body) });
-      await gate;
-      res.writeHead(refuse?.status ?? 200, { 'content-type': 'application/json' });
-      if (refuse) { res.end(JSON.stringify({ error: refuse.error })); return; }
-      order = puts.at(-1)!.ids;
-      res.end('{"ok":true}');
-      emit();
-      return;
-    }
-    req.pipe(request({ host: to.hostname, port: to.port, method: req.method, path: req.url, headers }, async (r) => {
-      if (req.url === '/api/events') { streams.add(res); res.on('close', () => { streams.delete(res); r.destroy(); }); }
-      if (req.url !== '/api/state' || r.statusCode !== 200) { res.writeHead(r.statusCode!, r.headers); r.pipe(res); return; }
-      let body = '';
-      for await (const chunk of r.setEncoding('utf8')) body += chunk;
-      const state = JSON.parse(body);
-      state.projects = state.projects.map((p: object, i: number) => [p, i]).sort(([a, i]: any, [b, j]: any) => rank(a.id) - rank(b.id) || i - j).map(([p]: any) => p);
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state));
-    }).on('error', () => res.destroy()));
+    const saving = req.method === 'PUT' && req.url === '/api/projects/order', chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks), put: (typeof puts)[number] | null = saving ? { type: req.headers['content-type']!, ...JSON.parse(String(body)) } : null;
+    if (put) { puts.push(put); await gate; }
+    const up = request({ host: to.hostname, port: to.port, method: req.method, path: req.url, headers }, (r) => {
+      if (put) put.status = r.statusCode;
+      res.writeHead(r.statusCode!, r.headers);
+      r.on('error', () => res.destroy()).pipe(res);
+    }).on('error', () => res.destroy());
+    res.on('close', () => up.destroy());
+    up.end(body);
   });
   await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
   return {
     origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, puts,
-    /** 다른 화면에서 순서를 바꾼 것처럼 한다. */
-    reorder: (ids: string[]) => { order = ids; emit(); },
-    emit, refuse: (r: typeof refuse) => { refuse = r; },
     hold: () => { let go!: () => void; gate = new Promise((ok) => { go = ok; }); return () => { gate = null; go(); }; },
     close: () => new Promise<void>((ok) => { server.close(() => ok()); server.closeAllConnections(); }),
   };
 }
 
-async function scene(t: TestContext, count: number, run: (s: { page: Browser; web: Awaited<ReturnType<typeof front>>; hub: any; ids: Record<string, string>; home: string }) => Promise<void>) {
+async function scene(t: TestContext, count: number, run: (s: { page: Browser; web: Awaited<ReturnType<typeof front>>; hub: Daemon; ids: Record<string, string>; home: string }) => Promise<void>) {
   const f = fixture(t), hub = await f.daemon('hub'), web = await front(hub.origin), ids: Record<string, string> = {};
   try {
     await hub.api('POST', '/setup', { done: true });
@@ -71,7 +56,7 @@ const enter = async (page: Browser) => { await page.click(ENTRY); await page.wai
 const save = (page: Browser) => page.button('.order-bar button', '저장');
 const closed = (page: Page) => page.wait(`!${el('.order-list')} && !!${el('.side .projects')}`, '편집 끝');
 const middle = (page: Page, selector: string) => page.js<{ x: number; y: number; h: number }>(`(() => { const r = ${el(selector)}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, h: r.height }; })()`);
-const key = async (page: Page, name: string) => { for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type, key: name, code: name, windowsVirtualKeyCode: ({ ArrowUp: 38, ArrowDown: 40, Home: 36, End: 35, Escape: 27, Enter: 13 } as Record<string, number>)[name], ...(name === 'Enter' && { text: '\r' }) }); };
+const key = async (page: Page, name: string) => { for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type, key: name, code: name, windowsVirtualKeyCode: ({ ArrowUp: 38, ArrowDown: 40, Home: 36, End: 35, Escape: 27, Enter: 13, Tab: 9 } as Record<string, number>)[name], ...(name === 'Enter' && { text: '\r' }) }); };
 const mouse = (page: Page, type: string, x: number, y: number) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
 const touch = (page: Page, type: string, x?: number, y?: number) => page.send('Input.dispatchTouchEvent', { type, touchPoints: x === undefined ? [] : [{ x, y }] });
 async function pull(page: Page, name: string, onto: string, drop = true) {
@@ -137,7 +122,7 @@ test('마우스로 끌어 바꾼 순서를 저장하면 다른 브라우저에�
       assert.equal(await page.js(cards), 'P4,P2,P3,P1', '닫힐 때 이미 새 순서다');
       assert.equal(await page.js(`document.activeElement === ${el(ENTRY)}`), true, '초점이 들어온 단추로 돌아간다');
       await shows(other, cards, 'P4,P2,P3,P1', '다른 브라우저');
-      assert.deepEqual(web.puts, [{ type: 'application/json', ids: ['P4', 'P2', 'P3', 'P1'].map((n) => ids[n]) }]);
+      assert.deepEqual(web.puts, [{ type: 'application/json', ids: ['P4', 'P2', 'P3', 'P1'].map((n) => ids[n]), status: 200 }]);
       assert.ok(![solo, stored].some((id) => web.puts[0].ids.includes(id)));
 
       await enter(page);
@@ -201,20 +186,41 @@ test('편집 중에 상태가 갱신되거나 목록이 바뀌거나 저장이 �
     await mouse(page, 'mouseReleased', at.x, (await middle(page, act('P2', 'grip'))).y - 30);
     await shows(page, rows, 'P4,P2,P1,P5');
 
-    web.reorder(['P5', 'P2', 'P1', 'P4'].map((n) => ids[n]));
+    await hub.api('PUT', '/projects/order', { ids: ['P5', 'P2', 'P1', 'P4'].map((n) => ids[n]) });
     await page.text('.order-bar', '다른 화면에서 순서를 바꿨습니다');
     assert.equal(await page.js(rows), 'P4,P2,P1,P5');
     await shot(page, 'desktop-notes');
 
-    web.refuse({ status: 409, error: '프로젝트 목록이 바뀌었습니다.' });
+    // 저장을 보낸 뒤 허브에 닿기 전에 다른 화면이 프로젝트를 만들었다.
+    const go = web.hold();
     await save(page);
-    await page.text('.order-bar [role=alert]', '저장하지 못했습니다. 프로젝트 목록이 바뀌었습니다. 고친 순서는 그대로');
-    assert.equal(await page.js(rows), 'P4,P2,P1,P5');
-    web.refuse(null);
+    await eventually(() => web.puts.length === 1, '저장 요청');
+    ids.P6 = (await hub.api('POST', '/projects', { name: 'P6' })).id;
+    go();
+    await page.text('.order-bar [role=alert]', '저장하지 못했습니다. 프로젝트 목록이 바뀌었습니다. 고친 순서는 그대로 있으니');
+    await shows(page, rows, 'P4,P2,P1,P5,P6');
+    await page.text('.order-bar', '새로 생겨 맨 아래에 둔 프로젝트: P5, P6');
+
+    // 끌던 프로젝트를 다른 화면이 지웠다.
+    const last = await pull(page, 'P6', 'P4', false);
+    await hub.api('DELETE', `/projects/${ids.P6}`);
+    await page.wait(`!${el('.order-bar')}.textContent.includes('P6')`, 'P6이 지워진 것을 앎');
+    await mouse(page, 'mouseReleased', last.x, last.y);
+    await shows(page, rows, 'P4,P2,P1,P5');
+    await page.text('.order-said', '손잡이를 끌거나');
+
+    await hub.stop();
+    await save(page);
+    await page.text('.order-bar [role=alert]', '저장하지 못했습니다. 데몬에 연결하지 못했습니다. 켜져 있는지 확인하세요. 고친 순서는');
+    await hub.start();
+    await page.wait(`!${el('.offline')}`, '다시 연결');
+    assert.equal(await page.js(rows), 'P4,P2,P1,P5', '허브가 다시 떠도 고친 순서가 남는다');
     await save(page);
     await closed(page);
     await shows(page, cards, 'P4,P2,P1,P5');
-    assert.deepEqual(web.puts.map((p) => p.ids), Array(2).fill(['P4', 'P2', 'P1', 'P5'].map((n) => ids[n])));
+    // 답 없이 끊긴 요청은 브라우저가 스스로 몇 번 더 보낸다. 통째로 바꾸는 저장이라 여러 번 닿아도 같다.
+    assert.deepEqual([...new Set(web.puts.map((p) => p.status))], [409, undefined, 200]);
+    assert.deepEqual(web.puts.at(-1)!.ids, ['P4', 'P2', 'P1', 'P5'].map((n) => ids[n]));
   });
 });
 
@@ -272,6 +278,107 @@ test('모바일에서 손가락으로 끌고, 긴 목록은 끝에서 저절로 
     await save(page);
     await closed(page);
     assert.deepEqual(web.puts.at(-1)!.ids, ['P30', 'P3', 'P2', ...Array.from({ length: 26 }, (_, i) => `P${i + 4}`), 'P1'].map((n) => ids[n]));
+  });
+});
+
+test('화면에서 만들고 보관하고 꺼내고 지워도 순서가 이어지고, 새로고침과 허브 재시작 뒤 다른 브라우저에도 같다', { timeout }, async (t) => {
+  const f = fixture(t), hub = await f.daemon('hub');
+  await hub.api('POST', '/setup', { done: true });
+  const talk = async (name: string) => (await hub.api('POST', '/chats', { character_id: (await hub.api('POST', '/characters', { name })).id })).id as string;
+  await talk('첫말'); const second = await talk('둘째말');
+  for (const name of ['옛일', '가', '나', '다']) await hub.api('POST', '/projects', { name });
+  const named = async (name: string) => (await hub.api('GET', '/state')).projects.find((p: any) => p.name === name).id as string;
+  await hub.api('PATCH', `/projects/${await named('옛일')}`, { archived: true });
+  await hub.api('POST', `/projects/${second}/messages`, { text: '안녕' }); // 대화는 마지막 말이 새것부터 나온다
+  const part = (at: string) => `[...(${at}?.querySelectorAll('a > div > b') ?? [])].map((b) => b.textContent).join()`;
+  const chats = part(`document.querySelectorAll('.side .scroll > ul.projects')[1]`), stored = part(el('.side .stored'));
+  const other = join(f.home, 'other');
+  mkdirSync(other);
+  // 프로필이 다른 브라우저 둘
+  await browser(f.home, hub.origin, (page) => browser(other, hub.origin, async (far) => {
+    const both = async (active: string, kept = '옛일') => {
+      for (const at of [page, far]) { await shows(at, cards, active); await shows(at, stored, kept, `보관함 ${kept}`); await shows(at, chats, '둘째말,첫말', '대화 목록'); }
+    };
+    const manage = async (name: string) => {
+      const id = await named(name);
+      await page.click(`.side a[href="/p/${id}"]`);
+      await page.wait(`!!${el(`.project[data-project="${id}"]`)}`, `${name} 열림`);
+      await page.button('.tabs button', '설정');
+    };
+    await page.open(); await far.open();
+    await both('가,나,다');
+    await enter(page);
+    await pull(page, '다', '가');
+    await shows(page, rows, '다,가,나');
+    await page.click(act('나', 'up'));
+    await shows(page, rows, '다,나,가');
+    await shows(far, cards, '가,나,다', '저장하기 전에는 그대로');
+    await save(page);
+    await closed(page);
+    await both('다,나,가');
+
+    await page.click('.side [aria-label="새 프로젝트"]');
+    await page.fill('dialog input[required]', '라');
+    await page.button('dialog button', '만들기');
+    await both('다,나,가,라');
+    await manage('나');
+    await page.button('.settings button', '보관하기');
+    await both('다,가,라', '옛일,나');
+    await enter(page);
+    await page.click(act('라', 'up'));
+    await save(page);
+    await closed(page);
+    await both('다,라,가', '옛일,나');
+
+    await page.open(); await far.open();
+    await both('다,라,가', '옛일,나');
+    await hub.stop(); await hub.start();
+    await both('다,라,가', '옛일,나');
+    await page.open(); await far.open();
+    await both('다,라,가', '옛일,나');
+
+    await manage('나'); // 보관함에서 연다
+    await page.button('.settings button', '보관 풀기');
+    await both('다,나,라,가');
+    await manage('라');
+    await page.button('.settings button', '프로젝트 지우기');
+    await page.button('.settings button', '대화와 기억까지 모두 지우기');
+    await both('다,나,가');
+  }));
+});
+
+test('키보드만으로 편집에 들어가 옮기고 저장하며, 단추마다 이름이 있고 초점이 보인다', { timeout }, async (t) => {
+  await scene(t, 3, async ({ page, web }) => {
+    await page.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 700, deviceScaleFactor: 1, mobile: true });
+    await page.open();
+    await shows(page, cards, 'P1,P2,P3');
+    const label = `(document.activeElement.getAttribute('aria-label') ?? document.activeElement.textContent)`;
+    const tab = async (until: string) => {
+      for (let i = 0; i < 30; i++) { await key(page, 'Tab'); if (await page.js(label) === until) return; }
+      assert.fail(`Tab으로 닿지 않음: ${until}`);
+    };
+    await tab('프로젝트 순서 편집');
+    assert.ok(await page.js(`document.activeElement.matches(':focus-visible') && getComputedStyle(document.activeElement).outlineStyle !== 'none'`), '초점 표시');
+    await key(page, 'Enter');
+    await page.wait(`document.activeElement.textContent === '순서 편집'`, '제목 초점');
+    const seen: string[] = [];
+    for (let i = 0; i < 9; i++) {
+      await key(page, 'Tab');
+      seen.push(await page.js(label));
+      assert.ok(await page.js(`getComputedStyle(document.activeElement).outlineStyle !== 'none'`), `초점 표시: ${seen.at(-1)}`);
+    }
+    const grip = (n: string) => `${n} 끌어서 옮기기, 위아래 화살표 키로도 옮김`;
+    assert.deepEqual(seen, ['취소', '저장', grip('P1'), 'P1 아래로', grip('P2'), 'P2 위로', 'P2 아래로', grip('P3'), 'P3 위로']);
+    await key(page, 'Enter');
+    await shows(page, rows, 'P1,P3,P2');
+    await page.wait(`${el('.order-said')}.textContent === 'P3: 3개 중 2번째' && ${el('.order-said')}.getAttribute('role') === 'status'`, '옮긴 자리를 읽어 줌');
+    await page.js(`${el('.order-bar .primary')}.focus()`);
+    await key(page, 'Enter');
+    await closed(page);
+    await shows(page, cards, 'P1,P3,P2');
+    await page.wait(`document.activeElement === ${el(ENTRY)}`, '초점이 돌아옴');
+    assert.equal(web.puts.length, 1);
   });
 });
 

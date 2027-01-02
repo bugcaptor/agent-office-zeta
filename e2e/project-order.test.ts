@@ -121,6 +121,25 @@ test('순서가 없던 DB는 만든 순서로 시작하고 작업 대기열은 �
   assert.deepEqual((await shown(hub)).active, [c, b, a, stored]);
 });
 
+test('프로젝트 순서를 바꿔도 작업은 대기열에서 정한 차례로 실행된다', { timeout }, async (t) => {
+  const fx = fixture(t), hub = await fx.daemon('hub'), host = (await hub.api('GET', '/state')).devices[0].id as string, ids: string[] = [], queues: number[][] = [];
+  for (const name of ['가', '나', '다']) { const path = join(fx.home, `dir${ids.length}`); mkdirSync(path); ids.push((await project(hub, host, path, name)).id); }
+  await hub.api('PUT', '/task-queue', { paused: true });
+  for (const id of ids) {
+    const made: number[] = [];
+    for (let i = 0; i < 3; i++) made.push((await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', instructions: 'Fixture job: after' })).id);
+    await hub.api('POST', `/tasks/${made[2]}/move`, { first: true });
+    queues.push([made[2], made[0], made[1]]);
+  }
+  await order(hub, [...ids].reverse());
+  await hub.stop(); await hub.start();
+  await hub.api('PUT', '/task-queue', { paused: false });
+  const ran = (id: string) => sql(hub, (db) => db.prepare('SELECT task_id, ended_at FROM runs WHERE project_id=? AND task_id IS NOT NULL ORDER BY started_at, rowid').all(id) as any[]);
+  await eventually(() => ids.every((id) => { const runs = ran(id); return runs.length === 3 && runs.every((r) => r.ended_at); }), '모든 작업이 끝남', 20_000);
+  assert.deepEqual(ids.map((id) => ran(id).map((r) => r.task_id)), queues);
+  assert.deepEqual((await shown(hub)).active, [...ids].reverse());
+});
+
 test('순서를 바꾸면 열려 있는 다른 브라우저의 목록도 바로 바뀐다', { timeout }, async (t) => {
   const f = fixture(t), hub = await f.daemon('hub');
   await hub.api('POST', '/setup', { done: true });

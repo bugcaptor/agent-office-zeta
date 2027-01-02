@@ -20,7 +20,7 @@ export function orderProjects(store: Store, ids: unknown): string[] {
     if (ids.some((x) => known.get(x)?.solo)) throw new HttpError(400, '캐릭터와의 대화는 프로젝트 순서에 넣을 수 없습니다');
     const active = all.filter((p) => !p.solo && !p.archived);
     // 다른 화면에서 만들거나 지우거나 보관한 사이에 보낸 순서다.
-    if (ids.length !== active.length || active.some((p) => !ids.includes(p.id))) throw new HttpError(409, '프로젝트 목록이 바뀌었습니다. 새로 불러온 뒤 다시 정렬하세요');
+    if (ids.length !== active.length || active.some((p) => !ids.includes(p.id))) throw new HttpError(409, '프로젝트 목록이 바뀌었습니다');
     let end = Math.max(-1, ...all.map((p) => p.position ?? -1));
     const places = all.filter((p) => !p.solo).map((p) => ({ ...p, position: p.position ?? ++end }));
     for (const p of places) if (p.archived && known.get(p.id)!.position === null) store.update('projects', { id: p.id }, { position: p.position });
