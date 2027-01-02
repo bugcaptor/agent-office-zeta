@@ -53,7 +53,8 @@ test('이슈가 아무리 많아도 총괄과 작업자의 프롬프트, 재개,
   // 번호, 시각, 경로처럼 프로젝트마다 다른 것을 지우면 두 프로젝트가 받은 것은 글자까지 같아야 한다.
   const same = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v)).replaceAll(full, 'PID').replaceAll(none, 'PID').replace(/가득|텅빔/g, 'NAME').replaceAll(join(f.home, 'full'), 'DIR').replaceAll(join(f.home, 'none'), 'DIR')
     .replace(/[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}/g, 'UUID').replace(/\b(run|dir|fld|folder)_[\da-f]+/g, '$1_ID').replace(/"folder_id":"[^"]+"/g, '"folder_id":"ID"').replace(/#[\dA-F]+\b/g, '#N').replace(/\d+/g, 'N');
-  const idle = (pid: string) => eventually(async () => (await op('session show', { project: pid })).state === 'idle' && !(await op('task list', { project: pid })).some((x: any) => ['queued', 'running'].includes(x.status)), '한가해질 때까지', 20_000);
+  // 대화와 작업은 한 응답에서 함께 본다. 따로 물으면 그사이 작업이 끝나 그 결과를 받은 총괄이 돌기 시작한 것을 한가하다고 잘못 본다.
+  const idle = (pid: string) => eventually(async () => { const s = await op('session show', { project: pid }); return s.state === 'idle' && !s.activeTasks.length; }, '한가해질 때까지', 20_000);
   const drive = async (pid: string) => {
     const from = prompts().length, steps: string[] = [];
     const step = async (name: string, run: () => Promise<unknown>) => { await run(); await idle(pid); while (steps.length < prompts().length - from) steps.push(name); };
@@ -76,7 +77,7 @@ test('이슈가 아무리 많아도 총괄과 작업자의 프롬프트, 재개,
   };
   const a = await drive(full), b = await drive(none);
   assert.deepEqual(a.steps, b.steps);
-  assert.deepEqual([...new Set(a.steps)], ['새 세션', '이어 가기', '위임', '작업 재개', '작업을 새 세션으로 재개', '요약', '요약 뒤', '모델을 바꿔 새로 열기', '새로 열기'], '모든 단계가 실행되었다');
+  assert.deepEqual(a.steps, ['새 세션', '이어 가기', '위임', '위임', '위임', '작업 재개', '작업 재개', '작업을 새 세션으로 재개', '작업을 새 세션으로 재개', '요약', '요약 뒤', '모델을 바꿔 새로 열기', '새로 열기'], '모든 단계가 빠짐없이 제 차례에 실행되었다');
   const text = (p: { args: string[]; input: string }) => p.args.join('\n') + '\n' + p.input;
   assert.ok(a.seen.some((p) => p.input.includes('The host will soon replace this conversation')) && a.seen.some((p) => p.input.includes('<earlier_work>')) && a.seen.some((p) => text(p).includes('<summary ')), '요약과 이어받기를 실제로 지났다');
   a.seen.forEach((p, i) => {
