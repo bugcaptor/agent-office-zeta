@@ -8,6 +8,7 @@ import { HealthNotice, troubles } from '/health.js';
 import { Login } from '/lan.js';
 import { Usage } from '/usage.js';
 import { useNotifications } from '/notifications.js';
+import { OrderBar, OrderList, useProjectOrder } from '/project-order.js';
 import { Settings } from '/settings.js';
 import { ProjectForm, Setup } from '/setup.js';
 import { News, readAll, useTitle, useUnread, useUnreadSync } from '/unread.js';
@@ -15,7 +16,7 @@ import { fitMobileViewport } from '/viewport.js';
 
 function App() {
   const [section, id, tab, sub] = useRoute(), [online, setOnline] = useState(true);
-  const { data: state, error, status } = useData('/state', (e) => e.type === 'project' || e.type === 'devices' || e.type === 'task');
+  const { data: state, error, status, reload } = useData('/state', (e) => e.type === 'project' || e.type === 'devices' || e.type === 'task');
   useBus((e) => { if (e.type === 'open') setOnline(true); if (e.type === 'closed') setOnline(false); });
   useNotifications(state?.projects);
   useUnreadSync(state);
@@ -24,7 +25,7 @@ function App() {
   if (!state) return html`<div class="splash">${error ?? '불러오는 중'}</div>`;
   if (section === 'setup' || !state.setup) return html`<${Setup} state=${state} kind=${section === 'setup' ? id : undefined} step=${tab} /><${Toasts} />`;
   return html`<div class=${'app ' + (section ? 'in' : 'home')}>
-    <${Machines} state=${state} /><${Sidebar} state=${state} section=${section} current=${id} />
+    <${Machines} state=${state} /><${Sidebar} state=${state} section=${section} current=${id} reload=${reload} />
     ${section === 'devices' ? html`<${Devices} state=${state} />` : section === 'usage' ? html`<${Usage} state=${state} />` : section === 'settings' ? html`<${Settings} state=${state} />`
       : section === 'characters' ? html`<${Characters} state=${state} id=${id} />`
       : section === 'p' && id ? html`<${ProjectView} key=${id} pid=${id} tab=${tab} sub=${sub} state=${state} />`
@@ -42,9 +43,10 @@ function ProjectCounts({ running, queued }) {
   </span>`;
 }
 
-function Sidebar({ state, section, current }) {
+function Sidebar({ state, section, current, reload }) {
   const [creating, create] = useState(false), [starting, start] = useState(false), open = state.projects.filter((p) => !p.archived), stored = state.projects.filter((p) => p.archived);
   const shown = open.filter((p) => !p.solo), chats = open.filter((p) => p.solo).sort((a, b) => (b.last?.at ?? 0) - (a.last?.at ?? 0));
+  const order = useProjectOrder(shown, reload);
   const unread = useUnread() ?? {}, fresh = Object.keys(unread), storedNews = stored.filter((p) => unread[p.id]).length;
   const down = state.devices.filter((d) => !d.online).length, ill = new Set(troubles(state).map((x) => x.device)).size;
   const card = (p) => {
@@ -56,7 +58,7 @@ function Sidebar({ state, section, current }) {
       <span class="card-side">${news && html`<${News} of=${news} />`}${hasTasks ? html`<${ProjectCounts} running=${p.runningTasks} queued=${p.queuedTasks} />` : p.busy && html`<i class="dot running" aria-hidden="true" />`}</span>
     <//></li>`;
   };
-  return html`<nav class="side" aria-label="프로젝트와 대화"><div class="scroll"><header><h2>프로젝트</h2>${fresh.length > 0 && html`<${Confirm} label="모두 읽음" again="모두 읽음으로 둘까요?" onConfirm=${() => readAll(fresh)} />`}<button class="ghost" aria-label="새 프로젝트" title="새 프로젝트" onClick=${() => create(true)}><${Icon} name="plus" /></button></header><ul class="projects">${shown.map(card)}</ul>${shown.length === 0 && html`<div class="pad"><button class="primary" onClick=${() => create(true)}>새 프로젝트</button></div>`}
+  return html`<nav class=${'side' + (order.edit ? ' ordering' : '')} aria-label="프로젝트와 대화">${order.edit && html`<${OrderBar} ...${order} />`}<div class="scroll">${order.edit ? html`<${OrderList} state=${state} projects=${shown} ...${order} />` : html`<header><h2>프로젝트</h2>${fresh.length > 0 && html`<${Confirm} label="모두 읽음" again="모두 읽음으로 둘까요?" onConfirm=${() => readAll(fresh)} />`}${shown.length > 1 && html`<button ref=${order.entry} class="ghost order-entry" aria-label="프로젝트 순서 편집" title="순서 편집" onClick=${order.start}><${Icon} name="order" /></button>`}<button class="ghost" aria-label="새 프로젝트" title="새 프로젝트" onClick=${() => create(true)}><${Icon} name="plus" /></button></header><ul class="projects">${shown.map(card)}</ul>${shown.length === 0 && html`<div class="pad"><button class="primary" onClick=${() => create(true)}>새 프로젝트</button></div>`}`}
       <header><h2>대화</h2><button class="ghost" aria-label="새 대화" title="캐릭터와 새 대화" onClick=${() => start(true)}><${Icon} name="plus" /></button></header>
       ${chats.length ? html`<ul class="projects">${chats.map(card)}</ul>` : html`<p class="hint">캐릭터를 골라 프로젝트 없이 이야기합니다.</p>`}
       ${stored.length > 0 && html`<details class="stored"><summary>보관함 ${stored.length}${storedNews > 0 && html` <b class="stored-news">새 소식 ${storedNews}</b>`}</summary><ul class="projects">${stored.map(card)}</ul></details>`}</div>
