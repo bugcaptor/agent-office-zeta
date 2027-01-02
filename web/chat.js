@@ -10,6 +10,7 @@ import { UnreadBar, UnreadDivider, useChatUnread } from '/chat-unread.js';
 import { useChatWindow } from '/chat-window.js';
 import { dailyCostText, localDay } from '/daily-cost.js';
 import { DictationButton, DictationPanel, useDictation } from '/dictation-ui.js';
+import { AttachButton, Attachments, addFiles, attachments, detach, FileList, holdReason, LinkedFiles, splitFiles, useAttachments, useFileDrop, withFiles } from '/file-upload.js';
 import { MediaScope } from '/media.js';
 import { MAX_MEDIA, MEDIA_ACCEPT } from '/media-source.js';
 import { TaskCheckout } from '/task-checkout.js';
@@ -25,15 +26,18 @@ const memoRows = (render, same) => class extends Component {
   render(props) { return render(props); }
 };
 const Message = memoRows(({ m, lead, worker, pid }) => {
-  if (m.role === 'user') return html`<article class="msg user" data-message-id=${m.id}><div class="bubble"><${Markdown} text=${m.body} plain /></div>
+  if (m.role === 'user') {
+    const { text, files } = splitFiles(m.body, pid);
+    return html`<article class="msg user" data-message-id=${m.id}><div class="bubble">${text && html`<${Markdown} text=${text} plain />`}<${FileList} files=${files} /></div>
     <footer>${m.state === 0 ? '전달 대기 중' : m.state === 2 ? '답을 받지 못함' : when(m.created_at)}</footer></article>`;
-  if (m.role === 'assistant') return html`<article class="msg" data-message-id=${m.id} data-counted=${m.body.trim() ? '' : undefined}><${Portrait} who=${lead} size="small" /><div class="said">${m.body && html`<${Markdown} text=${m.body} />`}
+  }
+  if (m.role === 'assistant') return html`<article class="msg" data-message-id=${m.id} data-counted=${m.body.trim() ? '' : undefined}><${Portrait} who=${lead} size="small" /><div class="said">${m.body && html`<${Markdown} text=${m.body} /><${LinkedFiles} text=${m.body} pid=${pid} />`}
     ${m.meta.actions?.length > 0 && html`<ul class="did">${m.meta.actions.map((a) => html`<li>${did(a)}</li>`)}</ul>`}<footer>${when(m.created_at)}</footer></div></article>`;
   if (m.role === 'notice') return html`<article class="notice" data-message-id=${m.id} data-counted=${m.meta.quiet ? undefined : ''}><${Markdown} text=${m.body} />${m.meta.retry && html`<button onClick=${() => attempt(() => api('POST', `/projects/${pid}/retry`))}>다시 시도</button>`}</article>`;
   if (m.meta.kind === 'task') {
     const [head, ...rest] = m.body.split('\n'), title = /"(.*)" \(/.exec(head)?.[1] ?? '';
     return html`<details class="event" data-message-id=${m.id} data-result=${m.meta.result ? `${m.meta.taskId}:${m.meta.result}` : undefined}><summary>${worker && html`<${Portrait} who=${worker} size="tiny" />`}<i class=${'dot ' + (m.meta.status === 'success' ? 'done' : STATUS[m.meta.status] ? m.meta.status : 'blocked')} />${worker ? `${worker.name}, ` : ''}작업 ${taskNumber(m.meta.taskId)} ${STATUS[m.meta.status] ?? OUTCOME[m.meta.status] ?? '확인 필요'}${title && `: ${title}`}</summary>
-      <${Markdown} text=${hostText(rest.join('\n'))} /><${Link} to=${`/p/${pid}/tasks/${m.meta.taskId}`}>작업 기록 보기<//></details>`;
+      <${Markdown} text=${hostText(rest.join('\n'))} /><${LinkedFiles} text=${rest.join('\n')} pid=${pid} /><${Link} to=${`/p/${pid}/tasks/${m.meta.taskId}`}>작업 기록 보기<//></details>`;
   }
   return html`<details class="event" data-message-id=${m.id}><summary>${m.meta.kind === 'message' ? `온 메시지: ${hostText(m.meta.from)}` : m.meta.kind === 'error' ? '명령을 처리하지 못해 다시 알림' : '찾아본 내용'}</summary>
     ${m.meta.kind === 'message' ? html`<${Markdown} text=${hostText(m.body)} plain />` : html`<pre>${hostText(m.body)}</pre>`}</details>`;
@@ -125,7 +129,8 @@ export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {
   const messages = history.shown, locale = document.documentElement.lang || navigator.language;
   const divide = useMemo(() => chatDivider(locale), [locale]);
   const liveDivider = talking && !history.newer && divide(messages.at(-1)?.created_at, run.startedAt);
-  return html`<main class="chat">
+  const area = useRef(null), over = useFileDrop(area, (files) => addFiles(pid, files));
+  return html`<main class="chat" ref=${area}>
     <header class="top"><${ListButton} except=${pid} />
       <button class="face" title=${project.solo ? '캐릭터' : '총괄 캐릭터'} aria-label=${project.solo ? '캐릭터 보기' : '총괄 캐릭터 고르기'} onClick=${() => go(!project.solo ? `/p/${pid}/character` : lead ? `/characters/${lead.id}` : '/characters')}><${Portrait} who=${lead} /></button><div class="who"><h1>${project.name}</h1><small>${[project.solo ? '' : lead?.name, lead?.role].filter(Boolean).join(', ') || LABEL[project.backend]}</small></div>
       <${Gauge} status=${status} project=${project} /><button class="ghost only-medium" aria-label=${[project.solo ? '기억과 설정' : '작업과 설정', results.length && resultLabel(results)].filter(Boolean).join(', ')} onClick=${onPanel}><${Icon} name="panel" />${results.length > 0 && html`<${NewResults} tasks=${results} />`}</button></header>
@@ -146,12 +151,15 @@ export function Chat({ pid, view, state, historyRequest, refresh, onPanel }) {
       <//>
     </div>
     <${Composer} pid=${pid} running=${talking} offline=${status.waitingForDevice} project=${project} execution=${status.orchestrator} onSent=${unread.clear} />
+    ${over && html`<div class="drop-hint" aria-hidden="true"><p>여기에 놓으면 메시지에 첨부합니다</p></div>`}
   </main>`;
 }
 
 function Composer({ pid, running, offline, project, execution, onSent }) {
   const key = `draft:${pid}`, box = useRef(null), picker = useRef(null), composing = useRef(false);
   const [text, set] = useState(''), [busy, setBusy] = useState(false), dictation = useDictation(box);
+  const files = useAttachments(pid), hold = holdReason(files), shown = useRef(pid);
+  shown.current = pid;
   // 화면에 나온 입력창은 이미 초안을 담고 있어야 바로 넣은 글이 초안을 덮지 않는다.
   useLayoutEffect(() => { set(localStorage.getItem(key) ?? ''); }, [pid]);
   const resize = () => {
@@ -174,9 +182,15 @@ function Composer({ pid, running, offline, project, execution, onSent }) {
   const usingMouse = () => matchMedia('(pointer: fine)').matches;
   const change = (v) => { set(v); try { v ? localStorage.setItem(key, v) : localStorage.removeItem(key); } catch { /* 저장 공간이 없어도 보낼 수는 있다 */ } };
   const send = async () => {
-    if (!text.trim() || busy || composing.current || dictation.active) return;
+    const files = attachments(pid), hold = holdReason(files);
+    if ((!text.trim() && !files.length) || busy || composing.current || dictation.active) return;
+    if (hold) { toast(hold, true); return; }
     setBusy(true);
-    if (await attempt(() => api('POST', `/projects/${pid}/messages`, { text }))) { change(''); onSent(); }
+    if (await attempt(() => api('POST', `/projects/${pid}/messages`, { text: withFiles(text, files) }))) {
+      detach(pid, files.map((x) => x.id));
+      // 보내는 사이 다른 프로젝트로 옮겼으면 그쪽의 초안을 건드리지 않는다.
+      if (shown.current === pid) { change(''); onSent(); } else localStorage.removeItem(key);
+    }
     setBusy(false); if (usingMouse()) box.current?.focus();
   };
   const sendFile = async (e) => {
@@ -192,12 +206,14 @@ function Composer({ pid, running, offline, project, execution, onSent }) {
     ${offline && html`<p class="dim">대화를 맡은 기기가 꺼져 있습니다. 보낸 말은 다시 연결되면 전달됩니다.</p>`}
     <${ChatModel} project=${project} execution=${execution} />
     <${DictationPanel} of=${dictation} disabled=${busy} />
+    <${Attachments} pid=${pid} items=${files} locked=${busy} onEmpty=${() => box.current.focus({ preventScroll: true })} />
     <div class="inputbox"><textarea ref=${box} rows="1" aria-label="메시지" placeholder="메시지 입력" value=${text} onInput=${(e) => change(e.target.value)}
       onCompositionStart=${() => { composing.current = true; }} onCompositionEnd=${() => { composing.current = false; }}
       onKeyDown=${(e) => { if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.isComposing && e.keyCode !== 229 && usingMouse()) { e.preventDefault(); send(); } }} />
       <${DictationButton} of=${dictation} disabled=${busy} />
       <button type="button" class="ghost" title="미디어 보내기" aria-label="미디어 보내기" disabled=${busy} onClick=${() => picker.current.click()}><${Icon} name="plus" /></button>
       <input type="file" hidden ref=${picker} accept=${MEDIA_ACCEPT} onChange=${sendFile} />
+      <${AttachButton} pid=${pid} />
       ${running && html`<button type="button" class="ghost" aria-label="답변 멈추기" onClick=${() => attempt(() => api('POST', `/projects/${pid}/stop`))}><${Icon} name="stop" /></button>`}
-      <button class="primary round" aria-label="보내기" title=${dictation.active ? '받아쓰기를 마친 뒤 보낼 수 있습니다' : undefined} disabled=${!text.trim() || busy || dictation.active}><${Icon} name="send" /></button></div></form>`;
+      <button class="primary round" aria-label="보내기" title=${dictation.active ? '받아쓰기를 마친 뒤 보낼 수 있습니다' : hold || undefined} disabled=${(!text.trim() && !files.length) || !!hold || busy || dictation.active}><${Icon} name="send" /></button></div></form>`;
 }

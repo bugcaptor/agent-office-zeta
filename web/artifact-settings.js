@@ -29,7 +29,7 @@ export function ArtifactSettings({ state }) {
   };
   const host = state.devices.find((d) => d.self)?.name;
   return html`<form class="stack artifact-settings" onSubmit=${save}>
-    <p class="dim">작업자와 총괄이 만든 시안을 이 허브${host ? `(${host})` : ''}에 모아 둡니다. 대화에서 직접 보낸 파일에는 적용하지 않습니다.</p>
+    <p class="dim">작업자와 총괄이 만든 시안과 대화에 첨부한 파일을 이 허브${host ? `(${host})` : ''}에 모아 둡니다. 대화의 + 단추로 바로 보낸 미디어에는 적용하지 않습니다.</p>
     <div><div class="row"><span>사용량</span><b>${artifactSize(data.usedBytes)} / ${artifactSize(data.maxBytes)}</b></div><${Bar} value=${percent} tone=${percent >= 90 ? 'bad' : percent >= 75 ? 'warn' : ''} /></div>
     <${Field} label="저장 위치" hint="허브 컴퓨터에 이미 있는 폴더를 절대 경로로 적습니다. 별도 드라이브도 됩니다. 비우면 데이터 폴더에 둡니다. 위치를 바꾸면 새 시안부터 그곳에 두고, 먼저 만든 시안은 제자리에 남습니다."><input autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="기본 위치 (데이터 폴더)" ...${bind('root')} /><//>
     <div class="two"><${Field} label="전체 한도 (GB)" hint="1GB는 10억 바이트입니다."><input type="number" required min="0.001" step="any" inputmode="decimal" ...${bind('max')} /><//>

@@ -3,6 +3,7 @@ import { ArtifactDetail, ArtifactsTab } from '/artifacts.js';
 import { LeadTab } from '/character.js';
 import { DictationButton, DictationPanel, useDictation } from '/dictation-ui.js';
 import { brainName, ProjectFallback, SwitchCard, SwitchLog } from '/fallback.js';
+import { LinkedFiles } from '/file-upload.js';
 import { MediaScope } from '/media.js';
 import { Pane } from '/pane.js';
 import { TaskCheckout } from '/task-checkout.js';
@@ -132,9 +133,9 @@ function TaskView({ pid, id, state, tasks }) {
     ${t.hold && html`<${HoldNote} task=${t} />`}
     ${t.worktree && html`<${TaskWorktree} id=${id} worktree=${t.worktree} reload=${reload} />`}
     <${MediaScope} pid=${pid} className="stack" detail=${ArtifactDetail}>
-      <ol class="log">${log.map((l) => html`<li key=${l.id} data-row=${l.id} data-long data-result=${l === last ? result : undefined} class=${l.kind}>${l.kind === 'text' || l.kind === 'user' ? html`<${Markdown} text=${l.body} plain=${l.kind === 'user'} />` : l.kind === 'switch' ? html`<${SwitchLog} body=${l.body} />` : l.kind === 'execution' ? html`<${ExecutionLog} body=${l.body} />` : l.kind === 'queue-event' ? html`<${QueueLog} body=${l.body} />` : l.kind === 'tool' ? html`<code>${actionText(l.body)}</code>` : html`<p>${l.kind === 'host' ? hostText(l.body) : l.body}</p>`}</li>`)}
+      <ol class="log">${log.map((l) => html`<li key=${l.id} data-row=${l.id} data-long data-result=${l === last ? result : undefined} class=${l.kind}>${l.kind === 'text' || l.kind === 'user' ? html`<${Markdown} text=${l.body} plain=${l.kind === 'user'} /><${LinkedFiles} text=${l.body} pid=${pid} />` : l.kind === 'switch' ? html`<${SwitchLog} body=${l.body} />` : l.kind === 'execution' ? html`<${ExecutionLog} body=${l.body} />` : l.kind === 'queue-event' ? html`<${QueueLog} body=${l.body} />` : l.kind === 'tool' ? html`<code>${actionText(l.body)}</code>` : html`<p>${l.kind === 'host' ? hostText(l.body) : l.body}</p>`}</li>`)}
         ${t.status === 'running' && html`<li class="waiting">일하고 있습니다</li>`}</ol>
-      ${!active && t.result && !log.some((l) => l.kind === 'text' && l.body.trim() === t.result.trim()) && html`<details data-row="result"><summary>작업 결과</summary><${Markdown} text=${t.result} /></details>`}
+      ${!active && t.result && !log.some((l) => l.kind === 'text' && l.body.trim() === t.result.trim()) && html`<details data-row="result"><summary>작업 결과</summary><${Markdown} text=${t.result} /><${LinkedFiles} text=${t.result} pid=${pid} /></details>`}
     <//>
     <form class="stack" data-row="reply" onSubmit=${send}><textarea ref=${box} rows="3" aria-label="이 작업에 이어서 지시" placeholder="이 작업에 이어서 지시" value=${text} onInput=${(e) => set(e.target.value)} />
       <${DictationPanel} of=${dictation} disabled=${busy} />
