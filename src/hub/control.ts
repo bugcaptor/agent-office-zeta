@@ -285,7 +285,8 @@ export class Control {
   }
   async taskResult(tid: number, wait: unknown, timeout: unknown): Promise<unknown> {
     // 승인한 통합은 저절로 끝나므로 그것까지 기다린다. 승인을 기다리는 작업은 부른 쪽이 할 일이라 돌려준다.
-    const moving = (t: Task): boolean => t.status === 'queued' || t.status === 'running' || advancing(this.p.engine.goals.phase(t));
+    // 손대야 풀리는 Worktree 대기도 마찬가지다.
+    const moving = (t: Task): boolean => (t.status === 'queued' && this.p.engine.worktrees.view(t.id)?.setup?.state !== 'attention') || t.status === 'running' || advancing(this.p.engine.goals.phase(t));
     const done = !wait || await this.wait(() => !moving(this.task(tid)), timeout), t = this.task(tid), run = this.taskRun(tid);
     const lastExecution = lastTaskExecution(run);
     return { ...this.taskView(t, run), ...this.taskPermissions(run), lastExecution, executionEdit: this.p.engine.taskExecution.view(t), done: done && !moving(t), ok: t.status === 'done', result: t.result, error: run?.error ?? undefined, switches: this.switches(tid), usage: this.taskUsage(tid) };
@@ -616,7 +617,7 @@ export const OPS: Record<string, Op> = {
     before: { doc: '이 대기 작업 번호 앞으로', type: 'number' }, after: { doc: '이 대기 작업 번호 뒤로', type: 'number' },
   }, run: (c, a, by) => c.p.engine.moveTask(by.kind === 'project' ? by.project.id : undefined, a.task, a, actor(by)) },
 
-  'task run': { doc: '사용량 회복을 기다리는 작업을 예상과 관계없이 한 번 지금 시작한다. 공급자의 한도를 다 썼으면 시작하지 않는다', args: { task: taskArg }, run: async (c, a) => { await c.p.engine.runTask(c.task(a.task)); return c.taskView(c.task(a.task)); } },
+  'task run': { doc: '기다리는 작업을 지금 시작한다. Worktree를 만들지 못한 작업은 다시 만들고, 사용량 회복을 기다리는 작업은 예상과 관계없이 한 번 시작한다. 공급자의 한도를 다 썼으면 시작하지 않는다', args: { task: taskArg }, run: async (c, a, by) => { await c.p.engine.runTask(c.task(a.task), undefined, hopsOf(by), actor(by)); return c.taskView(c.task(a.task)); } },
 
   'task models': { doc: '대기 작업을 실행할 기기의 모델과 지원하는 effort를 확인한다', args: { task: taskArg, backend: { doc: BACKENDS } }, run: (c, a) => c.p.engine.taskExecution.options(c.task(a.task).id, a.backend) },
   'task configure': { doc: '대기 작업 하나의 AI, 모델, effort나 선행 작업을 바꾼다. 준 값만 바꾼다', args: {

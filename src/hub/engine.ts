@@ -416,7 +416,12 @@ export class Engine {
       // 연결이 막 끊겼다면 기기가 받았을 수도 있다. 다시 붙으면 replay가 가려 준다.
       if (this.devices.online(deviceId)) {
         if (e.status === 504 || e.status === 503) this.devices.replay(deviceId, runId, this.live.get(runId)?.seq ?? 0);
-        else this.onEvent(runId, (this.live.get(runId)?.seq ?? 0) + 1, { t: 'end', ok: false, text: '', error: errorText(e), ...(e.status === 403 ? { blocked: true } : {}) });
+        else {
+          const seq = (this.live.get(runId)?.seq ?? 0) + 1, error = errorText(e), refused = !!spec.worktree && /worktree/i.test(error);
+          // 기기가 Worktree 때문에 받지 않은 배정도 만들지 못한 것이다.
+          if (refused) this.onEvent(runId, seq, { t: 'worktree', worktree: { key: spec.worktree!.key, repo: spec.worktree!.repo, status: 'error', reason: error, unopened: 'permanent' } });
+          this.onEvent(runId, seq + Number(refused), { t: 'end', ok: false, text: '', error, ...(e.status === 403 ? { blocked: true } : {}) });
+        }
       }
     });
   }
@@ -910,7 +915,7 @@ export class Engine {
     this.store.tx(() => {
       const now = this.store.task(t.id)!, run = this.goals.lastRun(t.id), active = now.status === 'queued' || now.status === 'running';
       if (now.status === 'running' && run?.meta.stopRequested) throw new HttpError(409, '중단하는 중입니다. 멈춘 뒤에 이어서 지시하세요');
-      if (!active) this.requeue(now);
+      if (!active) this.requeue(now); else this.worktrees.retrySetup(now);
       this.appendTask(now, 'user', text, { ...START, hops });
       this.goals.audit(t.id, actor, active ? '추가 지시' : '이어서 지시', run?.id);
     });
@@ -1035,10 +1040,18 @@ export class Engine {
     return moved;
   }
 
-  /** 사용량이 회복되기를 기다리는 작업을 예상과 관계없이 지금 시작한다. */
-  async runTask(t: Task, revision?: unknown): Promise<void> {
+  /** 기다리는 작업을 지금 시작한다. Worktree를 만들지 못한 작업은 다시 만들고, 사용량이 회복되기를 기다리는 작업은 예상과 관계없이 시작한다. */
+  async runTask(t: Task, revision?: unknown, hops = 0, actor: Actor = 'browser'): Promise<void> {
     if (revision !== undefined && revision !== (this.store.taskConfig(t.id)?.id ?? 0)) throw new HttpError(409, '실행 설정이 바뀌었습니다. 새 대기 사유를 확인하세요');
-    await this.quota.allow(t);
+    const again = this.store.tx(() => {
+      if (!this.worktrees.retrySetup(this.store.task(t.id)!)) return false;
+      this.checkHops(hops, actor);
+      const old = this.taskChain(t.id) ?? START;
+      this.setTaskChain(t.id, { ...old, hops: Math.max(old.hops, hops) }); // 총괄이 같은 실패를 끝없이 되풀이하지 않게 한다
+      this.goals.audit(t.id, actor, 'Worktree 다시 만들기');
+      return true;
+    });
+    if (!again) await this.quota.allow(t);
     this.pump(t.project_id);
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
   }
@@ -1145,7 +1158,8 @@ export class Engine {
   }
   /** 총괄에게 보이는 작업의 상태. 통합만 남은 것을 막힌 것으로 읽지 않게 한다. */
   private taskState(t: Pick<Task, 'id' | 'status'>): string {
-    const phase = this.goals.phase(t);
+    const phase = this.goals.phase(t), setup = t.status === 'queued' ? this.worktrees.view(t.id)?.setup?.state : undefined;
+    if (setup) return setup === 'attention' ? 'queued, its worktree cannot be created until someone acts' : 'queued, creating its worktree is retried by itself';
     return phase === 'approval' ? 'ready to integrate' : phase === 'queued' ? 'integration approved, runs by itself' : phase === 'integrating' ? 'integrating' : phase === 'attention' ? 'integration failed, needs a decision' : t.status;
   }
   /** CLI 문제로 세워 둔 작업을 다시 본다. 점검 결과가 바뀔 때와 주기적으로 부른다. */
@@ -1204,6 +1218,7 @@ export class Engine {
     const checking = new Set<string>(), earlier = new Map<string, WorktreePlan[]>(), stuck = new Map<number, string>(), ready = new Set<number>();
     for (const { id: tid } of this.taskQueue.list(pid)) {
       const queued = this.store.task(tid);
+      this.worktrees.mark(tid, false);
       if (queued?.status !== 'queued' || !queued.next_prompt) continue;
       if (this.taskGate(queued)) {
         // 끝났는데 성공하지 못한 선행 작업은 누군가 정하기 전에는 풀리지 않는다.
@@ -1233,7 +1248,7 @@ export class Engine {
       const isolation = request?.requested || request?.spec || this.worktrees.enabled(pid) ? this.worktrees.plan(queued, device) : undefined;
       // Keep explicit isolation policy/probe gates ahead of quota and transfer decisions.
       if (isolation?.waiting) {
-        if (isolation.checking) checking.add(lane); else if (isolation.stuck) stuck.set(tid, isolation.waiting);
+        if (isolation.checking) checking.add(lane); else if (isolation.stuck) { stuck.set(tid, isolation.waiting); this.worktrees.mark(tid, true); }
         this.quota.lapse(tid);
         this.worktrees.noteWait(queued, isolation.waiting);
         this.noteWait(queued, isolation.waiting);
@@ -1317,7 +1332,19 @@ export class Engine {
     queueMicrotask(() => this.tick(pid));
   }
 
+  /** 기기가 Worktree를 열지 못해 작업자가 시작하지 않았다. 배정하지 않은 것처럼 되돌려 대기시킨다. 지시와 받은 메시지, 세션은 그대로 다음 배정에 쓴다. */
+  private returnUnopened(t: Task, run: RunRow, why: { reason: string; transient: boolean }): (() => void) | undefined {
+    const { attention, text } = this.worktrees.setupFailed(run, why), chain: Chain = run.meta.chain ?? START, added = this.taskChain(t.id);
+    this.store.update('runs', { id: run.id }, { meta: { ...run.meta, unopened: true } });
+    this.setTaskChain(t.id, added ? { depth: Math.max(chain.depth, added.depth), hops: Math.max(chain.hops, added.hops), person: false } : chain);
+    this.store.update('tasks', { id: t.id }, { status: 'queued', next_prompt: [run.meta.given, t.next_prompt].filter(Boolean).join('\n\n'), updated_at: Date.now() });
+    this.goals.audit(t.id, 'scheduler', text, run.id);
+    // 총괄에게는 pump가 풀리지 않는 대기로 알린다.
+    return attention ? () => this.emit(taskNotice(t, { outcome: 'review' }, run.id)!) : undefined;
+  }
   private finishTask(t: Task, run: RunRow, live: Live, e: Extract<RunEvent, { t: 'end' }>): (() => void) | undefined {
+    const unopened = run.meta.stopRequested ? undefined : this.worktrees.unopened(run, e);
+    if (unopened) return this.returnUnopened(t, run, unopened);
     const streamed = live.text.trim();
     this.flushTaskText(t.id, live);
     if (e.error) this.logTask(t.id, 'error', e.error);
@@ -1344,9 +1371,6 @@ export class Engine {
     else if (claim) goal = { ...goal, outcome: claim, reason: { success: undefined, partial: '작업자가 부분 완료를 보고했습니다', failed: '작업자가 실패를 보고했습니다', review: '작업자가 확인을 요청했습니다' }[claim as Exclude<typeof claim, 'stopped'>] };
     else goal.reason = host ? '데몬 명령의 결과를 기다립니다' : '작업자가 결과를 분명히 보고하지 않았습니다';
 
-    const opened = run.meta.worktree && this.worktrees.record(t.id)?.result;
-    if (goal.outcome === 'failed' && opened && opened.status === 'error' && !opened.path)
-      goal.reason = `Worktree를 만들지 못해 실행하지 않았습니다. 원본에서 대신 실행하지 않습니다: ${e.error ?? opened.reason}. 원인을 해결한 뒤 이어서 지시하면 다시 만듭니다`;
     const isolated = run.meta.worktree ? this.worktrees.finish(t.id, run, runOk, stopped, runOk ? undefined : goal.reason) : null;
     // 고칠 것이 없던 작업은 커밋이 없어도 끝난 것이다. 통합할 것도 없다.
     if (isolated && isolated !== 'empty' && goal.outcome === 'success') goal = isolated === 'ready' ? { ...goal, outcome: 'integration', reason: '작업을 마쳤습니다. 총괄이 변경을 확인하고 통합합니다' } : { ...goal, outcome: 'review', reason: this.worktrees.view(t.id)?.reason ?? 'Worktree에서 커밋을 확인하지 못했습니다' };

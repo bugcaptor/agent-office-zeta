@@ -22,7 +22,7 @@ export class TaskExecution {
   private devices: Devices;
   constructor(store: Store, devices: Devices) { this.store = store; this.devices = devices; }
 
-  private last(id: number): RunRow | null { return this.store.one('SELECT * FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1', id); }
+  private last(id: number): RunRow | null { return this.store.lastRun(id); }
   private revision(id: number): number { return this.store.taskConfig(id)?.id ?? 0; }
   private registered(t: Task, d: DeviceView, b: BackendId): boolean {
     const folder = d.folders.find((f) => f.id === t.folder_id);

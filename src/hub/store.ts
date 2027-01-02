@@ -184,6 +184,8 @@ export class Store {
   taskConfig(id: number): { id: number; body: string } | null {
     return this.one(`SELECT id,body FROM task_log WHERE task_id=? AND kind='execution' ORDER BY id DESC LIMIT 1`, id);
   }
+  /** 작업의 마지막 실행. Worktree를 만들지 못해 작업자를 시작하지 않은 배정은 실행으로 치지 않는다. */
+  lastRun(taskId: number): RunRow | null { return this.one(`SELECT * FROM runs WHERE task_id=? AND json_extract(meta,'$.unopened') IS NULL ORDER BY rowid DESC LIMIT 1`, taskId); }
   runRow(id: string): RunRow | null { return this.one('SELECT * FROM runs WHERE id=?', id); }
 
   addMessage(m: { project_id: string; role: Role; body: string; meta?: unknown; state?: number }): number {

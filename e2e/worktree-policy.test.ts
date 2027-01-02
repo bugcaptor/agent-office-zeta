@@ -245,7 +245,7 @@ test('구버전 기기의 쓰기와 읽기 작업, 읽기를 강제하지 못하
   assert.ok(b.starts.every((x) => x.worktree || x.readOnly), '원본에서 쓸 수 있는 실행은 하나도 보내지 않았다');
 });
 
-test('범위를 적지 않은 Worktree는 같은 저장소에서 차례로, 겹치지 않는 범위는 함께 돌며, 만들지 못하면 원본으로 바꾸지 않고 까닭을 남긴다', { timeout }, async (t) => {
+test('범위를 적지 않은 Worktree는 같은 저장소에서 차례로, 겹치지 않는 범위는 함께 돌며, 만들지 못하면 원본으로 바꾸지 않고 까닭을 보이며 기다린다', { timeout }, async (t) => {
   const b = await bench(t, { isolation: 1 }), one = await b.add('one', { paths: ['src'] }), two = await b.add('two', { paths: ['docs'] }), blind = await b.add('blind'), three = await b.add('three', { paths: ['test'] });
   const first = await b.begun(one), second = await b.begun(two);
   assert.ok(first.worktree.key !== second.worktree.key);
@@ -261,8 +261,9 @@ test('범위를 적지 않은 Worktree는 같은 저장소에서 차례로, 겹�
 
   b.emit(alone.runId, 1, { t: 'worktree', worktree: { key: alone.worktree.key, repo: alone.worktree.repo, status: 'error', reason: 'disk is full' } });
   b.emit(alone.runId, 2, { t: 'end', ok: false, text: '', error: 'disk is full' });
-  const failed = await b.until(blind, (x) => x.status === 'failed', '만들지 못함');
-  assert.match(failed.goal.reason, /원본에서 대신 실행하지 않습니다: disk is full.*이어서 지시하면 다시 만듭니다/);
+  const waiting = await b.until(blind, (x) => x.worktree?.setup, '만들지 못함');
+  assert.deepEqual([waiting.status, waiting.goal, waiting.worktree.setup.state], ['queued', null, 'retrying']);
+  assert.match(waiting.queueWait, /원본에서 대신 실행하지 않습니다: disk is full.*저절로 다시 시도합니다/);
   await b.begun(three);
   await b.hub.api('POST', `/tasks/${blind}/send`, { text: '다시' });
   await quiet();

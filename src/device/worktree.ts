@@ -52,15 +52,22 @@ const gitFile = () => { const file = which('git'); return file && !/\.(?:cmd|bat
 class GitError extends Error {
   readonly code: number | string | null;
   constructor(code: number | string | null, command: string, stderr: string) {
-    super(`git ${command}: ${clip(stderr.trim(), 500) || `failed (${code})`}`);
+    super(`git ${command}: ${clip(stderr.trim(), 500) || (code === null ? 'timed out or was interrupted' : `failed (${code})`)}`);
     this.code = code;
   }
 }
 
-/** 원본에서 일하는 작업자의 Git과 잠깐 부딪혔다. 조금 뒤에는 풀릴 수 있다. */
+/** 원본에서 일하는 작업자의 Git이나 기기의 다른 실행과 잠깐 부딪혔다. 조금 뒤에는 풀릴 수 있다. */
 class GitBusy extends Error {}
 const isBusy = (e: unknown): boolean => e instanceof GitBusy ||
   (e instanceof GitError && /\.lock'?: File exists|could not lock config file [^\n]*: File exists/.test(e.message));
+const PASSING_CODES = new Set(['EAGAIN', 'EBUSY', 'EINTR', 'EIO', 'EMFILE', 'ENFILE', 'ENOMEM', 'ENOSPC', 'EDQUOT', 'ETIMEDOUT']);
+const PASSING = /No space left on device|Disk quota exceeded|Resource temporarily unavailable|Device or resource busy|Too many open files|Cannot allocate memory|Input\/output error|Interrupted system call/i;
+/** 그대로 다시 해 볼 만한 실패인지. 모르는 실패는 되풀이하지 않는다. code가 null인 Git은 시간을 넘겼거나 끊긴 것이다. */
+export function transient(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  return isBusy(e) || (e instanceof GitError && code === null) || (typeof code === 'string' && PASSING_CODES.has(code)) || PASSING.test(errorText(e));
+}
 const BUSY_RETRIES = 20, BUSY_WAIT = 150, ADD_TIMEOUT = 120_000;
 /** 정해진 횟수만 기다린다. 남은 잠금을 지우지 않고, 끝나지 않는 조작은 그대로 오류가 된다. */
 async function whenIdle<T>(attempt: () => Promise<T>, authorize?: () => void): Promise<T> {
@@ -409,12 +416,12 @@ export class DeviceWorktrees {
     const path = realpathSync(lease.path);
     const entry = { ...lease, path, workspace: lease.workspace ?? (lease.repo ? { folderPath: path, repo: lease.repo, repoId: physicalId(lstatSync(lease.repo, { bigint: true })) } : undefined) };
     for (const active of this.leases) {
-      if (lease.key && active.key === lease.key) throw new Error('This worktree already has an active operation on the device');
+      if (lease.key && active.key === lease.key) throw new GitBusy('This worktree already has an active operation on the device');
       if (entry.kind === 'worktree' && active.kind === 'worktree') continue; // Existing Worktree allocation policy is enforced by the hub.
       if (entry.kind === 'direct' && active.kind === 'worktree' && besideWorktrees(entry.workspace, active.workspace)) continue;
       if (entry.kind === 'worktree' && active.kind === 'direct' && besideWorktrees(active.workspace, entry.workspace)) continue;
       if (!entry.workspace || !active.workspace || pathOverlap(path, active.path) || workspaceOverlap(entry.workspace, active.workspace))
-        throw new Error('The repository is busy with another device run or integration');
+        throw new GitBusy('The repository is busy with another device run or integration');
     }
     this.leases.add(entry);
     return () => { this.leases.delete(entry); };
@@ -516,14 +523,14 @@ export class DeviceWorktrees {
    * 만들다 만 것은 지우지 않는다.
    */
   private async create(repo: Repo, folderId: string, spec: WorktreeSpec, file: string, path: string, authorize?: () => void): Promise<Journal> {
-    const ref = taskRef(spec.key), admin = join(repo.common, 'worktrees', spec.key), manual = 'An interrupted worktree operation requires manual recovery';
+    const ref = taskRef(spec.key), admin = join(repo.common, 'worktrees', spec.key), manual = `An interrupted worktree operation requires manual recovery (checkout ${path}, branch ${taskBranch(spec.key)})`;
     const pin = await committed(repo);
     let j = this.readJournal(file, repo, folderId, spec);
     if (j && j.phase !== 'creating') throw new Error(manual);
     plainBranch(repo, ref);
     // A symbolic task branch never equals a commit ID here.
     const tip = line(await git(repo.root, 'for-each-ref', '--format=%(objectname)%(symref)', '--', ref));
-    if (stat(path) && (!j || !tip)) throw new Error('A checkout already occupies the worktree path; inspect it without removing it');
+    if (stat(path) && (!j || !tip)) throw new Error(`A checkout already occupies the worktree path ${path}; inspect it without removing it`);
     if (tip || stat(admin)) {
       if (!j || tip !== j.base) throw new Error(manual);
       await git(repo.root, 'merge-base', '--is-ancestor', j.base, j.branch).catch(() => { throw new Error(manual); });

@@ -200,7 +200,7 @@ export class Fallback {
   // ── 후보
 
   /** 앞서 실행한 적이 있다. 다른 서비스는 그 세션을 이어 갈 수 없다. */
-  private resumed(t: Task): boolean { return !!t.native_id || !!this.store.one('SELECT 1 FROM runs WHERE task_id=? LIMIT 1', t.id); }
+  private resumed(t: Task): boolean { return !!t.native_id || !!this.store.lastRun(t.id); }
   /** 사람이 서비스를 짚은 작업. 원래 요청을 모르는 옛 작업도 그렇게 본다. */
   private pinned(t: Task): boolean { return !!this.store.taskConfig(t.id) || (this.origin(t.id)?.explicit ?? true) || this.switches(t.id).at(-1)?.by === 'task'; }
   private waiting(d: Data, id: number): boolean {

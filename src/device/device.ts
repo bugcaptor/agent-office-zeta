@@ -15,7 +15,7 @@ import { LoadMeter } from './load.ts';
 import { captureScreenshot } from './screenshot.ts';
 import { DiskMeter } from './storage.ts';
 import { deliveryDir, Transfers, type Place } from './transfers.ts';
-import { defaultCheckout, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
+import { defaultCheckout, DeviceWorktrees, inspectWorkspace, transient, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
 import { sameWorkspace } from '../cli/workspace.ts';
 import { codexRpc, LimitsCache } from '../usage/limits.ts';
 import { clip, dataDir, errorText, HttpError, id, imageType, log, machineName, VERSION, writeAtomic } from '../util.ts';
@@ -375,7 +375,7 @@ export class Device {
       }
     } catch (e) {
       const error = errorText(e);
-      if (worktree) result = checkout?.fail(error) ?? { key: worktree.key, repo: worktree.repo, status: 'error', reason: error };
+      if (worktree) result = checkout?.fail(error) ?? { key: worktree.key, repo: worktree.repo, status: 'error', reason: error, unopened: run.stopped || transient(e) ? 'transient' : 'permanent' };
       end = { t: 'end', ok: false, text: '', error };
     } finally {
       const retainedScratch = checkout?.releaseScratch();

@@ -50,6 +50,6 @@ export async function bench(t: TestContext, more: object = {}) {
   const ready = async (title: string, head: string) => { const id = await tree(title); await running(id); assert.equal((await end(id, head)).goal.outcome, 'integration'); return id; };
   const approve = (id: number, head?: string, expected = 200) => hub.api('POST', `/tasks/${id}/integrate`, { head }, expected);
   return { f, hub, pid, starts, merges, inspect, connect, drop: () => ws.terminate(), reply: (n: number, m: object) => ws.send(JSON.stringify({ t: 'result', n, ...m })),
-    onMerge: (fn: typeof merge) => { merge = fn; }, show, until, add, tree, running, spec, end, turn, ready, approve,
+    onMerge: (fn: typeof merge) => { merge = fn; }, show, until, add, tree, running, spec, emit, end, turn, ready, approve,
     runs: (id: number) => starts.filter((s) => s.delivery.owner === String(id)).length, told: async () => (await hub.api('GET', `/projects/${pid}/messages`)).filter((m: any) => m.meta.kind === 'task').map((m: any) => m.body as string) };
 }

@@ -48,7 +48,7 @@ export class TaskGoals {
   }
   audit(id: number, actor: Actor, reason: string, runId?: string) { this.add(id, 'queue-event', { actor, reason, runId, at: Date.now() }); }
   // Insertion order, not the wall clock, identifies the current execution after a clock change.
-  lastRun(id: number): RunRow | null { return this.store.one('SELECT * FROM runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1', id); }
+  lastRun(id: number): RunRow | null { return this.store.lastRun(id); }
   /** 끝난 작업의 결과. 작업의 상태가 기준이고, 기록은 최신 실행의 것일 때만 까닭을 보탠다. */
   goal(t: Pick<Task, 'id' | 'status'>): Goal | null {
     if (t.status === 'queued' || t.status === 'running') return null;

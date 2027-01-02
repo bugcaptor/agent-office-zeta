@@ -43,6 +43,8 @@ export interface WorktreeResult {
   /** Device-owned verification directory left intact because its contents are not known to the daemon. */
   retainedScratch?: string;
   reason?: string;
+  /** 체크아웃을 열지 못해 작업자를 시작하지 않았다. transient: 손대지 않아도 풀릴 수 있다. 이 값을 모르는 기기는 path 없는 error만 보낸다. */
+  unopened?: 'transient' | 'permanent';
 }
 
 export interface RunSpec {

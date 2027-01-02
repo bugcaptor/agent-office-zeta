@@ -220,6 +220,30 @@ test('생성하는 사이 원본이 커밋하거나 브랜치를 바꿔도 확�
   assert.ok(!existsSync(l.at(failed)));
 });
 
+test('기기는 만들지 못한 Worktree가 저절로 풀릴 수 있는지 알리고, 작업자를 시작하지 않으며, 같은 배정을 다시 받으면 새로 더 만들지 않고 잇는다', { timeout }, async (t) => {
+  const l = lab(t), device = new Device(), events = new Map<string, RunEvent[]>(), lock = join(l.repo, '.git', 'index.lock');
+  t.after(() => device.stopAll());
+  device.onEvent = (run, _seq, event) => { events.set(run, [...(events.get(run) ?? []), event]); };
+  const folder = device.addFolder({ path: l.repo }), worktree = l.spec('left.txt');
+  const attempt = async () => {
+    const runId = `run_${randomUUID()}`;
+    device.start({ runId, backend: 'claude', mode: 'work', folderId: folder.id, worktree, prompt: 'Fixture job: look\nEnd your final message with a fenced aoz block' } as Parameters<Device['start']>[0]);
+    await eventually(() => events.get(runId)?.some((e) => e.t === 'end'), '실행 끝');
+    return events.get(runId)!.filter((e) => e.t === 'worktree').map((e) => e.worktree);
+  };
+  const nothing = () => assert.deepEqual([existsSync(join(l.gates, 'look.started')), existsSync(l.at(worktree)), l.git(l.repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads')], [false, false, 'main']);
+  writeFileSync(lock, '');
+  const [busy, ...more] = await attempt();
+  assert.deepEqual([busy.status, busy.path, busy.unopened, more.length], ['error', undefined, 'transient', 0]);
+  nothing(); rmSync(lock);
+  l.git(l.repo, 'config', 'filter.x.smudge', 'cat');
+  assert.deepEqual((await attempt()).map((x) => [x.status, x.unopened]), [['error', 'permanent']]);
+  nothing(); l.git(l.repo, 'config', '--remove-section', 'filter.x');
+  const opened = await attempt();
+  assert.deepEqual([opened[0].status, opened[0].path, opened.at(-1)!.unopened], ['running', l.at(worktree), undefined], '실패가 잠금을 남기지 않아 같은 키로 만든다');
+  assert.equal(l.git(l.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)!.length, 2);
+});
+
 test('중단된 생성은 확인한 곳부터 잇고, 확실하지 않으면 아무것도 지우지 않고 멈춘다', { timeout }, async (t) => {
   const l = lab(t), base = l.head();
   const again = () => new DeviceWorktrees(() => l.data); // 데몬을 다시 켠 것과 같다.
