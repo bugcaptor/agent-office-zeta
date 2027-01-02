@@ -26,7 +26,7 @@ export function useFailure(item) {
   };
   const ask = () => fetch(item.url, { method: 'HEAD', cache: 'no-store' }).then((r) => explain(r.status), () => false);
   const fail = async () => {
-    if (!item.artifact) return set({ text: failed });
+    if (!item.artifact) return set({ text: item.failed ?? failed });
     // 이미 사라졌다고 확인한 뒤에 늦게 온 오류는 안내를 되돌리지 않는다.
     const settle = (text) => { if (alive.current) set((f) => (f?.gone ? f : { text })); };
     settle('시안을 확인하는 중입니다.');
@@ -117,9 +117,10 @@ function Viewer({ entries, index: initial, trigger, onClose, fallback }) {
     </div></dialog>`;
 }
 
-function ViewerContent({ item, imageControl }) {
+/** 미디어 하나와 확대·이동 도구. MediaScope 밖에서도 쓸 수 있다. */
+export function ViewerContent({ item, imageControl }) {
   const image = item.kind === 'image', video = item.kind === 'video', stage = useRef(null), player = useRef(null), drag = useRef(null), pending = useRef(null);
-  const { detail: Detail, pid } = useMedia(), { failure: error, fail, explain } = useFailure(item), [dims, setDims] = useState(null), [duration, setDuration] = useState(null);
+  const { detail: Detail, pid } = useMedia() ?? {}, { failure: error, fail, explain } = useFailure(item), [dims, setDims] = useState(null), [duration, setDuration] = useState(null);
   const [file, setFile] = useState({ size: item.size, mime: item.mime }), [viewport, setViewport] = useState([0, 0]);
   const [zoom, setZoom] = useState(null);
   useEffect(() => {
