@@ -221,9 +221,11 @@ test('기기마다 지금 도는 작업만 프로젝트를 가리지 않고 허�
   const local = (await hub.api('GET', '/state')).devices[0].id as string, remote = (await device.api('GET', '/state')).devices[0].id as string;
   await device.api('POST', '/link', { url: hub.origin, code: (await hub.api('POST', '/pair-code')).code });
   // 제 마음대로 센 값을 보내는 기기
-  await pretend(t, hub, 'dev-liar', { runningTasks: 99 }, () => null);
+  await pretend(t, hub, 'dev-liar', { runningTasks: 99, queuedTasks: 99 }, () => null);
   await eventually(async () => (await hub.api('GET', '/state')).devices.filter((d: any) => d.online).length === 3, '기기 연결');
   const counts = async () => { const { devices } = await hub.api('GET', '/state'); return [local, remote, 'dev-liar'].map((id) => devices.find((d: any) => d.id === id).runningTasks); };
+  const queued = async () => { const { devices } = await hub.api('GET', '/state'); return [local, remote, 'dev-liar'].map((id) => devices.find((d: any) => d.id === id).queuedTasks); };
+  assert.deepEqual(await queued(), [0, 0, 0]);
   assert.deepEqual(await counts(), [0, 0, 0]);
 
   const add = async (device_id: string, name: string, git = false) => {
@@ -252,6 +254,7 @@ test('기기마다 지금 도는 작업만 프로젝트를 가리지 않고 허�
   await hub.api('POST', `/tasks/${held}/hold`, { reason: '보류' });
   assert.deepEqual([(await task(waiting)).status, (await task(held)).status], ['queued', 'queued']);
   assert.deepEqual(await counts(), [3, 1, 0]);
+  assert.deepEqual(await queued(), [2, 0, 0], '보류한 작업도 대기로 센다');
 
   // 끝난 작업과 통합 대기는 빠지고, 화면이 다시 읽을 때를 작업 이벤트로 안다.
   await started('edit-left');

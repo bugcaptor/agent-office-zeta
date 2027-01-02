@@ -136,6 +136,8 @@ test('기기 목록에서 화면을 열고 새로고침하며, 오류와 받은 
     const at = () => b.js<string>(`${el(`${dialog} time`)}.dateTime`), alert = `${dialog} [role=alert]`;
     await b.open('/devices');
     await b.wait(`!!${el(open)}`, '현재 화면 보기 단추');
+    // 다른 칸을 펼치고 접어도 찍지 않는다.
+    for (let i = 0; i < 2; i++) for (const id of ['folders', 'load', 'ai', 'manage']) await b.click(`[aria-label="거실"] [data-opens=${id}]`);
     assert.deepEqual([here.shots(), there.shots()], [0, 0], '누르기 전에는 찍지 않는다');
     const began = Date.now();
     await b.click(open);
@@ -174,8 +176,13 @@ test('기기 목록에서 화면을 열고 새로고침하며, 오류와 받은 
     await online(false);
     await b.text(dialog, '기기가 꺼져 있어');
     await b.button(`${dialog} button`, '닫기');
-    await b.wait(`!${el(dialog)} && ${el(open)}.disabled`, '닫힌 창과 꺼진 기기의 단추');
+    await b.wait(`!${el(dialog)} && ${el(open)}.getAttribute('aria-disabled') === 'true' && document.activeElement === ${el(open)}`, '닫힌 창과 꺼진 기기의 단추');
     assert.equal(await b.js(`fetch(${JSON.stringify(url)}).then(() => 'kept', () => 'gone')`), 'gone');
+    const taken = [here.shots(), there.shots()];
+    await b.click(open);
+    await b.js(`new Promise((ok) => setTimeout(ok, 200))`);
+    assert.equal(await b.js(`!!${el(dialog)}`), false, '꺼진 기기의 단추는 열리지 않는다');
+    assert.deepEqual([here.shots(), there.shots()], taken);
 
     await b.click(`[aria-label=${JSON.stringify(`${names[local]} 현재 화면 보기`)}]`);
     await width(420);

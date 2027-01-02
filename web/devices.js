@@ -1,7 +1,9 @@
-import { ACCESS, api, attempt, Confirm, copy, device, Dialog, duration, Field, html, Icon, Limits, toast, useBusy, useData, useEffect, useNow, useState, when } from '/lib.js';
+import { ACCESS, api, attempt, Bar, Confirm, copy, device, Dialog, duration, Field, html, Icon, Limits, Link, toast, useBusy, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
+import { line, unmeasured, useLoads } from '/bars.js';
 import { CLAUDE_UPDATE, ClaudePermissionSelect, FolderDialog } from '/folders.js';
 import { HealthRow, Trouble } from '/health.js';
 import { Lan } from '/lan.js';
+import { BAD, stats, WARN, worst } from '/machine-stats.js';
 import { ScreenButton } from '/screen.js';
 import { Tailnet } from '/settings.js';
 import { ListButton } from '/unread.js';
@@ -9,36 +11,100 @@ import { ListButton } from '/unread.js';
 const PLATFORM = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' };
 
 export function Devices({ state }) {
-  const limits = useData('/limits'), [pairing, setPairing] = useState(false);
+  const limits = useData('/limits'), loads = useLoads(), [pairing, setPairing] = useState(false);
   const force = () => attempt(async () => { await api('GET', '/limits?force=1'); await limits.reload(); });
   return html`<main class="page"><header class="top"><${ListButton} /><h1>기기</h1>
       <div class="buttons"><button onClick=${force}><${Icon} name="refresh" />사용량 새로 읽기</button><button class="primary" onClick=${() => setPairing(true)}><${Icon} name="plus" />기기 추가</button></div></header>
-    <div class="scroll"><div class="wide stack">
-      ${state.devices.map((d) => html`<${DeviceCard} key=${d.id} d=${d} limits=${limits.data?.filter((l) => l.device === d.id)} />`)}
+    <div class="scroll"><div class="wide stack devices">
+      ${state.devices.map((d) => html`<${DeviceCard} key=${d.id} d=${d} limits=${limits.data?.filter((l) => l.device === d.id)} load=${loads[d.id]} hub=${state.version} />`)}
     </div></div>
     ${pairing && html`<${Dialog} title="기기 추가" onClose=${() => setPairing(false)}>${state.urls.length > 1 ? html`<${PairSteps} state=${state} onAdded=${() => setPairing(false)} />` : html`<p>다른 컴퓨터가 접속할 수 있게 먼저 tailnet이나 LAN에 여세요.</p><${Tailnet} state=${state} /><h3>Tailscale이 없다면</h3><${Lan} state=${state} />`}<//>`}</main>`;
 }
 
-function DeviceCard({ d, limits }) {
-  const [adding, setAdding] = useState(false), [name, setName] = useState(null), [keyFor, setKeyFor] = useState(null);
-  const rename = () => { const v = name; setName(null); if (v !== null && v.trim() && v !== d.name) attempt(() => device(d.id, 'device.rename', { name: v })); };
-  return html`<section class=${'device' + (d.online ? '' : ' off')}><header><${Icon} name="device" />
-      <input class="title" aria-label="기기 이름" disabled=${!d.online} value=${name ?? d.name} onInput=${(e) => setName(e.target.value)} onBlur=${rename} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) e.target.blur(); }} />
-      <small>${PLATFORM[d.platform] ?? d.platform}${d.self ? ', 이 허브' : ''}${d.version ? `, ${d.version}` : ''}${d.update?.once ? ', 대화로 업데이트 가능' : ''}${d.online ? '' : `, 꺼짐 (${when(d.lastSeen)})`}</small>
+const count = (n) => (Number.isInteger(n) && n > 0 ? n : 0);
+/** 허브가 아는 작업 상태. 꺼진 기기에서 돌던 작업은 지금도 도는지 알 수 없고, 대기는 허브의 기록이라 꺼져 있어도 맞다. */
+function work(d) {
+  const running = count(d.runningTasks), queued = count(d.queuedTasks);
+  return [
+    d.online && Number.isFinite(d.holding) && { icon: 'refresh', label: '데몬을 업데이트하려고 새 작업을 받지 않음' },
+    running > 0 && (d.online ? { icon: 'run', n: running, label: `진행 중인 작업 ${running}개` } : { icon: 'unknown', n: running, label: `진행 중이던 작업 ${running}개, 꺼져 있어 지금 상태를 알 수 없음` }),
+    queued > 0 && { icon: 'queue', n: queued, label: `대기 중인 작업 ${queued}개` },
+    d.online && !running && !queued && { icon: 'idle', label: '유휴, 진행 중이거나 대기 중인 작업 없음' },
+  ].filter(Boolean);
+}
+const link = (d) => (d.online ? { icon: 'online', label: '온라인' } : { icon: 'offline', label: `오프라인, 마지막 연결 ${when(d.lastSeen)}` });
+const Mark = ({ icon, label, n }) => html`<span class=${`device-mark mark-${icon}`} role="img" aria-label=${label} title=${label}><${Icon} name=${icon} />${n}</span>`;
+
+/** 한 줄 요약과 기능 단추. 단추마다 따로 펼친다. 상태가 바뀌어도 펼침, 입력, 초점은 그대로다. */
+function DeviceCard({ d, limits, load, hub }) {
+  const [open, set] = useState({}), card = useRef(null), was = useRef(d.online);
+  const list = d.online ? stats(load, d.platform) : null, level = worst(list), old = d.online && d.version !== hub;
+  const ill = d.backends.filter((b) => d.health?.clis[b.id]?.problem).length;
+  // 기기가 꺼지면 쓸 수 없게 된 것이 초점을 놓는다. 그 칸을 펼친 단추로 옮겨 보던 자리를 지킨다.
+  const held = card.current?.contains(document.activeElement) ? document.activeElement : null, place = held?.closest('.device-panel')?.dataset.panel;
+  useLayoutEffect(() => {
+    const off = was.current && !d.online;
+    was.current = d.online;
+    if (!place || (held.isConnected && !(off && held.disabled)) || ![held, document.body].includes(document.activeElement)) return;
+    card.current.querySelector(`[data-opens="${place}"]`)?.focus({ preventScroll: true });
+  });
+  /** note: 접혀 있어도 알아야 할 일. 기호와 함께 이름과 툴팁으로도 알린다. */
+  const toggle = (id, icon, label, { n, note } = {}) => html`<button key=${id} type="button" data-opens=${id} aria-expanded=${!!open[id]} aria-controls=${open[id] ? `device-${d.id}-${id}` : undefined}
+    aria-label=${[`${d.name} ${label}`, n > 0 && `${n}개`, note].filter(Boolean).join(', ')} title=${note} onClick=${() => set((o) => ({ ...o, [id]: !o[id] }))}>
+    <${Icon} name=${icon} />${label}${n > 0 && html`<small>${n}</small>`}${note && html`<b class="device-alert">!</b>`}<${Icon} name="caret" /></button>`;
+  const panel = (id, label, body) => open[id] && html`<div key=${`panel-${id}`} class="device-panel" id=${`device-${d.id}-${id}`} data-panel=${id} role="group" aria-label=${`${d.name} ${label}`}><h3>${label}</h3>${body()}</div>`;
+  return html`<section ref=${card} class=${'device' + (d.online ? '' : ' off')} aria-label=${d.name}>
+    <header><${Mark} ...${link(d)} /><h2 title=${d.name}>${d.name}</h2>${d.self && html`<small>허브</small>`}<span class="device-work">${work(d).map((m) => html`<${Mark} key=${m.icon} ...${m} />`)}</span></header>
+    <div class="device-actions" role="group" aria-label=${`${d.name} 기능`}>
+      ${toggle('folders', 'folder', '폴더 설정', { n: d.folders.length })}
+      ${toggle('load', 'chart', '시스템 리소스', { note: level >= WARN && list.filter((s) => s.level === level).map((s) => line(s, load)).join(', ') })}
       <${ScreenButton} d=${d} />
-      ${d.online && html`<button class="ghost" title="설치된 도구 다시 찾기" aria-label="설치된 도구 다시 찾기" onClick=${() => attempt(() => device(d.id, 'device.refresh'), '다시 찾았습니다')}><${Icon} name="refresh" /></button>`}
-      ${!d.self && html`<${Confirm} label="기기 빼기" again="정말 빼기" onConfirm=${() => attempt(() => api('DELETE', `/devices/${d.id}`), '기기를 뺐습니다')} />`}</header>
-    <div class="backends">${d.backends.map((b) => { const l = limits?.find((x) => x.backend === b.id); return html`<div key=${b.id} class=${b.ready ? '' : 'off'}><div class="row"><b>${b.label}</b><small>${b.ready ? b.detail : b.kind === 'api' ? '키 없음' : '설치 안 됨'}</small></div>
+      ${toggle('ai', 'chip', 'AI 도구', { note: ill > 0 && `확인 필요 ${ill}개` })}
+      ${toggle('manage', 'settings', '기기 관리', { note: old && `허브(${hub})와 버전이 다름` })}</div>
+    ${panel('folders', '폴더 설정', () => html`<${Folders} d=${d} />`)}
+    ${panel('load', '시스템 리소스', () => html`<${Resources} d=${d} load=${load} list=${list} />`)}
+    ${panel('ai', 'AI 도구', () => html`<${Tools} d=${d} limits=${limits} />`)}
+    ${panel('manage', '기기 관리', () => html`<${Manage} d=${d} hub=${hub} old=${old} />`)}</section>`;
+}
+
+function Folders({ d }) {
+  const [adding, setAdding] = useState(false);
+  return html`${d.folders.length === 0 && html`<p class="dim">등록한 폴더가 없습니다. 등록한 폴더에서만 작업을 실행합니다.</p>`}
+    <${FolderList} d=${d} />
+    ${d.online ? html`<div class="buttons"><button onClick=${() => setAdding(true)}><${Icon} name="plus" />폴더 등록</button></div>` : html`<p class="dim">기기가 꺼져 있어 바꿀 수 없습니다.</p>`}
+    ${adding && html`<${FolderDialog} d=${d} onClose=${() => setAdding(false)} />`}`;
+}
+
+/** 상단 바와 달리 여유 있는 지표도 모두, 늘 같은 차례로 보인다. */
+const Resources = ({ d, load, list }) => (list ? html`<ul class="resources">${list.map((s) => html`<li key=${s.key}><span>${line(s, load)}</span>${s.percent !== null && html`<${Bar} value=${s.percent} tone=${s.level === BAD ? 'bad' : s.level === WARN ? 'warn' : ''} />`}</li>`)}</ul>`
+  : html`<p class="dim">${unmeasured(d, load)}</p>`);
+
+function Tools({ d, limits }) {
+  const [keyFor, setKeyFor] = useState(null);
+  return html`<div class="backends">${d.backends.map((b) => { const l = limits?.find((x) => x.backend === b.id); return html`<div key=${b.id} class=${b.ready ? '' : 'off'}><div class="row"><b>${b.label}</b><small>${b.ready ? b.detail : b.kind === 'api' ? '키 없음' : '설치 안 됨'}</small></div>
         ${l && html`${l.windows.length > 0 && html`<${Limits} list=${l.windows} />`}${l.note && html`<small>${l.note}</small>`}${l.error && html`<small class="bad-text">${l.error}</small>`}`}
         <${Trouble} d=${d} id=${b.id} />
         ${b.ready && d.online && !l && html`<small class="dim">사용량을 읽는 중</small>`}
         ${b.kind === 'api' && d.online && html`<button class="quiet small" onClick=${() => setKeyFor(b)}>${b.ready ? '키 바꾸기' : '키 넣기'}</button>`}</div>`; })}</div>
     <${HealthRow} d=${d} />
-    <h3>접근할 수 있는 폴더</h3>
-    ${d.folders.length === 0 && html`<p class="dim">등록한 폴더가 없습니다. 등록한 폴더에서만 작업을 실행합니다.</p>`}
-    <${FolderList} d=${d} />
-    ${d.online && html`<button onClick=${() => setAdding(true)}><${Icon} name="plus" />폴더 등록</button>`}
-    ${adding && html`<${FolderDialog} d=${d} onClose=${() => setAdding(false)} />`}${keyFor && html`<${KeyDialog} d=${d} backend=${keyFor} onClose=${() => setKeyFor(null)} />`}</section>`;
+    ${d.online && html`<div class="buttons"><button class="quiet small" onClick=${() => attempt(() => device(d.id, 'device.refresh'), '다시 찾았습니다')}><${Icon} name="refresh" />설치된 도구 다시 찾기</button></div>`}
+    ${keyFor && html`<${KeyDialog} d=${d} backend=${keyFor} onClose=${() => setKeyFor(null)} />`}`;
+}
+
+function Manage({ d, hub, old }) {
+  const [name, setName] = useState(null);
+  // 저장하지 못했거나 기기가 꺼져 있으면 쓰던 이름을 남긴다.
+  const rename = async () => {
+    const v = name;
+    if (v === null || !d.online) return;
+    if (!v.trim() || v === d.name || await attempt(() => device(d.id, 'device.rename', { name: v }))) setName((now) => (now === v ? null : now));
+  };
+  return html`<${Field} label="기기 이름" hint=${d.online ? 'Enter를 누르거나 입력창을 벗어나면 저장합니다.' : '기기가 꺼져 있어 바꿀 수 없습니다.'}><input class="title" readonly=${!d.online} value=${name ?? d.name} onInput=${(e) => setName(e.target.value)} onBlur=${rename} onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) e.target.blur(); }} /><//>
+    <dl class="facts"><dt>상태</dt><dd>${[link(d), ...work(d)].map((m) => m.label).join(' · ')}</dd>
+      <dt>운영체제</dt><dd>${PLATFORM[d.platform] ?? d.platform}</dd>
+      <dt>데몬</dt><dd>${[d.version, d.self && '이 허브', d.update?.once && '대화로 업데이트 가능'].filter(Boolean).join(', ')}${old && html` <span class="device-old">허브(${hub})와 버전이 다릅니다</span>`}</dd></dl>
+    ${d.self ? html`<p><${Link} to="/settings">설정에서 데몬 업데이트 보기<//></p>`
+      : html`<div class="buttons"><${Confirm} label="기기 빼기" again="정말 빼기" onConfirm=${() => attempt(() => api('DELETE', `/devices/${d.id}`), '기기를 뺐습니다')} /></div>`}`;
 }
 
 export const FolderList = ({ d }) => html`<ul class="folders">${d.folders.map((f) => {

@@ -931,8 +931,12 @@ test('로그인이 풀린 AI CLI를 알리고, 새 작업을 세웠다가 고치
   await browser(f.home, hub.origin, async (b) => {
     const problem = '로그인되어 있지 않습니다';
     await b.open('/devices');
-    await b.button('.row.health button', '지금 점검');
+    await b.click('.device [data-opens=ai]');
+    await b.button('.row.health button[aria-disabled=false]', '지금 점검');
     await b.text('.backends', problem);
+    // 대역 CLI 몇 개는 버전 확인에도 실패하므로 수는 허브의 점검 결과와 견준다.
+    const ill = async () => { const { health } = (await hub.api('GET', '/state')).devices[0], n = Object.values<any>(health.clis).filter((c) => c.problem).length; return (await b.js<string>(`${el('.device [data-opens=ai]')}.getAttribute('aria-label')`)).endsWith(`확인 필요 ${n}개`) && n; };
+    const before = await eventually(ill, '접어도 보이는 표시');
     await b.text('.health-notice', problem);
     await b.text('.side footer', '1대 확인 필요');
     const { id: task } = await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', title: '로그인 대기', instructions: 'Fixture job: hold' });
@@ -945,8 +949,9 @@ test('로그인이 풀린 AI CLI를 알리고, 새 작업을 세웠다가 고치
     await b.button('dialog button', '저장');
     await eventually(async () => (await hub.api('GET', '/state')).devices[0].health.hours === 6, '점검 간격 저장');
     unlinkSync(mark);
-    await b.button('.row.health button', '지금 점검');
+    await b.button('.row.health button[aria-disabled=false]', '지금 점검');
     await b.wait(`!${el('.backends')}.textContent.includes(${JSON.stringify(problem)})`, '회복 표시');
+    await eventually(async () => await ill() === Number(before) - 1, '줄어든 표시');
     await waitTask(hub, task, (x) => x.status === 'running', '고친 뒤 시작');
     await hub.api('POST', `/tasks/${task}/stop`);
   });

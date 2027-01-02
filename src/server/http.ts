@@ -445,11 +445,12 @@ export class HttpHub {
       busy: !!this.p.engine.conversationRun(p.id), ...counts };
   }
 
-  /** runningTasks: 프로젝트를 가리지 않고 그 기기에서 지금 도는 작업의 수. 기기가 보낸 값이 아니라 허브의 기록으로 센다. */
+  /** runningTasks, queuedTasks: 프로젝트를 가리지 않고 그 기기에서 지금 도는 작업과 기다리는 작업의 수. 기기가 보낸 값이 아니라 허브의 기록으로 센다. */
   private deviceCards(here: boolean): unknown[] {
     const { store, devices, device } = this.p;
-    const running = new Map(store.all<{ id: string; n: number }>(`SELECT device_id AS id, count(*) AS n FROM tasks WHERE status='running' GROUP BY device_id`).map((r) => [r.id, r.n]));
-    return devices.list().map((d) => ({ ...d, ...(d.self && here && device.updates ? { update: device.updates.view } : {}), runningTasks: running.get(d.id) ?? 0 }));
+    const counts = new Map(store.all<{ id: string; running: number; queued: number }>(`SELECT device_id AS id, count(*) FILTER (WHERE status='running') AS running, count(*) FILTER (WHERE status='queued') AS queued
+      FROM tasks WHERE status IN ('running','queued') GROUP BY device_id`).map((r) => [r.id, r]));
+    return devices.list().map((d) => ({ ...d, ...(d.self && here && device.updates ? { update: device.updates.view } : {}), runningTasks: counts.get(d.id)?.running ?? 0, queuedTasks: counts.get(d.id)?.queued ?? 0 }));
   }
 
   private define(): void {

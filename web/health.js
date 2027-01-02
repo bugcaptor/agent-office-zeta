@@ -15,7 +15,7 @@ export function HealthRow({ d }) {
   const h = d.health, [open, set] = useState(false);
   if (!h) return null;
   return html`<div class="row health"><small>${h.busy ? 'AI CLI를 점검하는 중' : `AI CLI 점검: ${h.at ? when(h.at) : '아직 안 함'}${h.on ? (h.next ? `, 다음 ${when(h.next)}` : '') : ', 정기 점검 꺼짐'}`}</small>
-    ${d.online && html`<span class="buttons"><button class="quiet small" disabled=${h.busy} onClick=${() => attempt(() => device(d.id, 'health.check'))}>지금 점검</button><button class="quiet small" onClick=${() => set(true)}>점검 설정</button></span>`}
+    ${d.online && html`<span class="buttons"><button class="quiet small" aria-disabled=${h.busy} onClick=${() => { if (!h.busy) attempt(() => device(d.id, 'health.check')); }}>지금 점검</button><button class="quiet small" onClick=${() => set(true)}>점검 설정</button></span>`}
     ${open && html`<${Settings} d=${d} onClose=${() => set(false)} />`}</div>`;
 }
 

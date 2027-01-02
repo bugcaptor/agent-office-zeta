@@ -9,7 +9,18 @@ const gb = (n) => (n / 2 ** 30).toFixed(n < 100 * 2 ** 30 ? 1 : 0);
 const WORD = { [WARN]: '주의', [BAD]: '위험' };
 /** 상단 바의 지표 하나. 주의와 위험은 색과 함께 글자로도 알린다. */
 const Stat = ({ s }) => (s.percent === null ? html`<small>${s.label} 값 없음</small>` : html`<span class=${`mini ${{ [WARN]: 'warn', [BAD]: 'bad' }[s.level] ?? ''}`}>${s.label}${s.volume && html` <span class="volume">${s.volume}</span>`}<i aria-hidden="true"><b style=${{ width: `${s.percent}%` }} /></i> ${s.percent}%${s.free && html` <span>${s.free} 남음${s.tight && ` (바로 ${s.now})`}</span>`}${WORD[s.level] && html` <em>${WORD[s.level]}</em>`}</span>`);
-const line = (s, l) => `${s.label === 'RAM' ? '메모리' : s.label}${s.full ? ` ${s.full}` : ''} ${s.percent === null ? '값 없음' : s.label === 'RAM' ? `${s.percent}%, ${gb(l.used)} / ${gb(l.total)}GB` : `${s.percent}%${s.free ? `, ${s.free} 남음` : ''}${s.now ? `, 바로 쓸 수 있는 공간 ${s.now}` : ''}`}${WORD[s.level] ? ` (${WORD[s.level]})` : ''}`;
+export const line = (s, l) => `${s.label === 'RAM' ? '메모리' : s.label}${s.full ? ` ${s.full}` : ''} ${s.percent === null ? '값 없음' : s.label === 'RAM' ? `${s.percent}%, ${gb(l.used)} / ${gb(l.total)}GB` : `${s.percent}%${s.free ? `, ${s.free} 남음` : ''}${s.now ? `, 바로 쓸 수 있는 공간 ${s.now}` : ''}`}${WORD[s.level] ? ` (${WORD[s.level]})` : ''}`;
+
+/** 지표가 없는 까닭. undefined는 아직 재지 않은 것, null은 재지 못한 것이다. */
+export const unmeasured = (d, l) => (!d.online ? '꺼져 있습니다' : l === undefined ? '재는 중입니다' : '값이 없습니다. 이 기기의 데몬이 옛 버전이면 새로 받으세요');
+
+let measured = {};
+/** 기기마다 마지막으로 받은 load. 나중에 그린 화면도 다음 알림을 기다리지 않고 바로 보인다. */
+export function useLoads() {
+  const [loads, set] = useState(measured);
+  useBus((e) => { if (e.type === 'load') set(measured = e.loads ?? {}); });
+  return loads;
+}
 
 /** 기기에서 진행 중인 작업 수. 꺼진 기기의 수는 지금도 도는지 알 수 없어 세지 않는다. 위험도와는 상관없다. */
 const running = (d) => (d.online && Number.isInteger(d.runningTasks) && d.runningTasks > 0 ? d.runningTasks : 0);
@@ -17,9 +28,8 @@ const Running = ({ n }) => html`<span class="project-count running" role="img" a
 
 /** 상단 바. 연결한 컴퓨터마다 진행 중인 작업 수와 CPU, 메모리, 디스크. 급한 기기와 지표가 왼쪽에 오고 여유 있는 지표는 숨긴다. 허브가 화면이 열려 있는 동안 5초마다 알린다. */
 export function Machines({ state }) {
-  const [loads, set] = useState({}), run = useRef(null);
-  useBus((e) => { if (e.type === 'load') set(e.loads ?? {}); });
-  const say = (d, l, list) => (!d.online ? '꺼져 있습니다' : list ? list.map((s) => line(s, l)).join('\n') : l === undefined ? '재는 중입니다' : '값이 없습니다. 이 기기의 데몬이 옛 버전이면 새로 받으세요');
+  const loads = useLoads(), run = useRef(null);
+  const say = (d, l, list) => (d.online && list ? list.map((s) => line(s, l)).join('\n') : unmeasured(d, l));
   const rows = urgent(state.devices.map((d) => { const l = d.online ? loads[d.id] : null, list = stats(l, d.platform); return { d, l, list, level: worst(list) }; }));
   // moveBefore가 없는 브라우저는 자리가 바뀌며 옮겨진 링크의 초점을 놓는다. 키보드로 보던 자리를 돌려준다.
   const held = run.current?.contains(document.activeElement) ? document.activeElement : null;

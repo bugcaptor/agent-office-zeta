@@ -5,7 +5,7 @@ const stamp = (at) => at.toLocaleString('ko-KR', { month: 'long', day: 'numeric'
 
 export function ScreenButton({ d }) {
   const [open, set] = useState(false), button = useRef(null);
-  return html`<button ref=${button} type="button" class="screen-open" disabled=${!d.online} title=${d.online ? undefined : '기기가 꺼져 있어 화면을 볼 수 없습니다'} aria-label=${`${d.name} 현재 화면 보기`} onClick=${() => set(true)}><${Icon} name="device" />현재 화면 보기</button>
+  return html`<button ref=${button} type="button" class="screen-open" aria-haspopup="dialog" aria-disabled=${!d.online} title=${d.online ? '누르면 지금 화면을 한 번 찍습니다' : '기기가 꺼져 있어 화면을 볼 수 없습니다'} aria-label=${`${d.name} 현재 화면 보기`} onClick=${() => { if (d.online) set(true); }}><${Icon} name="device" />현재 화면</button>
     ${open && html`<${ScreenDialog} d=${d} trigger=${button} onClose=${() => set(false)} />`}`;
 }
 

@@ -176,7 +176,7 @@ button.ghost > .news-results { position: absolute; top: -.25rem; right: 55%; hei
 }
 @media (pointer: coarse) { .media-shortcuts { display: none; } }
 .screen-dialog .media-modal > header { flex-wrap: wrap; } .screen-dialog .media-modal > header > div:first-child { flex: 1 1 12rem; } .screen-dialog [aria-disabled=true] { opacity: .5; cursor: default; } .screen-dialog .bad-text { overflow-wrap: anywhere; } .screen-empty { flex: 1; display: grid; place-content: center; min-height: 8rem; padding: .6rem; text-align: center; word-break: keep-all; border-radius: 8px; background: var(--sunk); }
-@media (max-width: 720px), (pointer: coarse) { .device > header > .screen-open, .screen-dialog .media-modal button { min-height: 44px; } }
+@media (max-width: 720px), (pointer: coarse) { .screen-dialog .media-modal button { min-height: 44px; } }
 .media-gone { word-break: keep-all; display: grid; place-content: center; text-align: center; border: 1px dashed var(--line); border-radius: 8px; background: var(--sunk); } .media-gone.image { aspect-ratio: 16 / 9; }
 .media-links { display: flex; flex-wrap: wrap; gap: .25rem .9rem; } .artifact-detail { border-top: 1px solid var(--line); padding-top: .5rem; }
 
@@ -281,7 +281,21 @@ button.task-checkout-trigger:is(:hover, :focus-visible) { color: var(--tie); bac
 @media (max-width: 720px), (pointer: coarse) { .linked-actions .ghost { width: 44px; min-height: 44px; } }
 
 .wide { max-width: 68rem; margin: 0 auto; padding: 1.25rem 1rem 3rem; gap: 2rem; } .page section { display: grid; gap: .9rem; } .page section > * { min-width: 0; } .page section > button { justify-self: start; }
-.device { padding: 1.1rem 1.2rem 1.2rem; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; } .device > header { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; } .device .title { width: auto; flex: 1 1 8rem; max-width: 16rem; font-weight: 700; font-size: 1.1rem; border-color: transparent; background: none; padding: .2rem .4rem; } .device .title:hover:not(:disabled), .device .title:focus { border-color: var(--line); } .device > header small { margin-right: auto; } .device.off { opacity: .7; }
+.wide.devices { gap: .65rem; }
+.device { padding: .7rem .85rem; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; } .page .device { gap: .55rem; }
+.device > header { display: flex; align-items: center; gap: .5rem; min-width: 0; } .device > header h2 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .device > header > small { flex: none; } .device.off > header h2 { color: var(--soft); }
+.device-work { display: inline-flex; gap: .7rem; flex: none; margin-inline-start: auto; } .device-mark { display: inline-flex; align-items: center; gap: .2rem; flex: none; font-size: .88rem; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--soft); } .mark-online, .mark-run { color: color-mix(in srgb, var(--teal) 84%, var(--ink)); } .mark-run .icon { fill: currentColor; }
+.device-actions { display: flex; flex-wrap: wrap; gap: .35rem; } .device-actions > button { gap: .3rem; min-height: 1.9rem; padding: .1rem .5rem; font-size: .85rem; } .device-actions > button > .icon { width: 1rem; height: 1rem; color: var(--soft); } .device-actions > button > .icon:last-child:not(:first-child) { width: .85rem; margin-inline-start: -.1rem; }
+.device-actions > [aria-expanded=true] { border-color: var(--tie); background: var(--tint); } .device-actions > [aria-expanded=true] > .icon:last-child { rotate: 180deg; } .device [aria-disabled=true] { opacity: .55; cursor: default; }
+.device-alert { display: inline-grid; place-items: center; width: 1.05rem; height: 1.05rem; border-radius: 50%; background: var(--bad); color: var(--paper); font-size: .75rem; line-height: 1; } .device-old { color: var(--bad); }
+.device-panel { display: grid; gap: .8rem; padding-top: .7rem; border-top: 1px solid var(--line); } .device-panel > * { min-width: 0; } .device-panel .field { max-width: 24rem; } .device-panel .row.health { flex-wrap: wrap; }
+.resources { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .7rem 1.6rem; font-size: .88rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+@media (max-width: 720px), (pointer: coarse) { .device-actions > button, .device-panel button { min-height: 44px; } }
+/* 좁은 화면에서는 기능 다섯 개를 한 줄에 둔다. 펼친 것은 색과 함께 아래의 굵은 선으로 알린다. */
+@media (max-width: 720px) {
+  .device-actions { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .3rem; } .device-actions > button { position: relative; flex-direction: column; gap: .1rem; padding: .35rem .1rem; font-size: .78rem; line-height: 1.25; white-space: normal; word-break: keep-all; }
+  .device-actions > button > .icon:last-child:not(:first-child) { display: none; } .device-actions > button > small { position: absolute; top: .2rem; right: .35rem; font-size: .75rem; } .device-alert { position: absolute; top: .15rem; right: .15rem; width: .9rem; height: .9rem; font-size: .68rem; } .device-actions > [aria-expanded=true] { box-shadow: inset 0 -3px var(--tie); }
+}
 .backends { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 1.2rem 1.6rem; } .backends > div { display: grid; gap: .4rem; align-content: start; min-width: 0; } .backends .off { opacity: .6; } .limits { display: grid; gap: .5rem; font-size: .88rem; font-variant-numeric: tabular-nums; } .limits small { display: block; }
 .folders > li { display: flex; align-items: center; gap: .6rem; padding: .5rem 0; border-top: 1px solid var(--line); } .folders > li > div { flex: 1; min-width: 0; display: grid; } .folders select { width: auto; max-width: 100%; } .folders > li > .folder-access { flex: 0 1 auto; max-width: 100%; gap: .25rem; }
 .segment { display: flex; } .segment button { border-radius: 0; margin-left: -1px; } .segment button:first-child { border-radius: 8px 0 0 8px; } .segment button:last-child { border-radius: 0 8px 8px 0; } .segment [aria-pressed=true] { background: var(--tie); border-color: var(--tie); color: var(--on-tie); }
@@ -310,7 +324,7 @@ dialog { border: 0; padding: 0; background: none; color: inherit; width: min(34r
 }
 @media (max-width: 720px) {
   .choices { grid-template-columns: 1fr; } .setup .hello .portrait { width: 5.25rem; height: 7rem; } .setupbox { padding-top: 1.5rem; }
-  .app { grid-template-columns: minmax(0, 1fr); } .brand { width: auto; padding: 0 0 0 .75rem; } .brand b { display: none; } .brand small { margin: 0; } .run { padding: .4rem .75rem; gap: 1.2rem; } .machines .mini i { display: none; } .machines .mini .volume { max-width: 6rem; } .machines .run > a { gap: .45rem; } .home > main, .in > .side { display: none; } .only-small { display: inline-flex; } .side { border: 0; } .top { padding: .5rem .6rem; gap: .5rem; flex-wrap: wrap; } .chat .top .only-medium { order: 1; margin-left: auto; } .gauge { order: 2; width: 100%; margin: 0; } .who { flex: 1; } .project.open .panel { width: 100vw; } .event, .notice { margin-left: 0; } .folders > li { flex-wrap: wrap; }
+  .app { grid-template-columns: minmax(0, 1fr); } .brand { width: auto; padding: 0 0 0 .75rem; } .brand b { display: none; } .brand small { margin: 0; } .run { padding: .4rem .75rem; gap: 1.2rem; } .machines .mini i { display: none; } .machines .mini .volume { max-width: 6rem; } .machines .run > a { gap: .45rem; } .home > main, .in > .side { display: none; } .only-small { display: inline-flex; } .side { border: 0; } .top { padding: .5rem .6rem; gap: .5rem; flex-wrap: wrap; } .chat .top .only-medium { order: 1; margin-left: auto; } .gauge { order: 2; width: 100%; margin: 0; } .who { flex: 1; } .project.open .panel { width: 100vw; } .event, .notice { margin-left: 0; } .folders > li { flex-wrap: wrap; } .folders > li > div:not(.folder-access) { flex-basis: 11rem; }
 }
 @media (max-width: 720px), (pointer: coarse) {
   /* iOS enlarges the page on focus when the control's actual font is below 16 CSS px. */

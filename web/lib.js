@@ -161,6 +161,8 @@ export const holdLimit = (w, now) => [`${w.name} ${w.left}% 남음`, w.resetsAt 
 export const canSwitch = (t) => (t.alternatives?.ready.length && !t.alternatives.waiting ? ` · ${LABEL[t.alternatives.ready[0]]}(으)로 바꿀 수 있음, 확인 필요` : '');
 
 const PATHS = {
+  online: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM8 12.3l2.8 2.8L16 9.6', offline: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM5.7 5.7l12.6 12.6', unknown: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.6 9.6a2.4 2.4 0 1 1 3.4 2.2c-.7.3-1 .8-1 1.6M12 16.5v.1',
+  run: 'M7 4l13 8-13 8z', queue: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5h4', idle: 'M19.5 14.5A8 8 0 1 1 9.5 4.5a6.5 6.5 0 0 0 10 10z', chip: 'M7 7h10v10H7zM10 3.5V7M14 3.5V7M10 17v3.5M14 17v3.5M3.5 10H7M3.5 14H7M17 10h3.5M17 14h3.5', caret: 'M7 10l5 5 5-5',
   worktree: 'M7 8v8M17 8c0 4-2 5-5 5H7M7 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM17 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM7 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
   plus: 'M12 5v14M5 12h14', back: 'M15 5l-7 7 7 7', close: 'M6 6l12 12M18 6L6 18', send: 'M12 19V5M6 11l6-6 6 6', stop: 'M7 7h10v10H7z', device: 'M4 5h16v11H4zM9 20h6M12 16v4',
   chart: 'M5 20v-7M12 20V5M19 20v-11', panel: 'M4 5h16v14H4zM14 5v14', folder: 'M3 7h6l2 2h10v10H3z', refresh: 'M20 11a8 8 0 1 0-2 6M20 5v6h-6', trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13', up: 'M12 19V5M5 12l7-7 7 7', mic: 'M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6', person: 'M12 11.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM5 20c.6-3.6 3.4-5.5 7-5.5s6.4 1.9 7 5.5', settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5',
@@ -178,7 +180,8 @@ export function taskDeviceName(task, devices) {
 
 export function Dialog({ title, onClose, children }) {
   const ref = useRef(null);
-  useEffect(() => { const d = ref.current; d.showModal(); return () => d.close(); }, []);
+  // DOM에서 빠지기 전에 닫아야 브라우저가 창을 연 단추로 초점을 돌려준다.
+  useLayoutEffect(() => { const d = ref.current; d.showModal(); return () => d.close(); }, []);
   return html`<dialog ref=${ref} aria-label=${title} onCancel=${(e) => { e.preventDefault(); onClose(); }} onMouseDown=${(e) => { if (e.target === ref.current) onClose(); }}>
     <div class="dialog"><header><h2>${title}</h2><button class="ghost" aria-label="닫기" onClick=${onClose}><${Icon} name="close" /></button></header>${children}</div></dialog>`;
 }
