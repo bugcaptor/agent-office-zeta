@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { taskNumber } from '../../web/task-number.js';
 import type { WorktreeResult, WorktreeSpec } from '../cli/types.ts';
-import { foldPath, pathSetsOverlap, sharedAcrossDevices, validEditPath, workspaceOverlap, type Workspace } from '../cli/workspace.ts';
+import { foldPath, pathSetsOverlap, sameWorkspace, sharedAcrossDevices, validEditPath, workspaceOverlap, type Workspace } from '../cli/workspace.ts';
 import { isWorktreeMax, readConfig, saveConfig, WORKTREE_MAX, type WorktreeOverride } from '../config.ts';
 import { errorText, HttpError } from '../util.ts';
 import type { Devices, DeviceView } from './devices.ts';
@@ -8,14 +9,23 @@ import type { RunRow, Store, Task } from './store.ts';
 
 export interface WorktreeInput { worktree?: unknown; paths?: unknown; dependsOn?: unknown }
 type State = 'requested' | 'serial' | 'waiting' | 'preparing' | 'running' | 'ready' | 'dirty' | 'failed' | 'stopped' | 'integrating' | 'conflict' | 'integrated';
+/** 통합을 승인한 커밋. 원본이 비기를 기다리거나 기기의 결과를 확인하는 동안만 남는다. */
+interface Approval { head: string; actor: string; at: number; /** 승인한 차례. 벽시계가 바뀌어도 지킨다 */ order: number; /** 승인을 거두면 돌아갈 상태 */ from: State; reason?: string }
 interface Record {
   requested: boolean; paths: string[]; dependsOn: number[]; status: State; reason?: string;
-  spec?: WorktreeSpec; workspace?: Workspace; result?: WorktreeResult; resultRun?: string; retryIntegration?: boolean; integratedHead?: string;
+  spec?: WorktreeSpec; workspace?: Workspace; result?: WorktreeResult; resultRun?: string; retryIntegration?: boolean; integratedHead?: string; approval?: Approval;
 }
-interface Inspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace }
+interface Inspection { repo?: string; reason?: string; unsupported?: boolean; workspace?: Workspace; /** 진행 중인 Git 조작 때문에 거절했다. 끝나면 저절로 풀린다 */ busy?: true }
 interface Probe { seen: number; result?: Inspection; error?: string }
 interface Claim { folderPath?: string; repo?: string; workspace?: Workspace }
-export interface WorktreePlan extends Claim { spec?: WorktreeSpec; waiting?: string; checking?: true; /** 설정이나 요청을 바꾸기 전에는 풀리지 않는 대기 */ stuck?: true }
+export interface WorktreePlan extends Claim { spec?: WorktreeSpec; /** 작업에 적은 수정 범위 */ paths?: string[]; /** 기기가 원본 작업과 Worktree를 함께 돌린다 */ parallel?: boolean; waiting?: string; checking?: true; /** 설정이나 요청을 바꾸기 전에는 풀리지 않는 대기 */ stuck?: true }
+type Place = Pick<Task, 'device_id' | 'folder_id'>;
+interface Pending extends Claim { id: number; device_id: string; folder_id: string; record: Record }
+/** 통합을 거절한 기기나 답하지 않은 기기에 다시 묻기까지 */
+const RETRY_MS = 15_000;
+const BUSY = '원본/공유 Git 저장소의 작업 완료 대기';
+/** 기기가 Git에 손대기 전에 잠금 때문에 거절한 답 */
+const DEVICE_BUSY = /^(?:The repository is busy|This worktree already has an active operation)/;
 const INHERIT = { enabled: null, max: null } satisfies WorktreeOverride;
 
 function resourceOverlap(aDevice: string, a: Claim, bDevice: string, b: Claim) {
@@ -24,10 +34,21 @@ function resourceOverlap(aDevice: string, a: Claim, bDevice: string, b: Claim) {
     (!a.workspace && !a.repo) || (!b.workspace && !b.repo);
 }
 
+/** 공용 타입이 합쳐지기 전에도 읽는다. 이 값을 알리지 않는 기기는 원본 작업과 Worktree를 함께 잠근다. */
+const parallel = (d: DeviceView | null) => (d as { worktreeParallel?: unknown } | null)?.worktreeParallel === 1;
+/** 같은 원본 체크아웃인 것을 확인했고, 적어 둔 수정 범위가 겹치지 않는 원본 작업과 Worktree 작업인지 */
+function apart(main: Pick<WorktreePlan, 'workspace' | 'paths'>, tree: { workspace?: Workspace; spec: WorktreeSpec }): boolean {
+  const a = main.workspace, b = tree.workspace;
+  return !!a?.repo && !!a.repoId && !!a.folderId && !!b && sameWorkspace(a, b) && foldPath(a.repo) === foldPath(tree.spec.repo) && !pathSetsOverlap(main.paths ?? [], tree.spec.paths);
+}
+
 /** Persistent task allocation (never derive a checkout to reuse from a worker's output). */
 export class Worktrees {
   private probes = new Map<string, Probe>();
   private merging = new Set<number>();
+  private retry = new Map<number, number>();
+  /** 저장소가 비어 있어도 통합을 시작할 수 없는 까닭. auto: 승인한 뒤 저절로 시작하는 통합 */
+  hold: (t: Task, auto: boolean) => string | undefined = () => undefined;
   private store: Store;
   private devices: Devices;
   private wake: () => void;
@@ -99,6 +120,7 @@ export class Worktrees {
     const { status, reason, paths, dependsOn, requested } = r;
     const { branch, path, base, baseBranch, head, changedPaths } = r.result ?? {};
     return { status, reason: reason ?? r.result?.reason, paths, dependsOn, requested, branch, path, base, baseBranch, head, changedPaths, integratedHead: r.integratedHead,
+      integration: r.approval && { state: r.status === 'integrating' ? 'running' : 'waiting', head: r.approval.head, approvedBy: r.approval.actor, approvedAt: r.approval.at, reason: r.reason },
       repo: r.spec?.repo, retainedScratch: r.result?.retainedScratch, canIntegrate: this.integrable(this.store.task(id), r) };
   }
   /** 기기가 커밋과 깨끗한 상태를 확인했으면 합칠 수 있다. 작업자의 말로 막지 않는다. */
@@ -114,6 +136,7 @@ export class Worktrees {
 
   /** A fresh probe is consumed on dispatch. Read-only probes never reserve a folder or a quota slot. */
   reset(deviceId: string) { for (const k of this.probes.keys()) if (k.startsWith(`${deviceId}:`)) this.probes.delete(k); }
+  reconnect(deviceId: string) { this.reset(deviceId); this.retry.clear(); }
   forget(t: Task) {
     this.probes.delete(`${t.device_id}:${t.folder_id}:worktree.inspect`);
     this.probes.delete(`${t.device_id}:${t.folder_id}:workspace.inspect:${t.id}`);
@@ -127,19 +150,30 @@ export class Worktrees {
     void this.devices.call(t.device_id, method, { folderId: t.folder_id }).then((info: Inspection) => { p.result = info ?? {}; }, (e) => { p.error = errorText(e); }).finally(() => { p.seen = Date.now(); this.wake(); });
     return p;
   }
-  private integrations(): (Claim & { id: number; device_id: string; folder_id: string })[] {
-    return this.store.all<{ id: number; device_id: string; folder_id: string; body: string }>(`SELECT t.id,t.device_id,t.folder_id,l.body FROM tasks t JOIN task_log l ON l.task_id=t.id AND l.kind='worktree' WHERE CASE WHEN l.kind='worktree' AND json_valid(l.body) THEN json_extract(l.body,'$.status')='integrating' ELSE 0 END`)
-      .map(({ body, ...t }) => {
-        const r = JSON.parse(body) as Record;
-        return { ...t, repo: r.spec?.repo, workspace: r.workspace, folderPath: this.devices.get(t.device_id)?.folders.find((f) => f.id === t.folder_id)?.path };
-      });
+  /** 통합 중이거나 통합을 승인한 작업. 승인한 차례대로 준다. */
+  private pending(): Pending[] {
+    return this.store.all<{ id: number; device_id: string; folder_id: string; body: string }>(`SELECT t.id,t.device_id,t.folder_id,l.body FROM tasks t JOIN task_log l ON l.task_id=t.id AND l.kind='worktree'
+      WHERE CASE WHEN l.kind='worktree' AND json_valid(l.body) THEN json_extract(l.body,'$.status')='integrating' OR json_extract(l.body,'$.approval') IS NOT NULL ELSE 0 END`)
+      .map(({ body, ...t }) => { const record = JSON.parse(body) as Record; return { ...t, ...this.target(t, record), record }; })
+      .sort((a, b) => (a.record.approval?.order ?? 0) - (b.record.approval?.order ?? 0) || a.id - b.id);
+  }
+  private target(t: Place, r: Record): Claim {
+    return { repo: r.spec?.repo, workspace: r.workspace, folderPath: this.devices.get(t.device_id)?.folders.find((f) => f.id === t.folder_id)?.path };
+  }
+  private integrations(): Pending[] { return this.pending().filter((i) => i.record.status === 'integrating'); }
+  /** 저장소가 비기를 기다리는 승인. 기기나 프로젝트 때문에 시작할 수 없는 것은 다른 일을 막지 않는다. */
+  private approvals(): Pending[] { return this.pending().filter((i) => i.record.status === 'waiting' && !this.hold(this.store.task(i.id)!, true)); }
+  private overlaps(t: Place, p: Claim, q: Place, other: Claim) { return this.sameFolder(t, q) || resourceOverlap(t.device_id, p, q.device_id, other); }
+  private runOverlaps(row: RunRow, i: Place, target: Claim) {
+    const q = row.task_id === null ? null : this.store.task(row.task_id);
+    return (!!q && this.sameFolder(i, q)) || resourceOverlap(i.device_id, target, row.device_id, row.meta);
   }
   private active(): RunRow[] { return this.store.all(`SELECT * FROM runs WHERE kind='task' AND status='running'`); }
-  private sameFolder(t: Task, q: Pick<Task, 'device_id' | 'folder_id'>) { return t.device_id === q.device_id && t.folder_id === q.folder_id; }
+  private sameFolder(t: Place, q: Place) { return t.device_id === q.device_id && t.folder_id === q.folder_id; }
   plan(t: Task, device: DeviceView | null): WorktreePlan {
     const f = device?.folders.find((x) => x.id === t.folder_id), folderPath = f?.path;
     const r = this.record(t.id), mayWrite = f?.access === 'work' || f?.access === 'full';
-    const base: WorktreePlan = { folderPath };
+    const base: WorktreePlan = { folderPath, paths: r?.paths, parallel: parallel(device) };
     if (r?.spec) {
       if (!mayWrite || device?.worktrees !== true) return { ...base, waiting: '보존된 Worktree를 실행하려면 원래 쓰기 폴더와 지원 기기가 필요합니다', stuck: true };
       return { ...base, spec: r.spec, repo: r.spec.repo, workspace: r.workspace };
@@ -155,7 +189,9 @@ export class Worktrees {
       const p = this.probe(t, 'worktree.inspect');
       if (!p.result) return { ...base, ...(p.error ? { waiting: `Git 저장소 확인 실패: ${p.error}` } : { waiting: '실행 기기에서 Git 저장소 확인 중', checking: true }) };
       const { repo } = p.result;
-      if (!repo || p.result.reason || p.result.unsupported) return { ...base, waiting: p.result.reason ?? '지원하는 Git 저장소가 아닙니다', stuck: true };
+      if (!repo || p.result.reason || p.result.unsupported) return { ...base, waiting: p.result.reason ?? '지원하는 Git 저장소가 아닙니다',
+        // 원본을 고치는 중이라 거절했을 수 있다. 그 작업이 끝나면 다시 확인한다.
+        ...(p.result.busy || this.active().some((a) => { const q = a.meta.worktree || a.task_id === null ? null : this.store.task(a.task_id); return !!q && this.sameFolder(t, q); }) ? {} : { stuck: true }) };
       // The device pins the then-current checked-out HEAD when opening this new allocation.
       return { ...base, repo, workspace: p.result.workspace, spec: { key: `wt-${randomUUID()}`, repo, paths: r.paths } };
     }
@@ -178,26 +214,41 @@ export class Worktrees {
       // Disabled policy cannot move an existing checkout back into the user's tree; let one resume at a time.
       if (active.filter((x) => x.project_id === t.project_id && x.meta.worktree).length >= (enabled ? max : 1)) return '프로젝트 Worktree 동시 실행 한도 대기';
     }
+    const together = parallel(this.devices.get(t.device_id));
     for (const row of active) {
-      const q = row.task_id === null ? null : this.store.task(row.task_id), meta = row.meta;
+      const q = row.task_id === null ? null : this.store.task(row.task_id), meta = row.meta, other = meta.worktree as WorktreeSpec | undefined;
       const sameFolder = !!q && this.sameFolder(t, q);
       if (!sameFolder && !resourceOverlap(t.device_id, p, row.device_id, meta)) continue;
-      if (p.spec && meta.worktree && sameFolder && q?.project_id === t.project_id) {
-        const other = meta.worktree as WorktreeSpec;
-        if (foldPath(p.spec.repo) === foldPath(other.repo) && !pathSetsOverlap(p.spec.paths, other.paths)) continue;
+      if (p.spec && other) {
+        if (sameFolder && q?.project_id === t.project_id && foldPath(p.spec.repo) === foldPath(other.repo) && !pathSetsOverlap(p.spec.paths, other.paths)) continue;
+      } else if (q && t.device_id === row.device_id && (p.spec || other)) {
+        // 원본 작업과 Worktree는 체크아웃이 다르다. 프로젝트가 아니라 기기가 확인한 저장소가 같은지 본다.
+        const tree = p.spec ? { workspace: p.workspace, spec: p.spec } : { workspace: meta.workspace, spec: other! };
+        const main = { workspace: p.spec ? meta.workspace : p.workspace }, paths = this.record(p.spec ? q.id : t.id)?.paths;
+        if (apart({ ...main, paths }, tree)) {
+          if (together) continue;
+          return sameFolder ? `${BUSY} (실행 기기의 AOZ를 업데이트하면 원본 작업과 Worktree를 함께 실행합니다)` : BUSY;
+        }
+        if (together && apart(main, tree)) return `수정 범위가 겹치는 ${BUSY}`;
       }
-      return '원본/공유 Git 저장소의 작업 완료 대기';
+      return BUSY;
     }
-    if (this.integrations().some((i) => this.sameFolder(t, i) || resourceOverlap(t.device_id, p, i.device_id, i))) return 'Git 통합 완료 대기';
+    if (this.integrations().some((i) => this.overlaps(t, p, i, i))) return 'Git 통합 완료 대기';
+    // 승인한 통합보다 늦게 온 작업이 계속 앞서면 통합이 끝내 시작하지 못한다. 이미 도는 원본 작업을 기다리는 동안에는 Worktree만 더 시작한다.
+    const first = this.approvals().filter((i) => i.id !== t.id && this.overlaps(t, p, i, i)).find((i) => !p.spec || !active.some((row) => !row.meta.worktree && this.runOverlaps(row, i, i)));
+    if (first) return `먼저 승인한 ${taskNumber(first.id)}의 Git 통합 완료 대기`;
     return;
   }
+  /** 같은 대기열에서 b가 먼저 기다리는 a를 앞지를 수 없는지 */
   orderedTogether(a: WorktreePlan, b: WorktreePlan): boolean {
-    return !a.spec || !b.spec || foldPath(a.spec.repo) !== foldPath(b.spec.repo) || pathSetsOverlap(a.spec.paths, b.spec.paths);
+    if (a.spec && b.spec) return foldPath(a.spec.repo) !== foldPath(b.spec.repo) || pathSetsOverlap(a.spec.paths, b.spec.paths);
+    const [main, tree] = a.spec ? [b, a] : [a, b];
+    return !tree.spec || !a.parallel || !b.parallel || !apart(main, { workspace: tree.workspace, spec: tree.spec });
   }
   begin(t: Task, p: WorktreePlan) {
     const r = this.record(t.id);
     if (!r) return;
-    if (p.spec) this.save(t.id, { ...r, spec: p.spec, workspace: p.workspace, status: 'preparing', reason: undefined, retryIntegration: false,
+    if (p.spec) this.save(t.id, { ...r, spec: p.spec, workspace: p.workspace, status: 'preparing', reason: undefined, retryIntegration: false, approval: undefined,
       result: undefined, resultRun: undefined });
     else this.save(t.id, { ...r, status: 'serial', reason: r.status === 'serial' ? r.reason : undefined });
   }
@@ -222,44 +273,111 @@ export class Worktrees {
       this.save(t.id, { requested: r.requested, paths: r.paths, dependsOn: r.dependsOn, status: 'requested' });
       this.store.update('tasks', { id: t.id }, { native_id: null });
     } else if (r?.spec && t.status !== 'running') {
-      this.save(t.id, { ...r, status: 'waiting', reason: '같은 Worktree에서 이어 실행 대기', retryIntegration: false });
+      this.save(t.id, { ...r, status: 'waiting', reason: '같은 Worktree에서 이어 실행 대기', retryIntegration: false, approval: undefined });
     }
   }
   stop(t: Task) {
     const r = this.record(t.id);
     if (r?.status === 'integrating') throw new HttpError(409, '진행 중인 Git 통합은 강제로 중단하지 않습니다');
     if (r && t.status !== 'running' && r.status !== 'integrated' && r.status !== 'serial') {
-      this.save(t.id, { ...r, status: 'stopped', retryIntegration: false, reason: r.spec ? '중단됨 — 생성된 작업 브랜치와 Worktree를 보존합니다' : '배정 전에 중단됨' });
+      this.save(t.id, { ...r, status: 'stopped', retryIntegration: false, approval: undefined, reason: r.spec ? '중단됨 — 생성된 작업 브랜치와 Worktree를 보존합니다' : '배정 전에 중단됨' });
       this.store.update('tasks', { id: t.id }, { status: 'stopped', updated_at: Date.now() });
     }
   }
-  async integrate(t: Task, changed: () => void, expectedHead: unknown, integrated: () => void) {
+  /** 통합을 승인할 수 있는지 보고 지금의 기록을 준다. */
+  private approvable(t: Task, expectedHead: unknown): Record & { spec: WorktreeSpec } {
     const r = this.record(t.id);
     if (!r?.spec || !this.integrable(this.store.task(t.id), r) || this.merging.has(t.id)) throw new HttpError(409, r?.status === 'integrated' ? '이미 통합했습니다' : `통합할 수 있는 상태가 아닙니다${r?.reason ? `: ${r.reason}` : ''}`);
     if (expectedHead !== undefined && expectedHead !== r.result?.head) throw new HttpError(409, `작업 커밋이 지정한 것과 다릅니다. 지금 커밋: ${r.result?.head}`);
     if (!this.devices.online(t.device_id) || !this.devices.get(t.device_id)?.worktrees) throw new HttpError(503, 'Worktree를 만든 기기의 연결과 버전을 확인하세요');
-    const folderPath = this.devices.get(t.device_id)?.folders.find((f) => f.id === t.folder_id)?.path;
-    const target = { repo: r.spec.repo, folderPath, workspace: r.workspace };
-    if (this.active().some((a) => {
-      const q = this.store.task(a.task_id!);
-      return (q && this.sameFolder(t, q)) || resourceOverlap(t.device_id, target, a.device_id, a.meta);
-    }) || this.integrations().some((a) => a.id !== t.id && resourceOverlap(t.device_id, target, a.device_id, a))) throw new HttpError(409, '같은 저장소의 실행 또는 통합이 끝난 뒤 다시 시도하세요');
-    this.save(t.id, { ...r, status: 'integrating', reason: undefined, retryIntegration: false });
+    return r as Record & { spec: WorktreeSpec };
+  }
+  private approval(r: Record, actor: string): Approval {
+    return r.approval ?? { head: r.result?.head ?? '', actor, at: Date.now(), order: Math.max(0, ...this.pending().map((i) => i.record.approval?.order ?? 0)) + 1, from: r.status, reason: r.reason };
+  }
+  /** 이 통합이 기다려야 하는 까닭. 원본과 저장소를 함께 쓰는 실행, 진행 중인 통합, 먼저 승인한 통합이 끝나야 한다. */
+  private occupied(t: Task, r: Record): string | undefined {
+    const target = this.target(t, r), order = r.approval?.order ?? Infinity;
+    const runs = this.active().filter((row) => this.runOverlaps(row, t, target));
+    if (runs.length) return `${runs.map((row) => `${row.meta.worktree ? 'Worktree' : '원본'} 작업 ${taskNumber(row.task_id!)}`).join(', ')} 완료 대기`;
+    const other = (i: Pending) => i.id !== t.id && this.overlaps(t, target, i, i);
+    // 이미 시작한 통합의 결과 확인은 그 결과를 기다리는 승인보다 먼저다.
+    const before = this.integrations().find(other) ?? (r.status === 'integrating' ? undefined : this.approvals().find((i) => other(i) && i.record.approval!.order < order));
+    if (before) return `먼저 승인한 ${taskNumber(before.id)}의 Git 통합 완료 대기`;
+  }
+  private waitFor(id: number, r: Record, approval: Approval, why: string): boolean {
+    const reason = `승인한 통합 대기: ${why}. 풀리면 저절로 통합합니다`, now = this.record(id);
+    if (now?.status === 'waiting' && now.reason === reason) return false;
+    this.save(id, { ...r, approval, status: 'waiting', reason });
+    return true;
+  }
+  /** 통합을 승인한다. 지금 시작할 수 없으면 승인한 커밋을 적어 두고 기다리게 한다. queued: 이번에 기다리기 시작했다 */
+  approve(t: Task, expectedHead: unknown, actor: string): 'now' | 'queued' | 'waiting' {
+    const r = this.approvable(t, expectedHead);
+    if (r.status === 'integrating') return 'now';
+    const why = this.hold(t, false) ?? this.occupied(t, r);
+    if (!why) return 'now';
+    if (!r.result?.head) throw new HttpError(409, '통합할 작업 커밋을 확인할 수 없습니다');
+    this.waitFor(t.id, r, this.approval(r, actor), why);
+    return r.approval ? 'waiting' : 'queued';
+  }
+  /** 기다리는 승인을 거둔다. 커밋과 Worktree는 그대로 두고 다시 승인할 수 있다. */
+  withdraw(t: Task): void {
+    const r = this.record(t.id);
+    if (r?.status === 'integrating') throw new HttpError(409, '진행 중인 Git 통합은 강제로 중단하지 않습니다');
+    if (!r?.approval) throw new HttpError(409, '기다리는 통합 승인이 없습니다');
+    this.save(t.id, { ...r, approval: undefined, status: r.approval.from, reason: r.approval.reason });
+  }
+  /** 승인한 통합 가운데 지금 시작할 것. 하나를 시작한 뒤에 다음 것을 본다. stale: 승인한 뒤 대상이 바뀌어 거둔 것 */
+  *due(changed: (t: Task) => void): Generator<{ task: Task; approval: Approval; stale?: true }> {
+    for (const { id } of this.pending()) {
+      const task = this.store.task(id), r = this.record(id), approval = r?.approval;
+      if (!task || !approval || this.merging.has(id)) continue;
+      const checking = r.status === 'integrating';
+      if (r.result?.head !== approval.head || !this.integrable(task, r) || (!checking && r.status !== 'waiting')) {
+        // 결과를 모르는 통합은 승인을 거둬도 저장소를 계속 잠근다.
+        this.save(id, { ...r, approval: undefined, ...(r.status === 'waiting' && task.status !== 'queued' ? { status: approval.from } : {}), reason: '승인한 뒤 작업이나 커밋이 바뀌어 통합 승인을 거뒀습니다' });
+        yield { task, approval, stale: true };
+        continue;
+      }
+      const why = this.hold(task, true) ?? (checking ? undefined : this.occupied(task, r));
+      if (why) { if (!checking && this.waitFor(id, r, approval, why)) changed(task); continue; }
+      if ((this.retry.get(id) ?? 0) <= Date.now()) yield { task, approval };
+    }
+  }
+  async integrate(t: Task, changed: () => void, expectedHead: unknown, integrated: () => void, actor = 'browser') {
+    const r = this.approvable(t, expectedHead), checking = r.status === 'integrating';
+    if (this.occupied(t, r)) throw new HttpError(409, '같은 저장소의 실행 또는 통합이 끝난 뒤 다시 시도하세요');
+    const approval = this.approval(r, actor), done = { ...r, approval: undefined };
+    // 승인한 커밋을 함께 적는다. 결과를 받기 전에 허브가 꺼져도 같은 승인으로 기기의 결과를 확인한다.
+    this.save(t.id, { ...r, approval, status: 'integrating', reason: undefined, retryIntegration: false });
+    this.retry.delete(t.id);
     this.merging.add(t.id);
     changed();
     try {
       const result: WorktreeResult = await this.devices.call(t.device_id, 'worktree.integrate', { folderId: t.folder_id, worktree: r.spec, head: r.result?.head });
       if (result.key !== r.spec.key || result.repo !== r.spec.repo) throw new Error('다른 Worktree의 통합 결과를 받았습니다');
+      if (result.status === 'error' && DEVICE_BUSY.test(result.reason ?? '')) {
+        // 허브가 모르는 실행이 기기의 저장소를 쓰고 있다.
+        this.retry.set(t.id, Date.now() + RETRY_MS);
+        if (checking) this.save(t.id, { ...r, approval, reason: '기기에서 저장소를 쓰는 일이 끝나면 통합 결과를 다시 확인합니다' });
+        else this.waitFor(t.id, r, approval, '기기에서 저장소를 쓰는 일의 완료 대기');
+        return this.view(t.id);
+      }
       const status = result.status === 'integrated' || result.status === 'conflict' || result.status === 'dirty' ? result.status : result.status === 'interrupted' ? 'integrating' : 'failed';
       this.store.tx(() => {
-        this.save(t.id, { ...r, result: { ...r.result, ...result, head: r.result?.head, reason: result.reason, ...(status === 'integrated' ? { path: result.path } : {}) },
+        this.save(t.id, { ...done, result: { ...r.result, ...result, head: r.result?.head, reason: result.reason, ...(status === 'integrated' ? { path: result.path } : {}) },
           status, reason: result.reason, integratedHead: status === 'integrated' ? result.head : undefined, retryIntegration: status !== 'integrated' && status !== 'dirty' });
         if (status === 'integrated') integrated();
       });
     } catch (e) {
       // A device rejection before Git starts is definitive; a transport failure is not.
-      const status = e instanceof HttpError && [400, 403, 404, 409].includes(e.status) ? 'failed' : 'integrating';
-      this.save(t.id, { ...r, status, retryIntegration: status === 'failed', reason: status === 'failed' ? errorText(e) : `기기의 통합 결과 확인 필요: ${errorText(e)}. 다시 통합을 요청해 상태를 확인하세요.` });
+      const code = e instanceof HttpError ? e.status : 0, status = [400, 403, 404, 409].includes(code) ? 'failed' : 'integrating';
+      // The device joins or replays the same approval, so an unanswered call is safe to repeat.
+      const again = code === 503 || code === 504;
+      if (again) this.retry.set(t.id, Date.now() + RETRY_MS);
+      this.save(t.id, { ...done, ...(again ? { approval } : {}), status, retryIntegration: status === 'failed', reason: status === 'failed' ? errorText(e)
+        : `기기의 통합 결과 확인 필요: ${errorText(e)}. ${again ? '연결되면 같은 승인으로 저절로 확인합니다.' : '다시 통합을 요청해 상태를 확인하세요.'}` });
       throw e;
     } finally { this.merging.delete(t.id); this.reset(t.device_id); changed(); this.wake(); }
     return this.view(t.id);
