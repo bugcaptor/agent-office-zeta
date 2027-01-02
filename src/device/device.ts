@@ -10,7 +10,7 @@ import { capture, childEnv, eachLine, kill, launch, usesCmdLauncher, which } fro
 import { API_IDS, CLI_IDS, effectiveAccess, isAccess, isApi, isClaudeFullPermissionMode, type Access, type BackendId, type ClaudeFullPermissionMode, type CliId, type RunEvent, type RunSpec, type WorkModel, type WorktreeResult, type WorktreeSpec } from '../cli/types.ts';
 import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/openrouter.ts';
 import { secretSource, setSecret } from '../api/secrets.ts';
-import { HealthMonitor, type HealthView } from './health.ts';
+import { HealthMonitor, probe, type CliUpdater, type HealthView } from './health.ts';
 import { LoadMeter } from './load.ts';
 import { captureScreenshot } from './screenshot.ts';
 import { DiskMeter } from './storage.ts';
@@ -41,7 +41,7 @@ interface Run { backend: BackendId; abort: AbortController; events: RunEvent[]; 
 /** 이 컴퓨터에서 CLI를 실행하고 폴더 목록을 관리한다. 허브가 이 컴퓨터든 다른 컴퓨터든 같다. */
 export class Device {
   readonly limits = new LimitsCache();
-  readonly health = new HealthMonitor({ detect: () => this.detect(), using: (cli) => !!this.updates?.refusing || [...this.runs.values()].some((r) => !r.ended && r.backend === cli), changed: () => this.onChange() });
+  readonly health: HealthMonitor;
   updates?: DaemonUpdates;
   private meter = new LoadMeter(new DiskMeter(() => this.folders.map((f) => f.path)));
   private identity: { id: string; name: string };
@@ -58,7 +58,14 @@ export class Device {
   onEvent: Sink = () => {};
   onChange: () => void = () => {};
 
-  constructor() {
+  /** updater: CLI의 최신 버전 조회와 설치. 없으면 설치와 로그인만 점검한다. 통합 지점: src/cli/updates/index.ts의 { inspect: inspectUpdate, apply: applyUpdate }를 기본값으로 준다. */
+  constructor(updater?: CliUpdater) {
+    this.health = new HealthMonitor({
+      detect: () => this.detect(),
+      using: (cli) => !!this.updates?.refusing || [...this.runs.values()].some((r) => !r.ended && r.backend === cli),
+      version: (cli) => this.backends.find((b) => b.id === cli)?.detail,
+      changed: () => this.onChange(),
+    }, probe, Date.now, updater);
     const file = join(dataDir(), 'device.json');
     let saved: any = {};
     try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { /* 처음 실행 */ }
@@ -137,9 +144,10 @@ export class Device {
       case 'device.refresh': await this.detect(); return this.info();
       // 점검과 업데이트는 호출 제한 시간보다 오래 걸릴 수 있다. 결과는 기기 정보로 알린다.
       case 'health.check': void this.health.check(); return this.health.view();
-      case 'health.set': return this.health.set({ on: p?.on, hours: p?.hours, autoUpdate: p?.autoUpdate });
+      case 'health.set': return this.health.set({ on: p?.on, hours: p?.hours, autoUpdate: p?.autoUpdate, autoInstall: p?.autoInstall });
+      case 'health.cancel': return this.health.cancel(cliId(p?.backend));
       case 'health.update': {
-        const job = this.health.update(backendId(p?.backend) as CliId);
+        const job = this.health.update(cliId(p?.backend));
         await Promise.race([job, new Promise((r) => setTimeout(r, 50))]); // 시작하지 못한 까닭은 바로 알린다
         job.catch(() => {});
         return this.health.view();
@@ -295,7 +303,7 @@ export class Device {
     if (run.ended) return;
     if (event.t === 'usage' && event.at === undefined) event = { ...event, at: Date.now() };
     run.events.push(event);
-    if (event.t === 'end') { run.ended = true; run.endedAt = Date.now(); }
+    if (event.t === 'end') { run.ended = true; run.endedAt = Date.now(); this.health.freed(); } // 끝난 것을 알리면 허브가 곧바로 다음 실행을 보낼 수 있다
     this.onEvent(runId, run.events.length, event);
   }
 
@@ -391,7 +399,8 @@ export class Device {
     }
     const cli = spec.backend as Exclude<BackendId, 'openrouter'>;
     const adapter = ADAPTERS[cli];
-    await this.health.settled(cli);
+    await this.health.settled(cli, run.abort.signal);
+    if (run.stopped) throw new Error('중단됨');
     const file = which(cli);
     if (!file) throw new Error(`이 기기에 ${adapter.label}(${cli})가 설치되어 있지 않습니다`);
     const drawing = spec.mode === 'image';
@@ -495,10 +504,10 @@ export class Device {
 
   /** 돌고 있는 실행의 번호 */
   active(): string[] { return [...this.runs].filter(([, r]) => !r.ended).map(([k]) => k); }
-  busy(): boolean { return this.integrations.size > 0 || this.transfers.active || [...this.runs.values()].some((r) => !r.ended); }
+  busy(): boolean { return !!this.health.active || this.integrations.size > 0 || this.transfers.active || [...this.runs.values()].some((r) => !r.ended); }
   /** 허브가 아직 받았다고 하지 않은 결과가 있는지. 붙어 있는 허브가 1분 넘게 답하지 않으면 그 허브가 지운 실행이다. */
   undelivered(online: boolean): boolean { return [...this.runs.values()].some((r) => r.ended && (!online || Date.now() - r.endedAt! < 60_000)); }
-  stopAll(): void { this.transfers.closeAll(); for (const r of this.runs.values()) if (!r.ended) { r.stopped = true; r.abort.abort(); } }
+  stopAll(): void { this.health.stop(); this.transfers.closeAll(); for (const r of this.runs.values()) if (!r.ended) { r.stopped = true; r.abort.abort(); } }
 }
 
 /** pi의 모델 표에 적힌 크기. 예: 200K, 1.0M */
@@ -532,4 +541,8 @@ function fullMode(v: unknown, access: Access): ClaudeFullPermissionMode | undefi
 export function backendId(v: unknown): BackendId {
   if (![...CLI_IDS, ...API_IDS].includes(v as BackendId)) throw new HttpError(400, `지원하지 않는 백엔드: ${v}`);
   return v as BackendId;
+}
+function cliId(v: unknown): CliId {
+  if (!CLI_IDS.includes(v as CliId)) throw new HttpError(400, `지원하지 않는 CLI: ${v}`);
+  return v as CliId;
 }

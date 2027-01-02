@@ -118,6 +118,9 @@ export class Devices {
       throw new HttpError(409, '작업 범위를 확인하려면 실행 기기의 AOZ를 업데이트하세요');
     if (method.startsWith('artifact.') && remote.info.artifacts !== 1) throw new HttpError(409, '시안을 주고받으려면 실행 기기의 AOZ를 업데이트하세요');
     if (method === 'screen.capture' && remote.info.screenshots !== 1) throw new HttpError(409, '현재 화면을 보려면 그 기기의 AOZ를 업데이트하세요');
+    // 옛 기기는 모르는 설정을 말없이 버린다.
+    if ((method === 'health.cancel' || (method === 'health.set' && (params as { autoInstall?: unknown } | null)?.autoInstall !== undefined)) && remote.info.health?.autoInstall === undefined)
+      throw new HttpError(409, 'CLI 버전을 관리하려면 그 기기의 AOZ를 업데이트하세요');
     if (method === 'run.start' && (params as RunSpec)?.worktree !== undefined && remote.info.worktrees !== true)
       throw new HttpError(409, 'Worktree를 사용하려면 실행 기기의 AOZ를 업데이트하세요');
     // 옛 기기는 설정을 무시하고 Claude full을 항상 bypass로 연다.

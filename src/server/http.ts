@@ -41,7 +41,7 @@ const HEADERS = {
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cross-origin-resource-policy': 'same-origin',
 };
 /** 화면에서 기기에 바로 부를 수 있는 요청. 실행은 프로젝트를 거쳐서만 한다. */
-const DEVICE_CALLS = new Set(['folders.add', 'folders.update', 'folders.remove', 'dirs.list', 'models.list', 'secrets.set', 'device.rename', 'device.refresh', 'health.check', 'health.set', 'health.update']);
+const DEVICE_CALLS = new Set(['folders.add', 'folders.update', 'folders.remove', 'dirs.list', 'models.list', 'secrets.set', 'device.rename', 'device.refresh', 'health.check', 'health.set', 'health.update', 'health.cancel']);
 
 type Handler = (req: IncomingMessage, params: string[], query: URLSearchParams) => unknown;
 
