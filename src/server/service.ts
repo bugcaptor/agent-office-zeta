@@ -3,11 +3,12 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, w
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { searchPath, which } from '../cli/process.ts';
-import { dataDir, log } from '../util.ts';
+import { enrollProblem, LINUX, managerEnv, managerProblem, UNIT } from '../update/systemd.ts';
+import { dataDir, log, writeAtomic } from '../util.ts';
 
 export const NAME = 'Agent Office Zeta';
 const LABEL = 'dev.bugcaptor.agent-office-zeta';
-const run = (file: string, args: string[], quiet = false): void => { execFileSync(file, args, { stdio: quiet ? 'ignore' : 'inherit' }); };
+const run = (file: string, args: string[], quiet = false): void => { execFileSync(file, args, { stdio: quiet ? 'ignore' : 'inherit', env: managerEnv() }); };
 const xml = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /** Homebrew의 실제 경로에는 버전이 들어 있어 업그레이드하면 사라진다. 같은 파일을 가리키는 PATH의 이름을 쓴다. */
@@ -42,10 +43,16 @@ export async function keep(entry: string, port: number, onceRoot?: string): Prom
 
 export interface Service {
   file: string; text: string; launcher?: { file: string; text: string };
+  /** 로그를 어디서 보는지 */
+  logs: string;
   /** 지금 켠다. */
   start(): void;
-  /** 서비스 관리자가 데몬을 다시 켜지 않게 한다. */
+  /** 서비스 관리자가 데몬을 다시 켜지 않게 한다. 등록은 남아 다음 로그인 때는 켜진다. */
   stop(): void;
+  /** 등록 파일 말고도 서비스 관리자가 기억하는 것을 지운다. */
+  forget?(): void;
+  /** 이 컴퓨터에서 서비스를 등록할 수 없으면 그 이유 */
+  unusable?(): string | null;
   /** 이 프로세스가 이 서비스로 켜져 있어 시작 명령을 바꿔도 되면 null, 아니면 그 이유 */
   blocked(): string | null;
 }
@@ -60,7 +67,7 @@ export function service(entry: string, port: number, plat: string = process.plat
     // 로그인 항목은 첫 인자의 파일 이름으로 보인다. node를 바로 부르면 "node"로 나와 무엇인지 알 수 없다.
     const launcher = { file: join(home, NAME), text: `#!/bin/sh\nexec '${command[0].replace(/'/g, `'\\''`)}' "$@"\n` };
     return {
-      file, launcher,
+      file, launcher, logs: `${logFile}를 확인하세요.`,
       text: `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -92,7 +99,7 @@ export function service(entry: string, port: number, plat: string = process.plat
     // 로그인 때 창 없이 켠다. 작업 스케줄러와 달리 관리자 권한이 필요 없다.
     const file = join(process.env.APPDATA ?? join(homedir(), 'AppData/Roaming'), 'Microsoft/Windows/Start Menu/Programs/Startup/agent-office-zeta.vbs');
     return {
-      file,
+      file, logs: `${logFile}를 확인하세요.`,
       text: `Set sh = CreateObject("WScript.Shell")\r\nsh.Environment("Process")("AOZ_HOME") = "${dataDir()}"\r\nsh.Run "cmd /c ""${[...command, '--keep'].map(q).join(' ')} >> ${q(logFile)} 2>&1""", 0, False\r\n`,
       start() { run('wscript.exe', [file]); },
       // 지키는 쪽만 그만두게 한다. 데몬은 main.ts가 끈다.
@@ -106,39 +113,54 @@ export function service(entry: string, port: number, plat: string = process.plat
   }
   const file = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'systemd/user/agent-office-zeta.service');
   const q = (s: string): string => `"${s.replace(/[\\"]/g, '\\$&').replace(/%/g, '%%')}"`;
+  // 등록한 데몬은 업데이트할 때 스스로 끝나고, systemd가 새 커밋을 켠다. 몇 번 이어 꺼져도 포기하지 않아야 이전 커밋으로 돌아온다.
   return {
-    file,
+    file, logs: 'journalctl --user -u agent-office-zeta 로 로그를 확인하세요.',
     text: `[Unit]
 Description=Agent Office Zeta
 After=network-online.target
-
+${onceRoot ? 'StartLimitIntervalSec=0\n' : ''}
 [Service]
-ExecStart=${command.map(q).join(' ')}
+ExecStart=${command.map((c, n) => (n ? q(c).replaceAll('$', '$$$$') : q(c))).join(' ')}
 Environment=${q(`PATH=${searchPath()}`)}
 Environment=${q(`AOZ_HOME=${dataDir()}`)}
-Restart=on-failure
-RestartSec=3
+Restart=${onceRoot ? 'always' : 'on-failure'}
+RestartSec=${onceRoot ? 1 : 3}
 
 [Install]
 WantedBy=default.target
 `,
-    start() { run('systemctl', ['--user', 'daemon-reload']); run('systemctl', ['--user', 'enable', 'agent-office-zeta']); run('systemctl', ['--user', 'restart', 'agent-office-zeta']); },
-    stop() { try { run('systemctl', ['--user', 'disable', '--now', 'agent-office-zeta'], true); } catch { /* 떠 있지 않았다 */ } },
-    // 서비스를 멈추면 systemd가 등록 프로세스까지 끈다.
-    blocked: () => 'Linux에서는 등록할 수 없습니다.',
+    start() {
+      run('systemctl', ['--user', 'daemon-reload']);
+      try { run('systemctl', ['--user', 'reset-failed', UNIT], true); } catch { /* 실패한 적이 없다 */ }
+      run('systemctl', ['--user', '--quiet', 'enable', UNIT]);
+      run('systemctl', ['--user', 'restart', UNIT]);
+    },
+    // 등록하는 도중에 컴퓨터가 꺼져도 다음에 켜져 되돌릴 수 있게 disable은 하지 않는다.
+    stop() { try { run('systemctl', ['--user', 'stop', UNIT], true); } catch { /* 떠 있지 않았다 */ } },
+    forget() {
+      try { run('systemctl', ['--user', 'disable', UNIT], true); } catch { /* 등록하지 않았다 */ }
+      rmSync(file, { force: true });
+      try { run('systemctl', ['--user', 'daemon-reload'], true); } catch { /* 사용자 관리자가 없다 */ }
+    },
+    unusable: managerProblem,
+    blocked: () => enrollProblem(file),
   };
 }
 
 export function install(s: Service): void {
   mkdirSync(dirname(s.file), { recursive: true });
   mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
-  writeFileSync(s.file, process.platform === 'win32' ? Buffer.from('\ufeff' + s.text, 'utf16le') : s.text);
+  // 쓰다가 꺼지면 다음에 켤 방법이 없다.
+  if (LINUX) writeAtomic(s.file, s.text);
+  else writeFileSync(s.file, process.platform === 'win32' ? Buffer.from('\ufeff' + s.text, 'utf16le') : s.text);
   if (s.launcher) { writeFileSync(s.launcher.file, s.launcher.text); chmodSync(s.launcher.file, 0o755); }
   s.start();
 }
 export function uninstall(s: Service): boolean {
   const had = existsSync(s.file);
   s.stop();
+  s.forget?.();
   rmSync(s.file, { force: true });
   if (s.launcher) rmSync(s.launcher.file, { force: true });
   return had;

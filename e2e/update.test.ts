@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -19,7 +19,7 @@ test('등록한 데몬은 하던 일을 마치고 업데이트하며, 새 커밋
   const env: NodeJS.ProcessEnv = { ...f.env, GIT_ALLOW_PROTOCOL: undefined, PATH: `${f.env.PATH}:${join(process.execPath, '..')}` };
   const remote = join(f.home, 'remote.git'), tree = join(f.home, 'tree'), launcher = join(f.home, 'launcher'), once = join(f.home, 'once'), data = join(f.home, 'data');
   const git = (...args: string[]) => execFileSync('git', args, { env, encoding: 'utf8' }).trim();
-  git('init', '-q', '--bare', '-b', 'main', remote);
+  git('init', '-q', '--bare', '--shared=0644', '-b', 'main', remote);
   const checkout = (dir: string, commit?: string) => {
     for (const p of CODE) rmSync(join(dir, p), { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
@@ -61,7 +61,8 @@ test('등록한 데몬은 하던 일을 마치고 업데이트하며, 새 커밋
   const info = () => JSON.parse(aoz('update', 'once-info', once));
   const serving = (sha: string) => eventually(async () => { const h = await api('GET', '/update/health'); return h.sha === sha && h.ready && !h.held; }, `${sha} 가동\n${log}`, 60_000);
   const update = (sha: string) => api('POST', '/control', { op: 'daemon update', params: { sha } });
-  const settled = async (id: string) => eventually(() => { const v = info(); return v.id === id && !['preparing', 'draining', 'trial', 'rollback'].includes(v.phase) && v; }, `업데이트 ${id}\n${log}`, 120_000);
+  // 결과를 적은 뒤에도 업데이트 프로세스는 데몬이 다시 켜진 것을 볼 때까지 남아 다음 요청을 막는다.
+  const settled = async (id: string) => eventually(() => { const v = info(); return v.id === id && !['preparing', 'draining', 'trial', 'rollback'].includes(v.phase) && spawnSync('pgrep', ['-f', `once-worker ${once}`]).status === 1 && v; }, `업데이트 ${id}\n${log}`, 120_000);
   const names = async () => (await api('GET', '/state')).projects.map((p: any) => p.name);
   await serving(first);
 

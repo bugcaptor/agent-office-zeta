@@ -14,6 +14,7 @@ import { GitRepository, resolveGitSource, type GitCandidate, type GitSource } fr
 import { changeOnceSource, initOnce, ONCE_MARKER, onceDataOK, onceSource, onceState, onceView, recoverOnce, type OnceBoot } from './once.ts';
 import { lockPort, patient, privateDir, removeTree, unlockPort, wait, WINDOWS, windowsPrivate } from './platform.ts';
 import { bounded, compare, durable } from './release.ts';
+import { apart, closeWrites, LINUX, managerEnv, serviceCgroup } from './systemd.ts';
 
 /** 웹 설정에서 업데이트의 기준 저장소를 등록하고 바꾼다.
  * 등록은 지금 도는 데몬이 고정 사본을 준비하고 하던 일을 마친 뒤, 떨어진 프로세스가 데몬을 멈추고 initOnce로
@@ -86,7 +87,12 @@ export class UpdateSource {
     const git = (...args: string[]): Promise<string | null> => capture('git', args, { cwd: ROOT, timeout: 5000 }).then((r) => (r.code === 0 ? r.out.trim() : null), () => null);
     const [top, sha, branch, changes] = await Promise.all([git('rev-parse', '--show-toplevel'), git('rev-parse', 'HEAD'), git('symbolic-ref', '--short', 'HEAD'), git('status', '--porcelain', '--untracked-files=no', '--', 'bin', 'src', 'web', 'package.json')]);
     try { if (!top || realpathSync(top) !== realpathSync(ROOT)) return; } catch { return; }
-    const pin = await resolveGitSource(realpathSync(ROOT), branch ?? 'main').catch(() => null);
+    // 그룹 쓰기를 여는 배포판(umask 002)에서 받은 폴더는 경로로는 받지 않는다. 주소는 등록하기 전에 사람이 확인하므로 주소만 읽는다.
+    const pin = await resolveGitSource(realpathSync(ROOT), branch ?? 'main').catch(async (e) => {
+      const url = LINUX ? await git('config', '--local', '--get', 'remote.origin.url') : null;
+      if (!url) throw e;
+      return resolveGitSource(url, branch ?? 'main');
+    }).catch(() => null);
     this.here = { sha: gitSha(sha) ? sha : null, dirty: !!changes, source: pin?.remote ?? null, branch };
   }
   get busy(): boolean { return !!this.job; }
@@ -104,7 +110,16 @@ export class UpdateSource {
   }
   private get currentSha(): string | null { return this.boot ? this.boot.release.tip.sha : this.here.sha; }
 
-  async read(): Promise<SourceView> { await this.ready; return this.view(); }
+  async read(): Promise<SourceView> {
+    await this.ready;
+    // 시작 명령을 바꾼 뒤 마무리를 적기 전에 등록 프로세스가 꺼졌으면 등록은 끝난 것이다.
+    const plan = this.boot && readPlan(baseDir());
+    if (plan?.phase === 'switching' && plan.lock && onceRoot(plan) === this.boot!.root) {
+      const lock = await lockPort(plan.lock).catch(() => null);
+      if (lock) { await unlockPort(lock); if (readPlan(baseDir())?.phase === 'switching') save(baseDir(), { ...plan, phase: 'done', lock: null, detail: null }); }
+    }
+    return this.view();
+  }
   private view(): SourceView {
     const reason = this.boot ? null : this.blocked(), latest = this.latest;
     const status = latest?.sha === this.currentSha && latest ? 'current' : latest?.status;
@@ -237,11 +252,11 @@ const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() ?
 const bad = (e: unknown): never => { throw e instanceof HttpError ? e : new HttpError(409, errorText(e)); };
 
 function spawnWorker(base: string, plan: Plan): ChildProcess {
-  const env: NodeJS.ProcessEnv = { ...process.env, AOZ_HOME: plan.data };
+  const env: NodeJS.ProcessEnv = { ...managerEnv(), AOZ_HOME: plan.data };
   delete env.NODE_OPTIONS;
   delete env.AOZ_RUN;
-  const out = openSync(join(base, 'enroll.log'), 'a', 0o600);
-  try { return fork(plan.launcher!, ['update', 'once-enroll', base], { cwd: base, env, execArgv: [], detached: true, windowsHide: true, stdio: ['ignore', out, out, 'ipc'] }); }
+  const out = openSync(join(base, 'enroll.log'), 'a', 0o600), [execPath, execArgv] = apart(process.execPath, []);
+  try { return fork(plan.launcher!, ['update', 'once-enroll', base], { cwd: base, env, execPath, execArgv, detached: true, windowsHide: true, stdio: ['ignore', out, out, 'ipc'] }); }
   finally { closeSync(out); }
 }
 
@@ -249,6 +264,7 @@ function spawnWorker(base: string, plan: Plan): ChildProcess {
 export async function enrollWorker(base: string): Promise<void> {
   const plan = readPlan(base);
   if (!plan?.launcher || !RUNNING.includes(plan.phase) || realpathSync(dataDir()) !== plan.data || baseDir() !== realpathSync(base)) throw new Error('마칠 등록이 없습니다');
+  if (serviceCgroup()) throw new Error('등록 프로세스가 데몬의 systemd 서비스를 벗어나지 못했습니다');
   const root = onceRoot(plan), old = service(plan.entry, plan.port), lock = await lockPort(0);
   const tell = (t: string): Promise<void> => new Promise((ok) => { if (process.connected) process.send!({ t }, () => ok()); else ok(); });
   const step = (change: Partial<Plan>): void => save(base, Object.assign(plan, change));
@@ -262,6 +278,7 @@ export async function enrollWorker(base: string): Promise<void> {
         await stopped(plan);
         if (pending(root)) { await recoverOnce(root); throw new Error(CUT); }
         log('기존 데몬이 끝났습니다. 실행본을 준비합니다');
+        closeWrites(old.file); // 백업할 이전 시작 파일
         await initOnce(root, plan.source, plan.branch, plan.sha, plan.data, plan.port, plan.launcher, old.file);
       } catch (e) {
         const why = errorText(e).slice(0, 400);
@@ -277,9 +294,10 @@ export async function enrollWorker(base: string): Promise<void> {
         return;
       }
     }
-    install(service(plan.launcher, plan.port, process.platform, root));
+    const next = service(plan.launcher, plan.port, process.platform, root);
+    install(next);
     const up = await admitted(plan);
-    step({ phase: 'done', lock: null, detail: up ? null : `등록은 했지만 데몬이 다시 켜진 것을 확인하지 못했습니다. ${join(root, 'daemon.log')}를 확인하세요.` });
+    step({ phase: 'done', lock: null, detail: up ? null : `등록은 했지만 데몬이 다시 켜진 것을 확인하지 못했습니다. ${next.logs}` });
     log(up ? '등록했습니다' : '데몬이 다시 켜진 것을 확인하지 못했습니다');
   } finally { await unlockPort(lock); }
 }

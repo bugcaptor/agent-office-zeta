@@ -4,13 +4,14 @@ import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import type { Server } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { errorText, HttpError } from '../util.ts';
+import { errorText, HttpError, log } from '../util.ts';
 import { assertStoppedData, restoreData, snapshotData } from './backup.ts';
 import { gitSha } from './daemon.ts';
 import { stageGitRelease, verifiedGitRelease, type GitRelease } from './git-release.ts';
 import { GitRepository, resolveGitSource, type GitCandidate, type GitSource } from './git.ts';
 import { lockPort, owned, patient, portOK, privateDir, removeTree, unlockPort, wait, WINDOWS, windowsPrivate } from './platform.ts';
 import { bounded, compare, durable, stable } from './release.ts';
+import { apart, closeData, LINUX, managerEnv, serviceCgroup, updateProblem } from './systemd.ts';
 
 export const ONCE_MARKER = '.aoz-once-v1';
 
@@ -95,11 +96,22 @@ function era(root: string, a: Attempt, kind: 'started' | 'drained'): number | nu
 }
 export function markOnceDrained(boot: OnceBoot, id: string): void { durable(join(work(boot.root, id), 'drained.json'), process.pid); }
 
+/** systemd ends an update along with the login session or the machine, and a headless Linux box has nobody to run once-recover.
+ * The updater holds the guard for as long as it lives, so a live one is never disturbed. False if the data could not be restored. */
+async function resumeAfterCut(root: string, config: Config): Promise<boolean> {
+  const { active, attempt } = onceState(root);
+  if (!active || !attempt || !await guard(config).then(unlockPort).then(() => true, () => false)) return true;
+  try { await recoverOnce(root); log('중단된 업데이트를 되돌렸습니다'); return true; }
+  catch (e) { log('중단된 업데이트를 되돌리지 못했습니다. once-recover를 직접 실행하세요:', errorText(e)); return false; }
+}
+
 /** Stable service entry, not a polling updater. The service manager only restarts this entry.
  * Lock before importing code; never start active code over an uncommitted trial or restoration. */
 export async function onceServe(path: string): Promise<void> {
   const { root, config } = installation(path);
+  let failed = false;
   for (;;) {
+    if (LINUX && !failed) failed = !await resumeAfterCut(root, config);
     const lock = await lockPort(config.lease).catch(() => null);
     if (!lock) { await wait(150); continue; }
     let booted = false;
@@ -132,21 +144,24 @@ export async function onceServe(path: string): Promise<void> {
 }
 
 function spawnEntry(config: Config, action: string, root: string, args: string[], detached: boolean): ChildProcess {
-  const env: NodeJS.ProcessEnv = { ...process.env, AOZ_HOME: config.data };
+  const env: NodeJS.ProcessEnv = { ...managerEnv(), AOZ_HOME: config.data };
   delete env.NODE_OPTIONS;
   delete env.AOZ_RUN;
   // From `root`: a working directory inside the data would keep Windows from replacing it.
-  return spawn(process.execPath, [config.entry, 'update', action, root, ...args], { cwd: root, env, detached, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+  const run = [config.entry, 'update', action, root, ...args], [file, argv] = detached ? apart(process.execPath, run) : [process.execPath, run];
+  return spawn(file, argv, { cwd: root, env, detached, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
 }
 
-/** Only the authorized local daemon starts this process. It has its own process group
- * and no keepalive dependency on the daemon or the requesting conversation. */
+/** Only the authorized local daemon starts this process. It has its own process group (on Linux its own
+ * systemd scope) and no keepalive dependency on the daemon or the requesting conversation. */
 export async function scheduleOnce(boot: OnceBoot, sha?: unknown): Promise<OnceView> {
   if (sha !== undefined && !gitSha(sha)) throw new HttpError(400, '대상은 Git 전체 SHA여야 합니다');
+  const why = updateProblem();
+  if (why) throw new HttpError(409, why);
   const child = spawnEntry(boot.config, 'once-worker', boot.root, sha ? [String(sha)] : [], true);
   return new Promise((ok, no) => {
     const fail = (): void => { child.kill(); finish(); no(new HttpError(503, '독립 업데이트 프로세스에 인계하지 못했습니다. 상태를 확인하세요')); };
-    const timer = setTimeout(fail, 5000);
+    const timer = setTimeout(fail, LINUX ? 15_000 : 5000); // small Linux boards start slowly
     const finish = (): void => { clearTimeout(timer); child.off('exit', fail); if (child.connected) child.disconnect(); child.unref(); };
     child.once('error', fail);
     child.once('exit', fail);
@@ -188,7 +203,7 @@ export async function recoverOnce(path: string): Promise<OnceView> {
   } finally { await unlockPort(lock); }
 }
 
-const START_MS = WINDOWS ? 60_000 : 25_000; // looking for the installed CLIs takes longer there
+const START_MS = WINDOWS || LINUX ? 60_000 : 25_000; // Windows looks for the installed CLIs longer; small Linux boards start slowly
 /** Take the registered service down, but never under a running update. */
 export async function stopOnce(root: string, config: Config, unregister: () => void): Promise<void> {
   const lock = await guard(config);
@@ -254,6 +269,7 @@ async function replace(root: string, config: Config, s: State, a: Attempt, signa
   const lock = await lease(config), trial: Attempt = { ...a, phase: 'trial', target };
   try {
     dataOK(config);
+    closeData(config.data);
     snapshotData(backup(root, a.id), config.data, config.serviceFile);
     await recheck();
     save(root, { ...s, attempt: trial }); // before any candidate can open SQLite for writing
@@ -322,6 +338,7 @@ export async function onceWorker(path: string, sha?: string): Promise<void> {
   let lock: Server | undefined, accepted = false;
   try {
     const { root, config } = installation(path);
+    if (serviceCgroup()) throw new Error('업데이트 프로세스가 데몬의 systemd 서비스를 벗어나지 못했습니다');
     lock = await guard(config);
     const s = onceState(root);
     if (!s.active || s.attempt) throw new Error('먼저 설치 상태를 확인하고 필요한 경우 once-recover를 실행하세요');

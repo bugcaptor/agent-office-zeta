@@ -17,6 +17,7 @@ import { DATA_EPOCH } from './update/release.ts';
 import { markOnceDrained, ONCE_MARKER, onceBoot } from './update/once.ts';
 import { OnceDaemon } from './update/once-daemon.ts';
 import { settleEnroll, UpdateSource } from './update/enroll.ts';
+import { LINUX, lingers } from './update/systemd.ts';
 import { dataDir, DEFAULT_PORT, errorText, log, VERSION, writeAtomic } from './util.ts';
 
 const HELP = `Agent Office Zeta ${VERSION}
@@ -196,15 +197,45 @@ async function serve(): Promise<void> {
 }
 
 const UPDATE_HELP = `데몬 업데이트 (docs/UPDATE.md)
-보통은 웹의 설정 > 데몬 업데이트에서 기준 저장소를 등록하고, 프로젝트 대화나 아래 명령으로 요청합니다.
+보통은 웹의 설정 > 데몬 업데이트나 아래 register로 기준 저장소를 등록하고, 프로젝트 대화나 아래 명령으로 요청합니다.
+  aoz update register [저장소] [--branch <이름>] [--commit <전체 SHA>]    켜져 있는 이 컴퓨터의 데몬에 기준을 등록하거나 바꾼다. --commit 없이는 확인만 한다
   aoz daemon update [--device <연결된 기기>] [--sha <전체 SHA>]    한 번 업데이트하도록 예약
   aoz daemon update-status [--device <연결된 기기>]    현재 SHA와 실행 결과
 
 직접 등록하고 복구하기:
   aoz update once-init <새 경로> <공급원> --from-home <기존 데이터> --port <n> --branch <이름> --commit <전체 SHA> [--service-file <기존 등록 파일>]
   aoz update once-serve <경로>    기존 서비스 관리자에서 실행할 고정 시작 명령
-  aoz update once-install <경로> | once-uninstall <경로>    로그인할 때 once-serve를 켜고 지키게 등록하거나 푼다 (macOS, Windows)
+  aoz update once-install <경로> | once-uninstall <경로>    로그인할 때 once-serve를 켜고 지키게 등록하거나 푼다
   aoz update once-info <경로> | once-recover <경로>`;
+
+/** 웹 설정의 등록과 같은 일을 터미널에서 한다. 화면이 없는 서버에서는 localhost 화면을 열기 어렵다. */
+async function register(given?: string): Promise<void> {
+  const view = await api('GET', '/daemon-update');
+  if (view.state === 'unsupported') throw new Error(view.reason);
+  if (view.job?.running) throw new Error('이미 등록이나 업데이트를 하는 중입니다');
+  const source = given === undefined ? view.source : existsSync(given) ? resolve(given) : given, branch = values.branch ?? view.branch;
+  const tip = await api('POST', '/daemon-update/check', { source, branch });
+  console.log(`저장소   ${tip.remote}\n브랜치   ${tip.branch}\n커밋     ${tip.sha} (${tip.version})`);
+  if (tip.status === 'blocked') throw new Error(tip.detail);
+  if (values.commit === undefined) {
+    const again = ['aoz update register', ...(given === undefined ? [] : [`'${source.replaceAll("'", "'\\''")}'`]), ...(values.branch ? ['--branch', values.branch] : []), '--commit', tip.sha, ...(values.port ? ['--port', values.port] : [])].join(' ');
+    const hub = view.state === 'ready' && (await api('GET', '/state')).link.url;
+    console.log(`\n이 저장소의 코드가 이 컴퓨터에서 내 권한으로 실행됩니다.${hub ? ` 등록하면 연결된 허브(${hub})의 대화에서도 이 컴퓨터의 업데이트를 요청할 수 있습니다.` : ''} 맞으면 아래 명령으로 등록하세요.\n  ${again}`);
+    return;
+  }
+  if (values.commit !== tip.sha) throw new Error('적은 커밋이 지금 브랜치의 최신 커밋과 다릅니다. --commit 없이 다시 확인하세요');
+  await api('PUT', '/daemon-update', { source, branch, sha: tip.sha });
+  if (view.state === 'registered') { console.log('기준을 바꿨습니다.'); return; }
+  console.log('등록합니다. 하던 일이 끝나기를 기다린 뒤 1분쯤 끊깁니다. 이 명령을 멈춰도 등록은 계속됩니다.');
+  for (let said = '', lost = 0; ; await sleep(500)) {
+    const v = await api('GET', '/daemon-update').catch(() => null);
+    if (!v) { if (++lost > 600) throw new Error(`데몬이 다시 켜지지 않습니다. ${service(entry, port).logs}`); continue; }
+    lost = 0;
+    if (v.job?.failed) throw new Error(v.job.detail ?? '등록하지 못했습니다');
+    if (v.state === 'registered' && !v.job?.running) { console.log(`등록했습니다. 다음부터는 대화에서 요청하거나 aoz daemon update로 업데이트합니다.${v.job?.detail ? `\n${v.job.detail}` : ''}`); return; }
+    if (v.job?.detail && v.job.detail !== said) console.log(said = v.job.detail);
+  }
+}
 
 async function runUpdate(args: string[]): Promise<void> {
   const [action, ...rest] = args;
@@ -223,13 +254,14 @@ async function runUpdate(args: string[]): Promise<void> {
   }
   if ((action === 'once-install' || action === 'once-uninstall') && rest.length === 1) {
     const { installation, stopOnce } = await import('./update/once.ts'), { root, config } = installation(rest[0]);
-    if (process.platform === 'linux') throw new Error('Linux에서는 서비스를 직접 등록하세요 (docs/UPDATE.md)');
     process.env.AOZ_HOME = config.data; // the service definition records it
-    const s = service(config.entry, config.port, process.platform, root);
+    const s = service(config.entry, config.port, process.platform, root), why = action === 'once-install' && s.unusable?.();
+    if (why) throw new Error(why);
     if (action === 'once-install') install(s); else await stopOnce(root, config, () => uninstall(s));
     console.log(`${action === 'once-install' ? '등록하고 켰습니다' : '등록을 풀고 껐습니다'}: ${s.file}`);
     return;
   }
+  if (action === 'register' && rest.length <= 1) return register(rest[0]);
   if (action === 'once-info' && rest.length === 1) return print((await import('./update/once.ts')).onceInfo(rest[0]));
   if (action === 'once-recover' && rest.length === 1) return print(await (await import('./update/once.ts')).recoverOnce(rest[0]));
   if (action === 'once-enroll' && rest.length === 1) return (await import('./update/enroll.ts')).enrollWorker(rest[0]);
@@ -250,11 +282,13 @@ async function main(): Promise<void> {
     case 'guide': console.log(guide(`node ${/[^\w/.\\:-]/.test(entry) ? JSON.stringify(entry) : entry}`)); return;
     case 'install': {
       if (!!values.hub !== !!values.code) throw new Error('--hub와 --code는 함께 써야 합니다');
-      const s = service(entry, port);
+      const s = service(entry, port), why = s.unusable?.();
+      if (why) throw new Error(why);
       s.stop();
       await stopDaemon();
       install(s);
       console.log(`등록했습니다: ${s.file}`);
+      if (LINUX && !lingers()) console.log('로그아웃하면 데몬도 꺼집니다. 계속 켜 두려면 loginctl enable-linger를 실행하세요.');
       for (let i = 0; i < 40; i++) {
         const st = await api('GET', '/state').catch(() => null);
         if (!st) { await sleep(500); continue; }
@@ -262,7 +296,7 @@ async function main(): Promise<void> {
         console.log(openBrowser(st.urls[0]) ? `브라우저에서 이어서 설정하세요: ${st.urls[0]}` : `이 컴퓨터의 브라우저에서 여세요: ${st.urls[0]}\n브라우저가 없으면 aoz tailnet on 으로 열고 다른 기기에서 접속하세요.`);
         return;
       }
-      throw new Error(`아직 응답이 없습니다. ${join(dataDir(), 'daemon.log')}를 확인하세요.`);
+      throw new Error(`아직 응답이 없습니다. ${s.logs}`);
     }
     case 'uninstall': {
       const had = uninstall(service(entry, port));
