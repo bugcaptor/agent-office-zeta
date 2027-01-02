@@ -12,7 +12,7 @@ const info = (status: string, more: Partial<Info> = {}): { at: number; pending: 
 const health = (clis: object, more = {}) => ({ on: true, hours: 24, autoUpdate: false, autoInstall: false, at: 1, next: null, busy: false, clis, ...more });
 const LIST = [
   { id: 'hub', name: '허브', self: true, platform: 'darwin', health: health({ claude: info('available', { method: 'native' }), codex: info('available', { method: 'npm:latest' }), pi: info('manual', { method: 'homebrew:claude-code@latest', detail: 'brew upgrade로 업데이트하세요' }), agy: info('unknown', { latest: undefined, method: 'unknown', detail: '응답이 없습니다' }) }) },
-  { id: 'far', name: '아주-긴-이름의-연구실-기기'.repeat(4), platform: 'win32', health: health({ codex: info('available', { current: '1.0.0-beta.20270101.abcdef0123456789', latest: '1.1.0-beta.20270102.abcdef0123456789' }), claude: info('current') }) },
+  { id: 'far', name: '아주-긴-이름의-연구실-기기'.repeat(4), platform: 'win32', health: health({ codex: info('available', { current: '1.0.0-beta.20270101.abcdef0123456789', latest: '1.1.0-beta.20270102.abcdef0123456789', method: 'homebrew:codex' }), claude: info('current', { method: 'native:stable' }), pi: info('manual', { method: 'winget' }), agy: info('manual', { method: 'system' }) }) },
   { id: 'old', name: '예전 기기', platform: 'linux', version: '0.7.0', health: { on: true, hours: 24, autoUpdate: false, at: 1, next: null, busy: false, clis: { claude: { at: 1, problem: '이 버전을 더 쓸 수 없습니다', since: 1, update: 'available-here' }, codex: { at: 1 } } } },
   { id: 'ancient', name: '점검 없는 기기', platform: 'linux', version: '0.3.0' },
   { id: 'off', name: '꺼진 기기', platform: 'linux', online: false, health: health({ codex: info('available') }) },
@@ -79,7 +79,7 @@ test('CLI마다 현재·최신 버전, 설치 방식, 상태를 보이고 예전
   for (const { id } of LIST) await unfold(b, id);
   for (const [n, parts] of [[1, ['1.0.0 → 1.1.0', '업데이트 가능 · 공식 설치 프로그램']], [2, ['업데이트 가능 · npm']], [3, ['1.0.0 → 1.1.0', '수동 업데이트 · Homebrew (claude-code@latest)', 'brew upgrade로']], [4, ['1.0.0', '최신 버전 조회 실패 · 설치 방식 모름', '응답이 없습니다']]] as const) for (const x of parts) await b.text(cli('hub', n), x);
   assert.deepEqual(await names(b, `${panel('hub')} .backends`), ['Claude Code 업데이트', 'Codex 업데이트']);
-  await b.text(cli('far', 1), '최신 · npm');
+  for (const [n, x] of [[1, '최신 · 공식 설치 프로그램 (stable)'], [2, '업데이트 가능 · Homebrew (codex)'], [3, '수동 업데이트 · WinGet'], [4, '수동 업데이트 · 운영체제 패키지']] as const) await b.text(cli('far', n), x);
   await b.text(panel('old'), '이 버전을 더 쓸 수 없습니다'); await b.text(panel('old'), '데몬을 업데이트하면');
   assert.deepEqual(await names(b, `${panel('old')} .backends`), ['Claude Code 업데이트'], '예전 기기의 필수 업데이트는 그대로다');
   await b.text(panel('ancient'), '예전 버전이라'); assert.deepEqual(await names(b, panel('ancient')), ['설치된 도구 다시 찾기']);
@@ -162,6 +162,19 @@ test('일괄 업데이트는 예약된 것을 두고 나아가고, 남은 것을
   await b.button(`${all} button`, '남은 업데이트 취소'); await b.text(all, 'Codex 취소 (시작하지 않았습니다)');
   await b.finish('hub', 'claude'); await pause(b);
   assert.equal((await b.calls()).length, 7);
+}));
+
+test('일괄 업데이트 중에 페이지를 닫으면 보내지 않은 것이 있을 때만 묻고, 다시 열면 남은 것을 이어 할 수 있다', { timeout: 60_000 }, (t) => page(t, async (b) => {
+  const asks = () => b.js<boolean>(`!dispatchEvent(new Event('beforeunload', { cancelable: true }))`);
+  assert.equal(await asks(), false);
+  await b.button(`${all} button`, '모두 업데이트'); await b.button(`${all} button`, '4개 업데이트 시작'); await b.called(3);
+  await b.text(all, '이미 시작했거나 예약된 것은 기기에서 이어집니다');
+  assert.equal(await asks(), true, 'hub의 codex가 남았다');
+  await b.finish('hub', 'claude'); await b.called(4);
+  assert.equal(await asks(), false, '모두 보냈으면 기기가 이어서 한다');
+  await b.open('/devices');
+  await b.text(all, 'AI CLI 4개, 기기 3대');
+  assert.deepEqual(await b.calls(), [], '다시 열어도 저절로 보내지 않는다');
 }));
 
 test('일괄 업데이트 중에 끊긴 기기와 따로 취소한 예약도 끝맺고, 잠깐 끊긴 것은 기다린다', { timeout: 60_000 }, (t) => page(t, async (b) => {

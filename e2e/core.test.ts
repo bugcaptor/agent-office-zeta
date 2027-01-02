@@ -976,6 +976,7 @@ test('대화를 요약하면 기억을 남기고, 새 세션은 요약과 최근
     await hub.api('POST', `/projects/${id}/compact`);
     compacted++;
     await eventually(() => row("SELECT count(*) n FROM runs WHERE project_id=? AND kind='compact' AND status<>'running'").n === compacted, '요약 끝');
+    await read(); // DB에는 실행의 끝이 요약보다 먼저 적힌다. 데몬이 답하면 그 처리도 끝났다.
   };
   await say('초록 단추를 만들자');
   await compact();

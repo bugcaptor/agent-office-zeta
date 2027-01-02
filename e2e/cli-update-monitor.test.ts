@@ -18,7 +18,7 @@ const script = (file: string, body: string) => writeFileSync(file, `#!/bin/sh\n$
 if (posix) for (const name of ['claude', 'codex', 'pi', 'agy']) script(join(bin, name), 'exit 1');
 
 const { HealthMonitor, publicHealth, unwell } = await import('../src/device/health.ts');
-const { Device } = await import('../src/device/device.ts');
+const { Device } = await import('../src/device/device.ts'), { HttpError } = await import('../src/util.ts');
 type Look = NonNullable<ConstructorParameters<typeof HealthMonitor>[1]>;
 const HOUR = 3_600_000, MIN = 60_000;
 const has = (status: VersionInfo['status'], current: string, latest?: string): VersionInfo => ({ current, method: 'npm', status, ...(latest && { latest }) });
@@ -132,10 +132,17 @@ test('쓰는 중이면 예약했다가 끝난 뒤 하고, 취소할 수 있으�
 test('실패, 그대로인 버전, 실행할 수 없는 새 버전을 업데이트 오류로 보이고, 고치면 지운다', async () => {
   const s = setup(), { m } = s, error = () => m.view().clis.codex!.updateError;
   await m.check();
-  s.install = () => { throw new Error(`EACCES ${home}/lib https://me:secret@registry.test/x\n둘째 줄`); };
+  // 우리가 쓴 까닭은 계정과 경로를 빼고 보이고, 그 밖의 오류는 CLI의 말이 섞일 수 있어 종류만 보인다.
+  s.install = () => { throw new HttpError(502, `EACCES ${home}/lib C:\\Users\\Gildong\\x /home/gildong/y https://me:secret@registry.test/x gildong@corp.test\n둘째 줄`); };
   await m.update('codex');
   assert.match(error()!, /^업데이트하지 못했습니다: EACCES ~\/lib/);
-  for (const x of [home, 'secret', '둘째 줄']) assert.ok(!error()!.includes(x), x);
+  for (const x of [home, 'secret', '둘째 줄', /gildong/i]) assert.ok(typeof x === 'string' ? !error()!.includes(x) : !x.test(error()!), String(x));
+  for (const [e, say] of [[new Error('npm error Logged in as gildong@corp.test token=secret'), /^업데이트하지 못했습니다: 알 수 없는 오류$/], [Object.assign(new Error('spawn /secret/codex EACCES'), { code: 'EACCES' }), /시스템 오류\(EACCES\)$/], ['secret', /알 수 없는 오류$/]] as const) {
+    s.install = () => { throw e; };
+    await m.update('codex'); assert.match(error()!, say);
+  }
+  assert.ok(!readFileSync(join(home, 'data/health.json'), 'utf8').includes('secret'));
+  for (const x of [home, 'secret']) assert.ok(!error()!.includes(x), x);
   s.install = () => {};
   await m.update('codex'); assert.match(error()!, /1\.0\.0 그대로/);
   s.install = () => { s.installed.codex![0] = '1.0.5'; };
@@ -164,7 +171,7 @@ test('최신판 자동 설치는 따로 허락해야 하고, 실패하거나 취
   m.cancel('codex');
   m.set({ autoInstall: true }); m.cancel('codex'); await m.check();
   assert.equal(m.view().clis.codex!.pending, false, '취소한 버전');
-  s.using.clear(); s.installed.codex![1] = '1.2.0'; s.install = () => { throw new Error('실패'); };
+  s.using.clear(); s.installed.codex![1] = '1.2.0'; s.install = () => { throw new HttpError(502, '실패'); };
   await m.check(); await idle(m); await m.check(); await idle(m);
   assert.deepEqual(s.applied, ['codex']);
   assert.match(m.view().clis.codex!.updateError!, /실패/);
@@ -250,6 +257,25 @@ test('버전 조회가 없어도 더 쓸 수 없는 Claude의 업데이트는 �
   await device.health.update('claude');
   assert.ok(existsSync(join(home, 'updated')));
   assert.deepEqual([view().clis.claude!.problem, view().clis.claude!.updateError, view().updating], [undefined, undefined, undefined]);
+});
+
+test('더 쓸 수 없는 Claude도 낮은 버전으로 바뀔 수 있으면 자동으로도 눌러도 하지 않고 사람에게 맡긴다', { skip: !posix, timeout: 30_000 }, async (t) => {
+  const dir = join(home, '.local/share/claude/versions'), file = join(dir, 'x');
+  mkdirSync(dir, { recursive: true }); rmSync(join(bin, 'claude'), { force: true }); symlinkSync(file, join(bin, 'claude'));
+  script(file, `[ "$1" = update ] && { touch ${home}/updated; exit 0; }\necho 'This version of Claude Code is no longer supported.'; exit 1`);
+  const unread = { current: '', method: 'native:latest', status: 'unknown' } as VersionInfo;
+  for (const info of [{ ...unread, status: 'manual', detail: '조직 정책' }, { ...unread, method: 'native:stable' }, { ...unread, current: '1.0.0' }, { ...unread, current: '1.0.0', latest: '0.9.0', method: 'native:stable', status: 'current' }] as VersionInfo[]) {
+    rmSync(join(home, 'data'), { recursive: true, force: true });
+    const { device, view } = local(t, { inspect: async () => info, apply: () => assert.fail('설치하면 안 된다') });
+    await device.call('health.set', { autoUpdate: true }); await device.health.check(); await eventually(() => !view().updating && !view().busy, '점검');
+    assert.deepEqual([view().clis.claude!.update, view().clis.claude!.pending], ['required', false], JSON.stringify(info));
+    await assert.rejects(device.call('health.update', { backend: 'claude' }), (e: any) => e.status === 409);
+    assert.equal(existsSync(join(home, 'updated')), false, JSON.stringify(info));
+  }
+  rmSync(join(home, 'data'), { recursive: true, force: true });
+  const { device } = local(t, { inspect: async () => unread, apply: () => assert.fail('견줄 수 없다') });
+  await device.health.check(); await device.health.update('claude');
+  assert.ok(existsSync(join(home, 'updated')), '최신 채널이면 전처럼 살린다');
 });
 
 test('HTTP: 인증과 연결을 지키고, 예전 기기에는 모르는 명령을 보내지 않으며, 업데이트하는 기기의 작업은 기다린다', { timeout: 55_000 }, async (t) => {

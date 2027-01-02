@@ -112,6 +112,8 @@ function cancelAll() {
   }
   advance();
 }
+// 아직 보내지 않은 것은 이 페이지에만 있다. 이미 보냈거나 예약한 것은 기기가 이어서 한다.
+addEventListener('beforeunload', (e) => { if (batch?.some(unsent)) e.preventDefault(); });
 const SAY = { wait: '대기', sent: '업데이트하는 중', reserved: '예약됨', done: '완료', failed: '실패', cancelled: '취소' };
 
 export function UpdateAll({ state }) {
@@ -125,7 +127,7 @@ export function UpdateAll({ state }) {
         ${(count('wait') > 0 || count('reserved') > 0) && html`<button onClick=${cancelAll}>남은 업데이트 취소</button>`}
         ${!going && html`<button class="quiet" onClick=${() => { batch = null; show(); }}>결과 닫기</button>`}</div>
       <ul>${[...Map.groupBy(batch, (x) => x.device)].map(([id, items]) => html`<li key=${id}><b>${items[0].name}</b>${items.map((x) => html`<span key=${x.cli} class=${x.state === 'failed' ? 'bad-text' : ''}>${x.label} ${SAY[x.state]}${x.detail && ` (${x.detail})`}</span>`)}</li>`)}</ul>
-      ${count('wait') > 0 && html`<small>페이지를 새로 고치거나 닫으면 대기 중인 업데이트는 시작하지 않습니다.</small>`}`}</section>`;
+      ${count('wait') > 0 && html`<small>페이지를 새로 고치거나 닫으면 대기 중인 업데이트는 시작하지 않습니다. 이미 시작했거나 예약된 것은 기기에서 이어집니다.</small>`}`}</section>`;
 }
 
 export function HealthRow({ d }) {

@@ -37,7 +37,7 @@ for spec do :; done
 echo "start $*" >> "${log}"
 pkg=\${spec%@*}; dir="${at}/lib/node_modules/$pkg"
 while [ -f "${at}/hold" ]; do sleep 0.05; done
-if [ -f "$dir/denied" ]; then echo "end failed" >> "${log}"; exit 1; fi
+if [ -f "$dir/denied" ]; then echo "end failed" >> "${log}"; echo 'npm error Logged in as gildong@corp.test token=SECRET' | tee /dev/stderr; exit 1; fi
 echo "\${spec##*@}" > "$dir/version"
 echo "end ok" >> "${log}"`);
   const says: Record<Name, string> = {
@@ -138,6 +138,7 @@ test('화면에서 두 기기의 CLI를 확인하고, 하던 일을 지켜 예�
     await b.text(card(remote, 3), '실행할 수 없습니다');
     assert.deepEqual(there.installs(), ['@openai/codex@1.2.0', '@earendil-works/pi-coding-agent@1.2.0']);
     assert.equal(here.version('codex'), NEWEST);
+    for (const text of [JSON.stringify(await hub.api('GET', '/state')), readFileSync(join(far.data, 'health.json'), 'utf8'), await b.js(`document.body.textContent`), hub.log(), far.log()]) assert.ok(!/SECRET|gildong/.test(text), 'CLI의 출력은 나가지 않는다');
     // 실패한 것은 고친 뒤 다시 할 수 있다.
     rmSync(join(f.home, 'far-npm/lib/node_modules/@openai/codex/denied'));
     await b.button(`${card(remote, 2)} button[aria-disabled=false]`, '다시 시도'); await b.text(card(remote, 2), '최신 · npm');

@@ -14,7 +14,10 @@ const ok = (out = ''): RunResult => ({ code: 0, out, timedOut: false });
 const PKG = { claude: '@anthropic-ai/claude-code', codex: '@openai/codex', pi: '@earendil-works/pi-coding-agent' } as const;
 const SAY: Record<CliId, (v: string) => string> = { claude: (v) => `${v} (Claude Code)\n`, codex: (v) => `codex-cli ${v}\n`, pi: (v) => `${v}\n`, agy: (v) => `${v}\n` };
 
-interface Fake { platform?: NodeJS.Platform; arch?: string; home?: string; cli: CliId; file: string; real?: string; version?: string; files?: Record<string, string>; links?: Record<string, string>; denied?: string[]; env?: NodeJS.ProcessEnv; web?: Record<string, string>; npm?: { file: string; root: string; version?: string; config?: Record<string, string>; tags?: Record<string, string> }; onUpdate?: (f: State) => RunResult | void; noUpdate?: boolean }
+interface Fake { platform?: NodeJS.Platform; arch?: string; home?: string; cli: CliId; file: string; real?: string; version?: string; files?: Record<string, string>; links?: Record<string, string>; denied?: string[]; env?: NodeJS.ProcessEnv; web?: Record<string, string>; npm?: { file: string; root: string; version?: string; config?: Record<string, string>; tags?: Record<string, string> }; onUpdate?: (f: State) => RunResult | void; noUpdate?: boolean;
+  /** 레지스트리 키의 하위 키. null이면 reg가 실패한다. */
+  reg?: (key: string) => string[] | null }
+const CLEAN = (key: string): string[] => (/Policies$/.test(key) ? ['Microsoft'] : ['Microsoft', 'Policies']);
 interface State { version: string; files: Record<string, string>; calls: { file: string; args: string[]; opts: RunOptions }[]; web: Record<string, string>; real: string; file: string }
 /** 흉내 낸 기기. calls에는 설치를 바꾸는 명령만 남는다. */
 function device(f: Fake) {
@@ -27,6 +30,11 @@ function device(f: Fake) {
     owned: (p) => !f.denied?.includes(p),
     run: async (file, args, opts) => {
       const line = args.join(' ');
+      if (/[\\/]reg\.exe$/.test(file)) {
+        assert.equal(args[0], 'query'); assert.equal(args.length, 2, '읽기만 한다');
+        const sub = (f.reg ?? CLEAN)(args[1]);
+        return sub ? ok(`\r\n${sub.map((k) => `${args[1]}\\${k}\r\n`).join('')}`) : { code: 1, out: '', err: 'ERROR', timedOut: false };
+      }
       if (f.npm && file === f.npm.file && args[0] !== 'install') {
         if (line === 'root -g') return ok(`${f.npm.root}\n`);
         if (line === '--version') return ok(f.npm.version ?? '11.0.0');
@@ -157,6 +165,40 @@ test('설치한 주체가 불확실하거나 권한이 없으면 사람에게 �
     assert.equal(d.state.calls.length, 0, name);
   }
   assert.equal((await device(scripts({ version: '12.1.0', config: { 'allow-scripts': 'x,@anthropic-ai/claude-code' } })).inspectUpdate('claude')).status, 'available', 'npm 12에서 허용한 설정');
+});
+
+test('Windows의 조직 정책을 실행 직전에 확인하고, 있거나 확실하지 않으면 낮은 버전으로 바꾸지 않는다', async () => {
+  // stable 정책이 걸린 기기의 claude update는 0.9.0으로 내려간다. 사용자 설정에는 아무 표시도 없다.
+  const windows = claude({ platform: 'win32', home: 'C:\\Users\\me', file: 'C:\\Users\\me\\.local\\bin\\claude.exe', real: 'C:\\Users\\me\\.local\\bin\\claude.exe', onUpdate: (s) => { s.version = '0.9.0'; } });
+  const wsl = claude({ platform: 'linux', home: '/home/me', file: '/home/me/.local/bin/claude', real: '/home/me/.local/share/claude/versions/1.0.0', files: { '/proc/sys/kernel/osrelease': '6.6.87.2-microsoft-standard-WSL2' } });
+  const at = (hive: string, more: string[] | null) => (key: string) => (key === `${hive}\\SOFTWARE\\Policies` ? more : CLEAN(key)), LM = 'HKEY_LOCAL_MACHINE', CU = 'HKEY_CURRENT_USER';
+  for (const [name, more, detail] of [
+    ['HKLM 정책', { reg: at(LM, ['Microsoft', 'ClaudeCode']) }, /조직이 관리/], ['HKCU 정책', { reg: at(CU, ['claudecode']) }, /조직이 관리/],
+    ['정책 키를 읽지 못함', { reg: at(LM, null) }, /확인하지 못했/], ['레지스트리를 못 읽음', { reg: () => null }, /확인하지 못했/], ['모르는 출력', { reg: () => [] }, undefined],
+    ['정책 파일', { files: { 'C:\\Program Files\\ClaudeCode': '' } }, /조직이 관리/],
+    ['설정마다 다른 채널', { env: { CLAUDE_CONFIG_DIR: 'D:\\claude' }, files: { 'D:\\claude\\settings.json': '{"autoUpdatesChannel":"latest"}', 'C:\\Users\\me\\.claude\\settings.json': '{"autoUpdatesChannel":"stable"}' } }, /채널이 다릅니다/],
+  ] as [string, Partial<Fake>, RegExp | undefined][]) for (const base of [windows, ...(more.reg ? [wsl] : [])]) {
+    const d = device({ ...base, ...more, files: { ...base.files, ...more.files } }), info = await d.inspectUpdate('claude');
+    if (!detail) { assert.equal(info.status, 'available', '목록이 비어 있으면 정책이 없다'); continue; }
+    assert.equal(info.status, 'manual', name); assert.match(info.detail!, detail, name);
+    await assert.rejects(d.applyUpdate('claude', { ...info, latest: '1.2.0', status: 'available' }), { status: 409 }, name);
+    assert.equal(d.state.calls.length, 0, name);
+  }
+  // 조회한 뒤에 정책이 걸려도 설치하기 전에 안다.
+  let policy: string[] = ['Microsoft'];
+  const later = device({ ...windows, reg: at(LM, null), onUpdate: () => assert.fail('실행하면 안 된다') }), live = device({ ...windows, reg: (key) => at(LM, policy)(key) });
+  assert.equal((await later.inspectUpdate('claude')).status, 'manual');
+  const info = await live.inspectUpdate('claude');
+  assert.equal(info.status, 'available'); policy = ['ClaudeCode'];
+  await assert.rejects(live.applyUpdate('claude', info), (e: any) => e.status === 409 && /조직이 관리/.test(e.message));
+  assert.equal(live.state.calls.length, 0);
+  // 정책 폴더가 아예 없는 기기와 정책이 없는 WSL은 전처럼 한다.
+  const none = { reg: (key: string) => (/Policies$/.test(key) ? null : ['Microsoft']) };
+  for (const fake of [{ ...windows, ...none }, { ...wsl, ...none }, wsl]) assert.equal((await device(fake).inspectUpdate('claude')).status, 'available');
+  assert.equal((await device({ ...npmInstall('claude', 'win32'), reg: at(LM, ['ClaudeCode']) }).inspectUpdate('claude')).status, 'manual', 'npm으로 받은 것도 조직의 버전을 넘지 않는다');
+  assert.equal((await device({ ...npmInstall('codex', 'win32'), reg: () => assert.fail('다른 CLI에는 묻지 않는다') }).inspectUpdate('codex')).status, 'available');
+  const broken = await device({ ...windows, version: 'x', reg: at(LM, ['ClaudeCode']) }).inspectUpdate('claude');
+  assert.deepEqual([broken.status, broken.current], ['manual', ''], '버전을 읽지 못해도 정책을 알린다');
 });
 
 test('찾지 못함, 읽지 못함, 네트워크 실패를 최신이라고 하지 않는다', async () => {

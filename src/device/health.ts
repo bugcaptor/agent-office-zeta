@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 import { capture, which } from '../cli/process.ts';
 import { CLI_IDS, type BackendId, type CliId } from '../cli/types.ts';
+import { isVersion } from '../cli/updates/version.ts';
 import { codexRpc } from '../usage/limits.ts';
 import { clip, dataDir, errorText, HttpError, log, writeAtomic } from '../util.ts';
 
@@ -140,7 +141,7 @@ export class HealthMonitor {
   view(): HealthView {
     const clis = Object.fromEntries(Object.entries(this.clis).map(([id, c]) => {
       const cli = id as CliId, versionInfo = this.versions[cli], updateError = this.errors[cli];
-      return [cli, { ...c, ...(versionInfo && { versionInfo }), pending: this.pending.has(cli), ...(updateError && { updateError }) }];
+      return [cli, { ...c, ...(c.update === 'available-here' && !this.can(cli) && { update: 'required' as const }), ...(versionInfo && { versionInfo }), pending: this.pending.has(cli), ...(updateError && { updateError }) }];
     }));
     return { on: this.on, hours: this.hours, autoUpdate: this.autoUpdate, autoInstall: this.autoInstall, at: this.at, next: this.at === null ? null : this.next, busy: !!this.checking, ...(this.updating && { updating: this.updating.cli }), clis };
   }
@@ -178,14 +179,14 @@ export class HealthMonitor {
       await Promise.all(CLI_IDS.filter((cli) => this.clis[cli]).map((cli) => this.lookup(cli)));
       this.versionsAt = at;
     } else if (this.updater) {
-      // 사람이 터미널에서 바꾼 것은 다음 조회를 기다리지 않는다.
-      await Promise.all(CLI_IDS.filter((cli) => { const v = this.versions[cli], now = this.host.version?.(cli); return this.clis[cli] && v && v.status !== 'unknown' && now && now !== v.current; }).map((cli) => this.lookup(cli)));
+      // 사람이 터미널에서 바꾼 것과 더 쓸 수 없게 된 것은 다음 조회를 기다리지 않는다.
+      await Promise.all(CLI_IDS.filter((cli) => { const v = this.versions[cli], now = this.host.version?.(cli); return this.clis[cli] && (this.clis[cli].update || (v && v.status !== 'unknown' && isVersion(now) && now !== v.current)); }).map((cli) => this.lookup(cli)));
     }
     this.forced = false;
     const claude = this.clis.claude;
     // 그사이 사람이 고쳤다. 필수 업데이트만 허락한 것을 새 버전의 설치로 넓히지 않는다.
     if (this.pending.get('claude') === 'retired' && claude?.update !== 'available-here') this.pending.delete('claude');
-    if (this.on && this.autoUpdate && claude?.update === 'available-here' && claude.since !== this.tried && !this.host.using('claude')) {
+    if (this.on && this.autoUpdate && claude?.update === 'available-here' && this.can('claude') && claude.since !== this.tried && !this.host.using('claude')) {
       this.tried = claude.since;
       void this.request('claude', 'retired');
     }
@@ -200,7 +201,8 @@ export class HealthMonitor {
     const old = this.versions[cli];
     let info: VersionInfo | undefined;
     try { info = publicVersion(await within(this.updater!.inspect(cli), LOOKUP_LIMIT)); } catch (e) { log(`${cli} 최신 버전 조회 실패:`, errorText(e)); }
-    info ??= { current: this.host.version?.(cli) ?? old?.current ?? '', method: old?.method ?? 'unknown', status: 'unknown', detail: '최신 버전을 확인하지 못했습니다' };
+    const seen = this.host.version?.(cli);
+    info ??= { current: isVersion(seen) ? seen : old?.current ?? '', method: old?.method ?? 'unknown', status: 'unknown', detail: '최신 버전을 확인하지 못했습니다' };
     this.versions[cli] = info;
     if (info.status === 'current' && !this.clis[cli]?.problem) delete this.errors[cli]; // 사람이 직접 고쳤다
     return info;
@@ -254,7 +256,14 @@ export class HealthMonitor {
   /** 실행이 끝났다. 다음 실행이 들어오기 전에 예약한 업데이트를 시작한다. */
   freed(): void { this.pump(); }
 
-  private can(cli: CliId): boolean { return (!!this.updater && this.versions[cli]?.status === 'available') || (this.clis[cli]?.update === 'available-here' && updatable(cli)); }
+  private can(cli: CliId): boolean { return (!!this.updater && this.versions[cli]?.status === 'available') || this.retired(cli, this.versions[cli]); }
+  /**
+   * 버전도 답하지 않는 Claude는 견줄 수 없어도 claude update로 살린다. 최신 채널일 때만이다.
+   * 다른 채널이나 정책이 있거나 이미 그 채널의 최신판이면 낮은 버전으로 바뀔 수 있어 사람에게 맡긴다.
+   */
+  private retired(cli: CliId, v?: VersionInfo): boolean {
+    return this.clis[cli]?.update === 'available-here' && updatable(cli) && (!v || (v.status === 'unknown' && !v.current && v.method === 'native:latest'));
+  }
   private request(cli: CliId, by: By): Promise<void> | undefined {
     if (by === 'person' || !this.pending.has(cli)) this.pending.set(cli, by);
     delete this.errors[cli];
@@ -284,10 +293,10 @@ export class HealthMonitor {
       if (now?.status === 'available') {
         target = now;
         applied = publicVersion(await this.limited(cli, this.updater!.apply(cli, now)));
-      } else if (this.clis[cli]?.update === 'available-here' && updatable(cli)) {
-        const { code } = await capture(cli, ['update'], { timeout: 5 * MIN });
+      } else if (this.retired(cli, now)) {
+        const { code } = await capture(cli, ['update'], { timeout: 5 * MIN }).catch(() => { throw new HttpError(502, '업데이트 명령이 끝나지 않았거나 실행되지 않았습니다'); });
         if (code !== 0) failure = `업데이트하지 못했습니다 (종료 코드 ${code})`;
-      } else if (now?.status === 'manual') failure = '이 CLI는 설치한 방법으로 직접 업데이트하세요';
+      } else if (now?.status === 'manual') failure = now.detail ?? '이 CLI는 설치한 방법으로 직접 업데이트하세요';
       else if (now?.status !== 'current') failure = '최신 버전을 확인하지 못해 업데이트하지 않았습니다';
     } catch (e) { failure = `업데이트하지 못했습니다: ${reason(e)}`; }
     // 실패했어도 무엇이 남았는지 본다.
@@ -314,15 +323,22 @@ const hoursOK = (v: unknown): v is number => Number.isInteger(v) && (v as number
 /** 제한 시간이 지나면 기다리지 않는다. 하던 일을 멈추지는 못한다. */
 async function within<T>(work: Promise<T>, ms: number, late?: () => void): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
-  try { return await Promise.race([work, new Promise<never>((_, no) => { timer = setTimeout(() => { late?.(); no(new Error('제한 시간 안에 끝나지 않았습니다')); }, ms); })]); } finally { clearTimeout(timer); }
+  try { return await Promise.race([work, new Promise<never>((_, no) => { timer = setTimeout(() => { late?.(); no(new HttpError(504, '제한 시간 안에 끝나지 않았습니다')); }, ms); })]); } finally { clearTimeout(timer); }
 }
-/** 화면에 보일 까닭. 첫 줄만 쓰고, 사용자 이름이 든 홈 경로와 주소에 든 계정을 뺀다. */
-const reason = (e: unknown): string => clip(errorText(e).trim().split(/\r?\n/)[0].replaceAll(homedir(), '~').replace(/(\w:\/\/)[^\s/@]+@/g, '$1'), 200) || '알 수 없는 오류';
+/** 다른 기기와 화면으로 나가는 문구. 첫 줄만 쓰고, 사용자 이름이 든 경로와 주소와 메일에 든 계정을 뺀다. */
+const redact = (s: string): string => s.trim().split(/\r?\n/)[0].replaceAll(homedir(), '~').replace(/(?:[A-Za-z]:)?[\\/](?:Users|home)[\\/][^\\/\s:'"]+/gi, '~')
+  .replace(/(\w:\/\/)[^\s/@]+@/g, '$1').replace(/[\w.+-]+@(?:[\w-]+\.)+[A-Za-z]{2,}/g, '(계정)');
+/** 우리가 쓴 까닭만 보인다. 그 밖의 오류에는 CLI의 출력이 섞일 수 있어 종류만 알린다. 원문은 이 기기의 로그에 남는다. */
+function reason(e: unknown): string {
+  if (e instanceof HttpError) return clip(redact(e.message), 200) || '알 수 없는 오류';
+  const code = (e as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[A-Z][A-Z\d_]{1,30}$/.test(code) ? `시스템 오류(${code})` : '알 수 없는 오류';
+}
 
 const STATUS: readonly unknown[] = ['current', 'available', 'manual', 'unknown'] satisfies VersionInfo['status'][];
 function publicVersion(v: any): VersionInfo | undefined {
   if (!v || typeof v.current !== 'string' || typeof v.method !== 'string' || !STATUS.includes(v.status)) return undefined;
-  const text = (s: unknown, max: number): string | undefined => (typeof s === 'string' && s ? clip(s, max) : undefined), latest = text(v.latest, 100), detail = text(v.detail, 300);
+  const text = (s: unknown, max: number): string | undefined => (typeof s === 'string' && s ? clip(s, max) : undefined), latest = text(v.latest, 100), detail = text(typeof v.detail === 'string' ? redact(v.detail) : undefined, 300);
   return { current: clip(v.current, 100), ...(latest && { latest }), method: clip(v.method, 100), status: v.status, ...(detail && { detail }) };
 }
 

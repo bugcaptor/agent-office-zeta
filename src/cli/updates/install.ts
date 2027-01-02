@@ -32,7 +32,7 @@ export async function findInstall(cli: CliId, sys: System): Promise<Install | nu
   if (!file) return null;
   const real = sys.real(file);
   if (!real) return { file, method: 'unknown', manual: UNSURE };
-  const blocked = cli === 'claude' ? claudeSettings(sys) : undefined;
+  const blocked = cli === 'claude' ? await claudeSettings(sys) : undefined;
   const found = homebrew(cli, real, file, sys) ?? await npm(cli, real, file, sys, blocked?.channel) ?? official(cli, real, file, sys, blocked?.channel);
   if (found) {
     // Homebrew의 채널은 cask가 정하므로 Claude의 채널 설정과 상관이 없다.
@@ -188,22 +188,49 @@ function official(cli: CliId, real: string, file: string, sys: System, channel =
 
 // ── Claude Code의 업데이트 설정
 
+const POLICY = '조직이 관리하는 Claude Code 설정이 있습니다. 정해진 채널에 따라 낮은 버전으로 바뀔 수 있으니 관리자에게 확인하고 직접 업데이트하세요';
+const POLICY_UNSURE = '조직의 Claude Code 정책을 확인하지 못했습니다. 낮은 버전으로 바뀔 수 있으니 정책을 확인하고 직접 업데이트하세요';
+
+/** Windows 레지스트리의 Claude Code 정책. 값은 풀이하지 않고, 키가 없다는 것을 확인했을 때만 안전하다고 본다. */
+async function registryPolicy(sys: System, reg: string): Promise<string | undefined> {
+  const keys = async (key: string): Promise<string[] | null> => {
+    const r = await sys.run(reg, ['query', key], { timeout: 10_000 }).catch(() => null);
+    return r?.code === 0 ? r.out.split(/\r?\n/).map((l) => l.trim().toLowerCase()).filter((l) => l.startsWith('hkey_')) : null;
+  };
+  let unsure = false;
+  for (const hive of ['HKEY_LOCAL_MACHINE', 'HKEY_CURRENT_USER']) {
+    const software = `${hive}\\SOFTWARE`, policies = `${software}\\Policies`, list = await keys(policies);
+    if (list?.includes(`${policies}\\ClaudeCode`.toLowerCase())) return POLICY;
+    if (list) continue;
+    // reg는 없는 키와 읽지 못한 키를 같은 코드로 알린다. 위 키의 목록에 없어야 없는 것이다.
+    const parent = await keys(software);
+    if (!parent?.length || parent.includes(policies.toLowerCase())) unsure = true;
+  }
+  return unsure ? POLICY_UNSURE : undefined;
+}
+
 /** disabled: 모든 업데이트를 막은 설정. unsure: 조직의 설정이나 모르는 채널이라 어느 버전을 받을지 알 수 없다. */
-function claudeSettings(sys: System): { channel: string; disabled?: string; unsure?: string } {
+async function claudeSettings(sys: System): Promise<{ channel: string; disabled?: string; unsure?: string }> {
   const windows = sys.platform === 'win32', P = windows ? win32 : posix, dir = sys.env.CLAUDE_CONFIG_DIR || P.join(sys.home, '.claude');
   const off = (v: unknown): boolean => !!v && !['0', 'false', 'no', 'off'].includes(String(v).toLowerCase());
   const system = windows ? 'C:\\Program Files\\ClaudeCode' : sys.platform === 'darwin' ? '/Library/Application Support/ClaudeCode' : '/etc/claude-code';
-  const policies = [P.join(system, 'managed-settings.json'), P.join(system, 'managed-settings.d'), P.join(dir, 'remote-settings.json'),
+  const policies = [...(windows ? [system] : []), P.join(system, 'managed-settings.json'), P.join(system, 'managed-settings.d'), P.join(dir, 'remote-settings.json'),
     ...(sys.platform === 'darwin' ? ['', `${P.basename(sys.home)}/`].map((user) => `/Library/Managed Preferences/${user}com.anthropic.claudecode.plist`) : [])];
-  let channel = 'latest', disabled = off(sys.env.DISABLE_UPDATES), unsure = policies.some((p) => sys.exists(p)) ? '조직이 관리하는 Claude Code 설정이 있습니다. 터미널에서 claude update 명령으로 업데이트하세요' : undefined;
-  for (const name of ['settings.json', 'settings.local.json']) {
-    const file = P.join(dir, name);
+  const channels = new Set<string>();
+  let channel = 'latest', disabled = off(sys.env.DISABLE_UPDATES), unsure = policies.some((p) => sys.exists(p)) ? POLICY : undefined;
+  if (windows) unsure ??= await registryPolicy(sys, `${sys.env.SystemRoot || 'C:\\Windows'}\\System32\\reg.exe`);
+  // WSL의 Claude Code는 Windows의 정책을 물려받을 수 있다(wslInheritsWindowsSettings).
+  else if (sys.platform === 'linux' && /microsoft/i.test(sys.text('/proc/sys/kernel/osrelease') ?? ''))
+    unsure ??= sys.exists('/mnt/c/Program Files/ClaudeCode') ? POLICY : await registryPolicy(sys, '/mnt/c/Windows/System32/reg.exe');
+  // 명령은 홈에서 실행하므로 설정 폴더를 옮겼어도 홈의 것이 프로젝트 설정으로 읽힌다.
+  for (const file of new Set([P.join(sys.home, '.claude'), dir].flatMap((d) => [P.join(d, 'settings.json'), P.join(d, 'settings.local.json')]))) {
     if (!sys.exists(file)) continue;
     const set = json(sys.text(file));
     if (!set || typeof set !== 'object') { unsure ??= 'Claude Code의 설정을 읽지 못했습니다. 터미널에서 claude update 명령으로 업데이트하세요'; continue; }
     disabled ||= off(set.env?.DISABLE_UPDATES);
-    if (set.autoUpdatesChannel !== undefined) channel = String(set.autoUpdatesChannel);
+    if (set.autoUpdatesChannel !== undefined) { channel = String(set.autoUpdatesChannel); channels.add(channel); }
   }
+  if (channels.size > 1) unsure ??= 'Claude Code의 설정마다 업데이트 채널이 다릅니다. 낮은 버전으로 바뀔 수 있으니 채널을 확인하고 직접 업데이트하세요';
   if (channel !== 'latest' && channel !== 'stable') { channel = 'latest'; unsure ??= 'Claude Code의 업데이트 채널을 알 수 없습니다. 터미널에서 claude update 명령으로 업데이트하세요'; }
   return { channel, unsure, disabled: disabled ? '이 기기는 Claude Code의 업데이트를 막아 두었습니다' : undefined };
 }

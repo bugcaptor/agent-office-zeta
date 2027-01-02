@@ -37,6 +37,7 @@ export function createUpdater(sys: System): { inspectUpdate(cli: CliId): Promise
     const install = await findInstall(cli, sys);
     if (!install) return { info: { current: '', method: 'none', status: 'unknown', detail: '설치된 CLI를 찾을 수 없습니다' } };
     const { method, manual } = install, current = await version(cli, install.file);
+    if (!current && manual) return { info: { current, method, status: 'manual', detail: `설치된 버전을 읽지 못했습니다. ${manual}` } };
     if (!current) return { info: { current, method, status: 'unknown', detail: '설치된 버전을 읽지 못했습니다. 설치 상태를 확인하세요' } };
     const found = await install.latest?.().catch(() => undefined), latest = isStable(found) ? found : undefined;
     if (!latest) return { info: { current, method, ...(manual ? { status: 'manual', detail: manual } : { status: 'unknown', detail: '최신 버전을 확인하지 못했습니다. 네트워크 연결을 확인하고 다시 시도하세요' }) } };
