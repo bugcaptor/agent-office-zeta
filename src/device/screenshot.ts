@@ -3,16 +3,17 @@ import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { childEnv, kill, launch, which } from '../cli/process.ts';
-import { clip, imageType, log } from '../util.ts';
+import { clip, HttpError, imageType, log } from '../util.ts';
 
 /** base64로 바꾸기 전의 그림 크기 한도 */
 export const MAX_SCREENSHOT = 8 * 1024 * 1024;
 export interface Screenshot { mime: 'image/png' | 'image/jpeg'; data: string }
 /** permission: 거부됨, locked: 잠김, session: 화면이 없거나 쓸 수 없는 세션, tool: 도구 없음, policy: 보안 정책 */
 export type ScreenshotProblem = 'permission' | 'locked' | 'session' | 'tool' | 'policy' | 'timeout' | 'size' | 'failed' | 'unsupported';
-export class ScreenshotError extends Error {
+const STATUS: Record<ScreenshotProblem, number> = { permission: 403, policy: 403, locked: 423, session: 409, tool: 501, unsupported: 501, timeout: 504, size: 413, failed: 502 };
+export class ScreenshotError extends HttpError {
   code: ScreenshotProblem;
-  constructor(code: ScreenshotProblem, message: string) { super(message); this.name = 'ScreenshotError'; this.code = code; }
+  constructor(code: ScreenshotProblem, message: string) { super(STATUS[code], message); this.name = 'ScreenshotError'; this.code = code; }
 }
 
 const PREFIX = 'aoz-screenshot-', FOLDER = /^aoz-screenshot-(\d+)-[A-Za-z0-9]{6}$/;

@@ -100,7 +100,7 @@ export function fixture(t: TestContext, instrumentGit = false) {
     };
     await start();
     const signal = (name: NodeJS.Signals) => { proc!.kill(name); return name === 'SIGKILL' ? exited : undefined; };
-    return { origin, data, api, request, start, stop, signal };
+    return { origin, data, api, request, start, stop, signal, log: () => log };
   }
 
   return { home, bin, env, gates, daemon, gitWatch, shim,

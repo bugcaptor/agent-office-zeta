@@ -42,13 +42,13 @@ function ScreenDialog({ d, trigger, onClose }) {
   return html`<dialog ref=${dialog} class="media-dialog screen-dialog" aria-label=${title} onKeyDown=${key}
     onCancel=${(e) => { e.preventDefault(); onClose(); }} onClick=${(e) => { if (e.target === dialog.current) onClose(); }}>
     <div class="media-modal"><header><div><h2>${title}</h2>
-        <p class="dim" role="status">${busy ? '화면을 가져오는 중입니다. ' : ''}${shot && html`캡처 시각 <time datetime=${shot.at.toISOString()}>${stamp(shot.at)}</time>`}</p></div>
+        <p class="dim" role="status">${busy ? '화면을 가져오는 중입니다. ' : ''}${shot && html`받은 시각 <time datetime=${shot.at.toISOString()}>${stamp(shot.at)}</time>`}</p></div>
       <div class="buttons"><button type="button" aria-disabled=${off} onClick=${() => { if (!off) load(); }}><${Icon} name="refresh" />새로고침</button>
         <button type="button" ref=${close} onClick=${onClose}>닫기</button></div></header>
       ${error && html`<p class="bad-text" role="alert">${error}${shot ? ' (아래는 이전에 받은 화면)' : ''}</p>`}
       ${!d.online && html`<p class="dim" role="status">기기가 꺼져 있어 새로고침할 수 없습니다.</p>`}
       ${shot ? html`<${ViewerContent} key=${shot.url} imageControl=${imageControl}
-          item=${{ kind: 'image', url: shot.url, label: `${title}, ${stamp(shot.at)} 캡처`, mime: shot.mime, size: shot.size, failed: '받은 화면을 표시할 수 없습니다. 새로고침해 보세요.' }} />`
+          item=${{ kind: 'image', url: shot.url, label: `${title}, ${stamp(shot.at)}에 받음`, mime: shot.mime, size: shot.size, failed: '받은 화면을 표시할 수 없습니다. 새로고침해 보세요.' }} />`
         : html`<div class="screen-empty dim" aria-busy=${busy}>${busy ? '화면을 가져오는 중…' : '표시할 화면이 없습니다.'}</div>`}
     </div></dialog>`;
 }

@@ -12,6 +12,7 @@ import { listImageModels, listWorkModels, runApi, runImageApi } from '../api/ope
 import { secretSource, setSecret } from '../api/secrets.ts';
 import { HealthMonitor, type HealthView } from './health.ts';
 import { LoadMeter } from './load.ts';
+import { captureScreenshot } from './screenshot.ts';
 import { DiskMeter } from './storage.ts';
 import { deliveryDir, Transfers, type Place } from './transfers.ts';
 import { defaultCheckout, DeviceWorktrees, inspectWorkspace, validateWorktreeSpec, worktreeRepo, type WorktreeCheckout } from './worktree.ts';
@@ -27,7 +28,9 @@ export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'
 /** root: 데몬을 받은 폴더. 0.1.0은 보내지 않는다 */
 export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1;
   /** 시안 파일을 허브와 조각으로 주고받는다 */
-  artifacts?: 1; update?: UpdateView; health?: HealthView;
+  artifacts?: 1;
+  /** 지금 화면을 찍어 보낸다 */
+  screenshots?: 1; update?: UpdateView; health?: HealthView;
   /** 업데이트하려고 새 일을 받지 않는 중. 허브는 알아들었다고 같은 값으로 답한다 */
   holding?: number }
 
@@ -75,7 +78,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, artifacts: 1, update: publicUpdate(this.updates?.view) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, artifacts: 1, screenshots: 1, update: publicUpdate(this.updates?.view) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
   }
 
   async detect(): Promise<void> {
@@ -126,6 +129,7 @@ export class Device {
       case 'dirs.list': return p.start ? this.startDirs() : this.listDirs(p.path, !!p.hidden);
       case 'limits.get': return { ...(await this.limits.get(backendId(p.backend), !!p.force)), now: Date.now() }; // 허브가 값의 나이를 알 수 있게 이 기기의 시각을 붙인다
       case 'load.get': return this.meter.get();
+      case 'screen.capture': return captureScreenshot(); // 허브가 보낸 값은 쓰지 않는다
       case 'models.list': return p.efforts === true ? this.workModels(backendId(p.backend)) : this.listModels(backendId(p.backend));
       case 'image.models': return listImageModels();
       case 'secrets.set': setSecret(backendId(p.backend), String(p.key ?? '').trim()); await this.detect(); return this.info();

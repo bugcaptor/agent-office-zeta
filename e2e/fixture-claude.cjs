@@ -35,7 +35,8 @@ async function main() {
   if (!/^End your final message with a fenced aoz block/m.test(prompt)) {
     const message = [...prompt.matchAll(/<person message="#\d+">\n([^]*?)\n<\/person>/g)].at(-1)?.[1];
     const actions = (body, list) => finish(`${body}\n\n\`\`\`aoz\n${list.map((a) => JSON.stringify(a)).join('\n')}\n\`\`\``);
-    mark('lead', { cwd, args, runId: process.env.AOZ_RUN, prompt });
+    // 데몬이 아무 때나 부르는 구독 한도 조회(`claude -p /usage`)는 총괄의 실행이 아니다.
+    if (!args.includes('/usage')) mark('lead', { cwd, args, runId: process.env.AOZ_RUN, prompt });
     if (prompt.includes('The host will soon replace this conversation')) return existsSync(join(gates, 'no-summary')) ? finish('요약 블록을 빠뜨린 답')
       : finish(`${'```'}aoz\n${JSON.stringify({ do: 'memory.save', key: '색', type: 'rule', description: '사용자는 초록을 좋아한다', body: '초록' })}\n${'```'}\n\n${'```'}summary\n요약: 초록 단추를 만들기로 했다\n${'```'}`);
     const follow = { 'partial-release': 'Fixture job: release-finished' };

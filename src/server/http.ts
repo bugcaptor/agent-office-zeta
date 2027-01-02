@@ -264,7 +264,7 @@ export class HttpHub {
       if (!this.access.hostAllowed(req.headers.host, req.socket.remoteAddress ?? '', lan) || (lan && !('encrypted' in req.socket))) return refuse(403);
       // 페어링 때 받은 토큰이 곧 신원이다. 태그가 붙은 서버도 기기로 붙을 수 있다.
       if (!this.p.devices.authorize(device, token)) return refuse(401);
-      this.wss.handleUpgrade(req, socket, head, (ws) => this.p.devices.attach(device, ws));
+      this.wss.handleUpgrade(req, socket, head, (ws) => this.p.devices.attach(device, ws, () => req.socket.bytesRead));
     });
     return server;
   }
@@ -668,6 +668,17 @@ export class HttpHub {
       const b = await json(req);
       if (!DEVICE_CALLS.has(b.method)) throw new HttpError(400, '부를 수 없는 요청입니다');
       return devices.call(did, b.method, b.params ?? {});
+    });
+    // 사람이 연 화면의 요청만 받는다. 브라우저는 POST에 늘 Origin을 붙이고(값은 serve가 본다), 세션과 aoz 명령은 붙이지 않는다.
+    on('POST', '/devices/:id/screenshot', async (req, [did]) => {
+      person(req);
+      const site = req.headers['sec-fetch-site'];
+      if (!req.headers.origin || (site !== undefined && site !== 'same-origin')) throw new HttpError(403, '기기의 화면은 브라우저로 연 AOZ 화면에서만 볼 수 있습니다');
+      await json(req, 1024);
+      const { data, type } = await devices.screenshot(did);
+      // 찍는 사이에 등록을 푼 LAN 브라우저에는 주지 않는다.
+      if (this.viaLan(req) && !this.browsers.check(req.headers.cookie, bare(req.socket.remoteAddress ?? ''))) throw new HttpError(401, '등록하지 않은 브라우저입니다');
+      return new File(data, type);
     });
     on('DELETE', '/devices/:id', (_r, [did]) => engine.removeDevice(did));
     // 접속과 처음 설정
