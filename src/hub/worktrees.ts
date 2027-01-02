@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { WorktreeResult, WorktreeSpec } from '../cli/types.ts';
-import { foldPath, pathSetsOverlap, validEditPath, workspaceOverlap, type Workspace } from '../cli/workspace.ts';
+import { foldPath, pathSetsOverlap, sharedAcrossDevices, validEditPath, workspaceOverlap, type Workspace } from '../cli/workspace.ts';
 import { isWorktreeMax, readConfig, saveConfig, WORKTREE_MAX, type WorktreeOverride } from '../config.ts';
 import { errorText, HttpError } from '../util.ts';
 import type { Devices, DeviceView } from './devices.ts';
@@ -18,7 +18,8 @@ interface Claim { folderPath?: string; repo?: string; workspace?: Workspace }
 export interface WorktreePlan extends Claim { spec?: WorktreeSpec; waiting?: string; checking?: true; /** 설정이나 요청을 바꾸기 전에는 풀리지 않는 대기 */ stuck?: true }
 const INHERIT = { enabled: null, max: null } satisfies WorktreeOverride;
 
-function resourceOverlap(a: Claim, b: Claim) {
+function resourceOverlap(aDevice: string, a: Claim, bDevice: string, b: Claim) {
+  if (aDevice !== bDevice) return sharedAcrossDevices(a.workspace ?? a, b.workspace ?? b);
   return workspaceOverlap(a.workspace ?? a, b.workspace ?? b) ||
     (!a.workspace && !a.repo) || (!b.workspace && !b.repo);
 }
@@ -180,14 +181,14 @@ export class Worktrees {
     for (const row of active) {
       const q = row.task_id === null ? null : this.store.task(row.task_id), meta = row.meta;
       const sameFolder = !!q && this.sameFolder(t, q);
-      if (!sameFolder && !resourceOverlap(p, meta)) continue;
+      if (!sameFolder && !resourceOverlap(t.device_id, p, row.device_id, meta)) continue;
       if (p.spec && meta.worktree && sameFolder && q?.project_id === t.project_id) {
         const other = meta.worktree as WorktreeSpec;
         if (foldPath(p.spec.repo) === foldPath(other.repo) && !pathSetsOverlap(p.spec.paths, other.paths)) continue;
       }
       return '원본/공유 Git 저장소의 작업 완료 대기';
     }
-    if (this.integrations().some((i) => this.sameFolder(t, i) || resourceOverlap(p, i))) return 'Git 통합 완료 대기';
+    if (this.integrations().some((i) => this.sameFolder(t, i) || resourceOverlap(t.device_id, p, i.device_id, i))) return 'Git 통합 완료 대기';
     return;
   }
   orderedTogether(a: WorktreePlan, b: WorktreePlan): boolean {
@@ -241,8 +242,8 @@ export class Worktrees {
     const target = { repo: r.spec.repo, folderPath, workspace: r.workspace };
     if (this.active().some((a) => {
       const q = this.store.task(a.task_id!);
-      return (q && this.sameFolder(t, q)) || resourceOverlap(target, a.meta);
-    }) || this.integrations().some((a) => a.id !== t.id && resourceOverlap(target, a))) throw new HttpError(409, '같은 저장소의 실행 또는 통합이 끝난 뒤 다시 시도하세요');
+      return (q && this.sameFolder(t, q)) || resourceOverlap(t.device_id, target, a.device_id, a.meta);
+    }) || this.integrations().some((a) => a.id !== t.id && resourceOverlap(t.device_id, target, a.device_id, a))) throw new HttpError(409, '같은 저장소의 실행 또는 통합이 끝난 뒤 다시 시도하세요');
     this.save(t.id, { ...r, status: 'integrating', reason: undefined, retryIntegration: false });
     this.merging.add(t.id);
     changed();
