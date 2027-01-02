@@ -111,7 +111,7 @@ async function bench(t: TestContext, more: object = {}) {
   let ws: WebSocket, merge: (p: any, n: number) => object | null = (p) => ({ value: { key: p.worktree.key, repo: p.worktree.repo, status: 'integrated', head: HEAD('f'), baseBranch: 'main' } });
   const inspect: { value: object } = { value: { repo: REPO, workspace: place() } };
   const connect = async () => {
-    ws = await pretend(t, hub, 'sim', { workspaceLeases: 1, worktrees: true, worktreeParallel: 1, claudeFolderPermissions: true, backends: [{ id: 'claude', label: 'Claude Code', kind: 'cli', ready: true, detail: null }],
+    ws = await pretend(t, hub, 'sim', { workspaceLeases: 1, worktrees: true, worktreeParallel: 1, isolation: 1, claudeFolderPermissions: true, backends: [{ id: 'claude', label: 'Claude Code', kind: 'cli', ready: true, detail: null }],
       folders: [{ id: 'f', name: 'repo', path: PATH, access: 'work' }, { id: 'g', name: 'other', path: '/srv/other', access: 'work' }], ...more }, ({ method, params, n }: Call) => {
       if (method === 'run.start') starts.push(params);
       if (method === 'worktree.integrate') { merges.push(params); return merge(params, n); }
@@ -120,12 +120,15 @@ async function bench(t: TestContext, more: object = {}) {
     await eventually(async () => (await hub.api('GET', '/state')).devices.some((d: any) => d.id === 'sim' && d.online), '기기 연결');
   };
   await connect();
-  const { id: pid } = await hub.api('POST', '/projects', { name: 'sim', backend: 'claude', folders: [{ device_id: 'sim', folder_id: 'f', label: 'repo' }, { device_id: 'sim', folder_id: 'g', label: 'other' }] });
+  const open = async (name: string) => (await hub.api('POST', '/projects', { name, backend: 'claude', folders: [{ device_id: 'sim', folder_id: 'f', label: 'repo' }, { device_id: 'sim', folder_id: 'g', label: 'other' }] })).id as string;
+  // Worktree를 켠 프로젝트는 원본에서 고치지 않는다. 원본 작업은 같은 폴더를 쓰는, 끈 프로젝트에서 한다.
+  const pid = await open('sim'), plain = await open('plain');
   await hub.api('PUT', `/projects/${pid}/worktree`, { enabled: true, max: 4 });
   const show = async (id: number) => (await hub.api('GET', `/tasks/${id}`)).task;
   const until = (id: number, check: (x: any) => unknown, label: string) => eventually(async () => { const x = await show(id); if (!check(x)) throw new Error(JSON.stringify(x)); return x; }, label);
-  const add = async (title: string, o: object = {}): Promise<number> => (await hub.api('POST', `/projects/${pid}/tasks`, { folder: 'repo', title, instructions: title, ...o })).id;
-  const tree = (title: string, path = title) => add(title, { worktree: true, paths: [path] });
+  const create = async (project: string, title: string, o: object): Promise<number> => (await hub.api('POST', `/projects/${project}/tasks`, { folder: 'repo', title, instructions: title, ...o })).id;
+  const add = (title: string, o: object = {}) => create(plain, title, o);
+  const tree = (title: string, path = title, o: object = {}) => create(pid, title, { paths: [path], ...o });
   const running = (id: number, label = '실행') => until(id, (x) => x.status === 'running', label);
   const spec = async (id: number) => (await eventually(() => starts.findLast((s) => s.delivery.owner === String(id)), `작업 ${id}의 시작`));
   const seqs = new Map<string, number>();
@@ -171,7 +174,7 @@ test('고치는 중인 원본을 기기가 거절해도 총괄이 정할 일로 
   await b.running(main);
   b.inspect.value = { repo: REPO, reason: 'The original Git checkout is not clean' };
   const late = await b.tree('late'), stuck = async () => (await b.told()).some((m: string) => m.includes('will not start'));
-  assert.match((await b.until(late, (x) => x.queueWait?.includes('clean'), '거절한 까닭')).worktree.reason, /not clean/);
+  assert.match((await b.until(late, (x) => x.queueWait?.includes('clean'), '거절한 까닭')).queueWait, /not clean/);
   await quiet();
   assert.equal(await stuck(), false);
   b.inspect.value = { repo: REPO, reason: 'Git operation in progress: index.lock', busy: true };
@@ -189,19 +192,20 @@ test('고치는 중인 원본을 기기가 거절해도 총괄이 정할 일로 
 test('구버전 기기에서는 원본 작업과 Worktree를 차례로 돌리고 까닭을 알린다', { timeout: 60_000 }, async (t) => {
   const b = await bench(t, { worktreeParallel: undefined });
   const main = await b.add('main'); await b.running(main);
-  const side = await b.tree('src'), next = await b.add('next');
+  const side = await b.tree('src');
   assert.match((await b.until(side, (x) => /업데이트/.test(x.queueWait), '구버전 기기의 대기')).queueWait, /작업 완료 대기 \(실행 기기의 AOZ를 업데이트/);
   await b.end(main);
-  await b.running(side, '먼저 등록한 Worktree');
+  await b.running(side, '원본 작업이 끝난 뒤의 Worktree');
+  const next = await b.add('next');
   await quiet();
-  assert.equal((await b.show(next)).status, 'queued', '뒤의 원본 작업이 앞서지 않음');
+  assert.equal((await b.show(next)).status, 'queued', '원본 작업도 Worktree를 기다림');
   await b.end(side, HEAD('a'));
   await b.running(next, '마지막 원본 작업');
 });
 
 test('원본 작업 중에 승인한 통합은 커밋을 적어 두고 기다렸다가, 새 원본 작업보다 먼저 승인한 차례대로 한 번씩 통합한다', { timeout: 60_000 }, async (t) => {
   const b = await bench(t), one = await b.ready('one', HEAD('a')), two = await b.ready('two', HEAD('b')), three = await b.ready('three', HEAD('c'));
-  const after = await b.add('after', { dependsOn: [two] });
+  const after = await b.tree('after', 'after', { dependsOn: [two] });
   const main = await b.add('main'); await b.running(main);
   await b.approve(two, HEAD('a'), 409);
   await b.approve(two, HEAD('b'));
@@ -231,7 +235,7 @@ test('원본 작업 중에 승인한 통합은 커밋을 적어 두고 기다렸
   await b.end(side, HEAD('d'));
   for (const id of [two, one]) { const x = await b.until(id, (x) => x.status === 'done', '자동 통합'); assert.deepEqual([x.worktree.status, x.worktree.integration, x.goal.outcome], ['integrated', undefined, 'success']); }
   await b.running(late, '통합 뒤의 Worktree');
-  await eventually(async () => (await Promise.all([next, after].map(b.show))).some((x) => x.status === 'running'), '통합 뒤의 원본 작업');
+  await eventually(async () => (await Promise.all([next, after].map(b.show))).some((x) => x.status === 'running'), '통합 뒤의 다른 작업');
   assert.deepEqual(b.merges.map((m) => m.head), [HEAD('b'), HEAD('a')]);
   assert.deepEqual([calls, most], [2, 1]);
   assert.equal((await b.show(three)).worktree.status, 'ready', '승인하지 않은 작업은 통합하지 않음');
@@ -460,13 +464,15 @@ test('실제 저장소에서도 원본 작업이 끝나면 승인한 커밋만 �
   mkdirSync(repo); f.git(repo, 'init', '--quiet', '--initial-branch=main', '--template=');
   for (const name of names) writeFileSync(join(repo, `${name}.txt`), `before ${name}\n`);
   f.git(repo, 'add', '.'); f.git(repo, 'commit', '-qm', 'base');
-  const { id } = await project(hub, (await hub.api('GET', '/state')).devices[0].id, repo, '자동 통합 대기');
+  const device = (await hub.api('GET', '/state')).devices[0].id, { id, folder } = await project(hub, device, repo, '자동 통합 대기');
+  // 원본 작업은 Worktree를 켜지 않은 프로젝트에서 한다.
+  const plain = (await hub.api('POST', '/projects', { name: '원본', backend: 'claude', folders: [{ device_id: device, folder_id: folder, label: 'repo' }] })).id;
   await hub.api('PUT', `/projects/${id}/worktree`, { enabled: true, max: 3 });
   const show = async (task: number) => (await hub.api('GET', `/tasks/${task}`)).task;
   const until = (task: number, check: (x: any) => unknown, label: string) => eventually(async () => { const x = await show(task); if (!check(x)) throw new Error(JSON.stringify(x)); return x; }, label, 20_000);
-  const add = async (job: string, more: object = {}): Promise<number> => (await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', title: job, instructions: `Fixture job: ${job}`, ...more })).id;
+  const add = async (job: string, project = plain, more: object = {}): Promise<number> => (await hub.api('POST', `/projects/${project}/tasks`, { folder: 'repo', title: job, instructions: `Fixture job: ${job}`, ...more })).id;
   const trees: number[] = [];
-  for (const name of names) { trees.push(await add(`edit-${name}`, { worktree: true, paths: [`${name}.txt`] })); f.release(`edit-${name}`); }
+  for (const name of names) { trees.push(await add(`edit-${name}`, id, { paths: [`${name}.txt`] })); f.release(`edit-${name}`); }
   const heads = [];
   for (const task of trees) heads.push((await until(task, (x) => x.goal?.outcome === 'integration', '통합 대기')).worktree.head as string);
   const hold = await add('hold');

@@ -150,7 +150,7 @@ function privateDir(path: string): string {
 }
 export function validateWorktreeSpec(spec: WorktreeSpec): void {
   if (!spec || typeof spec.key !== 'string' || !KEY.test(spec.key) || typeof spec.repo !== 'string' || !isAbsolute(spec.repo) ||
-      !Array.isArray(spec.paths) || !spec.paths.length || spec.paths.length > 40 || !spec.paths.every(validEditPath)) throw new Error('Invalid worktree specification');
+      !Array.isArray(spec.paths) || spec.paths.length > 40 || !spec.paths.every(validEditPath)) throw new Error('Invalid worktree specification');
 }
 
 /** The common directory is available for overlap detection even for linked, bare and nested registrations. */
@@ -365,7 +365,7 @@ async function diffPaths(repo: Repo, from: string, to: string): Promise<string[]
 }
 async function changed(repo: Repo, from: string, to: string, paths: string[]): Promise<string[]> {
   const files = await diffPaths(repo, from, to);
-  const outside = files.find((file) => !validEditPath(file) || !paths.some((scope) => file === scope || file.startsWith(`${scope}/`)));
+  const outside = files.find((file) => !validEditPath(file) || (paths.length > 0 && !paths.some((scope) => file === scope || file.startsWith(`${scope}/`))));
   if (outside) throw new Error(`Changed path is outside the expected scope: ${outside}`);
   const changedSet = new Set(files);
   for (const row of records(await tree(repo, to))) {
@@ -613,6 +613,27 @@ export class DeviceWorktrees {
   scratch(path: unknown): string | undefined {
     if (typeof path !== 'string' || !/^verify-[\w-]{6}$/.test(basename(path))) return undefined;
     try { return dirname(path) === join(realpathSync(this.home()), 'worktrees') && stat(path)?.isDirectory() ? path : undefined; } catch { return undefined; }
+  }
+
+  /** 커밋도 변경도 없는 체크아웃과 그 브랜치를 치운다. 다시 확인해 하나라도 남아 있으면 그대로 두고 거절한다. */
+  async discard(folderId: string, folderPath: string, spec: WorktreeSpec, authorize?: () => void): Promise<void> {
+    validateWorktreeSpec(spec);
+    const repo = await primary(folderPath, spec.repo), release = this.claim({ kind: 'worktree', repo: repo.common, path: repo.root, key: spec.key });
+    try {
+      const path = join(worktreeRoot(repo), spec.key), file = join(this.journals(repo), `${spec.key}.json`), j = this.readJournal(file, repo, folderId, spec);
+      if (j?.phase === 'integrated') return;
+      if (j?.phase !== 'owned') throw new Error('No worktree is owned by this task');
+      const releaseCreation = await this.claimCreation(repo);
+      try {
+        const result = await this.verify(repo, j, path);
+        if (result.status !== 'empty' || result.head !== j.base) throw new Error(`The worktree is not empty: ${result.reason ?? result.status}`);
+        authorize?.();
+        await git(repo.root, 'worktree', 'remove', '--', path);
+        // Nothing can be resumed or integrated under this key any more, even if the branch stays behind.
+        writeAtomic(file, JSON.stringify({ ...j, phase: 'integrated', result: { ...result, path: undefined } }));
+        await git(repo.root, 'update-ref', '-d', taskRef(spec.key), j.base);
+      } finally { releaseCreation(); }
+    } finally { release(); }
   }
 
   private async complete(repo: Repo, j: Journal, file: string, path: string, result: WorktreeResult, target: string, authorize?: () => void): Promise<WorktreeResult> {

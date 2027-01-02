@@ -234,7 +234,7 @@ test('기기마다 지금 도는 작업만 프로젝트를 가리지 않고 허�
     return { device_id, label: name, folder_id: (await hub.api('POST', `/devices/${device_id}/call`, { method: 'folders.add', params: { path, access: 'work' } })).id as string };
   };
   const create = async (name: string, ...folders: object[]) => (await hub.api('POST', '/projects', { name, backend: 'claude', device_id: local, folders })).id as string;
-  const one = await create('하나', await add(local, 'near'), await add(remote, 'far')), two = await create('둘', await add(local, 'other'), await add(local, 'repo', true));
+  const one = await create('하나', await add(local, 'near'), await add(remote, 'far')), two = await create('둘', await add(local, 'other', true), await add(local, 'repo', true));
   await hub.api('PUT', `/projects/${two}/worktree`, { enabled: true, max: 2 });
   const start = async (project: string, folder: string, job: string, more: object = {}) => (await hub.api('POST', `/projects/${project}/tasks`, { folder, title: job, instructions: `Fixture job: ${job}`, ...more })).id as number;
   const task = async (id: number) => (await hub.api('GET', `/tasks/${id}`)).task, started = (job: string) => eventually(() => existsSync(join(f.gates, `${job}.started`)), job);

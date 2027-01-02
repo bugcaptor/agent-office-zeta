@@ -744,7 +744,7 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
   await hub.api('PUT', `/projects/${id}/worktree`, { enabled: true, max: jobs.length });
   const tasks = await Promise.all(jobs.map(async (job) => {
     const { id: task } = await hub.api('POST', `/projects/${id}/tasks`, {
-      folder: 'repo', title: job, instructions: `Fixture job: edit-${job}`, worktree: true, paths: [`${job}.txt`],
+      folder: 'repo', title: job, instructions: `Fixture job: edit-${job}`, paths: [`${job}.txt`],
     });
     return { task: task as number, job };
   }));
@@ -809,7 +809,9 @@ test('같은 Git 저장소의 병렬 Worktree 작업·승인 통합·중단한 �
       await b.click('.panel .backlink');
     }
     await b.text(`${row(follow)} small`, '완료');
-    assert.equal(JSON.parse(readFileSync(join(f.gates, 'follow.started'), 'utf8')).cwd, repo);
+    const followed = JSON.parse(readFileSync(join(f.gates, 'follow.started'), 'utf8')).cwd;
+    assert.equal(dirname(followed), join(repo, '.worktrees'), '요청하지 않은 뒤따르는 작업도 격리한다');
+    await eventually(() => !existsSync(followed), '커밋하지 않은 작업의 Worktree를 치움');
     assert.equal(f.git(repo, 'branch', '--show-current'), 'main');
     assert.equal(f.git(repo, 'status', '--porcelain'), '');
     assert.equal(readFileSync(join(repo, 'cancel.txt'), 'utf8'), 'before cancel\n');

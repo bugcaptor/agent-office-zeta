@@ -3,7 +3,7 @@ import { taskNumber } from '/task-number.js';
 
 const STATUS = {
   requested: '요청됨', serial: '기존 방식으로 실행', waiting: '대기 중', preparing: '준비 중', running: '작업 중',
-  ready: '통합 준비됨', dirty: '커밋되지 않은 변경 있음', failed: '실패', stopped: '중단',
+  ready: '통합 준비됨', dirty: '커밋되지 않은 변경 있음', empty: '변경 없음', failed: '실패', stopped: '중단',
   integrating: '통합 중', conflict: '통합 충돌', integrated: '통합됨',
 };
 // 승인 없이 통합 중으로 남은 것은 기기가 결과를 정하지 못한 통합이다.
@@ -30,7 +30,7 @@ export function WorktreePolicy({ pid }) {
     setEdits({});
   }, '정책을 저장했습니다');
   return wrap(html`
-    <p class="dim">독립 작업을 요청하면 조건을 만족할 때만 별도 Git worktree에서 실행합니다. 끝난 작업은 총괄이 확인하고 원래 브랜치에 통합합니다. 원본에서 하는 작업과 함께 실행하며, 원본을 쓰는 중에 승인한 통합은 끝난 뒤 저절로 시작합니다.</p>
+    <p class="dim">켜면 모든 작업을 별도 Git worktree에서 실행합니다. 읽기 권한 폴더에 맡긴 작업만 원본에서 읽기 전용으로 실행합니다. 격리할 수 없는 작업은 까닭을 보이며 기다리고, 원본에서 대신 실행하지 않습니다. 끝난 작업은 총괄이 확인하고 원래 브랜치에 통합합니다. 이미 원본에서 실행 중인 작업은 끝날 때까지 그대로 둡니다.</p>
     <div class="two">
       <${Field} label="worktree 사용"><select disabled=${busy} value=${form.enabled === null ? 'inherit' : form.enabled ? 'on' : 'off'} onChange=${(e) => change('enabled', e.target.value === 'inherit' ? null : e.target.value === 'on')}>
         ${pid && html`<option value="inherit">전역 설정 따르기 (${onOff(data.global.enabled)})</option>`}

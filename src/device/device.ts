@@ -29,6 +29,8 @@ export interface BackendInfo { id: BackendId; label: string; kind: 'cli' | 'api'
 export interface DeviceInfo { id: string; name: string; platform: string; version: string; root?: string; backends: BackendInfo[]; folders: Folder[]; claudeFolderPermissions?: true; worktrees?: true; workspaceLeases?: 1;
   /** 원본에서 바로 하는 작업과 새 Worktree의 생성·실행을 함께 하고, 미커밋 변경이 있어도 커밋에서 새 Worktree를 만든다 */
   worktreeParallel?: 1;
+  /** 수정 범위를 적지 않은 Worktree를 만들고, 읽기로 배정한 실행을 읽기로만 돌리고, 빈 Worktree를 치운다 */
+  isolation?: 1;
   /** 시안 파일을 허브와 조각으로 주고받는다 */
   artifacts?: 1;
   /** 지금 화면을 찍어 보낸다 */
@@ -55,6 +57,7 @@ export class Device {
   private worktrees = new DeviceWorktrees(dataDir);
   private transfers = new Transfers();
   private integrations = new Map<string, { folder: string; head: string; result: Promise<WorktreeResult> }>();
+  private discarding = 0;
   private models = new Map<BackendId, { at: number; list: WorkModel[] }>();
   private piWindows = new Map<string, number>();
   onEvent: Sink = () => {};
@@ -87,7 +90,7 @@ export class Device {
   get id(): string { return this.identity.id; }
 
   info(): DeviceInfo {
-    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, worktreeParallel: 1, artifacts: 1, screenshots: 1, update: publicUpdate(this.updates?.view) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
+    return { ...this.identity, platform: platform(), version: VERSION, root: ROOT, backends: this.backends, folders: this.folders, claudeFolderPermissions: true, worktrees: true, workspaceLeases: 1, worktreeParallel: 1, isolation: 1, artifacts: 1, screenshots: 1, update: publicUpdate(this.updates?.view) ?? undefined, holding: this.updates?.refusing, health: this.health.view() };
   }
 
   async detect(): Promise<void> {
@@ -126,6 +129,7 @@ export class Device {
         return this.worktrees.inspect(f.path, effectiveAccess(f.access) !== 'read');
       }
       case 'worktree.integrate': return this.integrateWorktree(p);
+      case 'worktree.discard': return this.discardWorktree(p);
       case 'artifact.send': return this.transfers.send(await this.place(p, true), p);
       case 'artifact.read': return this.transfers.read(p.id, p.offset);
       case 'artifact.receive': return this.transfers.receive(await this.place(p, false), p);
@@ -166,14 +170,23 @@ export class Device {
       if (active.folder !== p.folderId || active.head !== p.head) throw new HttpError(409, 'Different integration already in progress');
       return active.result;
     }
-    const f = this.folder(p.folderId);
-    const authorize = () => {
-      if (effectiveAccess(this.folder(f.id).access) === 'read') throw new HttpError(403, 'Read-only folders cannot integrate worktrees');
-    };
-    authorize();
+    const { f, authorize } = this.worktreeFolder(p.folderId);
     const result = this.worktrees.integrate(f.id, f.path, p.worktree, p.head, authorize).finally(() => this.integrations.delete(key));
     this.integrations.set(key, { folder: f.id, head: p.head, result });
     return result;
+  }
+  private worktreeFolder(id: string): { f: Folder; authorize: () => void } {
+    const f = this.folder(id), authorize = () => {
+      if (effectiveAccess(this.folder(f.id).access) === 'read') throw new HttpError(403, 'Read-only folders cannot integrate worktrees');
+    };
+    authorize();
+    return { f, authorize };
+  }
+  private async discardWorktree(p: { folderId: string; worktree: WorktreeSpec }): Promise<null> {
+    validateWorktreeSpec(p.worktree);
+    const { f, authorize } = this.worktreeFolder(p.folderId);
+    this.discarding++;
+    try { await this.worktrees.discard(f.id, f.path, p.worktree, authorize); return null; } finally { this.discarding--; }
   }
 
   /** 세션이 시안을 꺼내거나 받을 수 있는 자리. 폴더의 지금 등록과 권한을 기준으로 하고, 옮기는 동안에도 다시 본다. */
@@ -341,7 +354,7 @@ export class Device {
           if (spec.workspace && (!workspace || !sameWorkspace(workspace, spec.workspace))) throw new Error('확인한 작업 폴더나 Git 저장소가 바뀌었습니다');
           const registered = this.folder(folder.id);
           if (registered.path !== folder.path) throw new Error('작업 폴더가 바뀌었습니다');
-          folder = registered;
+          folder = spec.readOnly ? { ...registered, access: 'read', claudePermissionMode: undefined } : registered;
           if (run.stopped) throw new Error('중단됨');
           release = this.worktrees.claim({ kind: 'direct', path: folder.path, workspace });
         }
@@ -506,7 +519,7 @@ export class Device {
 
   /** 돌고 있는 실행의 번호 */
   active(): string[] { return [...this.runs].filter(([, r]) => !r.ended).map(([k]) => k); }
-  busy(): boolean { return !!this.health.active || this.integrations.size > 0 || this.transfers.active || [...this.runs.values()].some((r) => !r.ended); }
+  busy(): boolean { return !!this.health.active || this.integrations.size > 0 || this.discarding > 0 || this.transfers.active || [...this.runs.values()].some((r) => !r.ended); }
   /** 허브가 아직 받았다고 하지 않은 결과가 있는지. 붙어 있는 허브가 1분 넘게 답하지 않으면 그 허브가 지운 실행이다. */
   undelivered(online: boolean): boolean { return [...this.runs.values()].some((r) => r.ended && (!online || Date.now() - r.endedAt! < 60_000)); }
   stopAll(): void { this.health.stop(); this.transfers.closeAll(); for (const r of this.runs.values()) if (!r.ended) { r.stopped = true; r.abort.abort(); } }

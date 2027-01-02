@@ -18,7 +18,7 @@ const CALL_TIMEOUT = 30_000;
 const SCREEN_TIMEOUT = 90_000;
 const SILENT = '기기가 응답하지 않습니다';
 const HOLDING = '이 기기는 데몬을 업데이트하려고 새 일을 받지 않습니다. 잠시 뒤 다시 시도하세요';
-const STARTS = new Set(['run.start', 'worktree.integrate']);
+const STARTS = new Set(['run.start', 'worktree.integrate', 'worktree.discard']);
 const PAIR_MS = 10 * 60_000;
 
 /** 화면에서 읽어 다른 기기에 넣는 여덟 자리. 한 번만, 10분 동안, 다섯 번 틀릴 때까지 쓴다. */

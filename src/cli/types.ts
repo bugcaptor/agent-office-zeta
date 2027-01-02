@@ -10,6 +10,8 @@ export type BackendId = CliId | ApiId;
 export const isApi = (b: BackendId): b is ApiId => (API_IDS as readonly string[]).includes(b);
 export type Access = 'read' | 'work' | 'full';
 export const isAccess = (v: unknown): v is Access => v === 'read' || v === 'work' || v === 'full';
+/** 읽기 권한을 도구 목록이나 샌드박스로 막는 백엔드인지. agy의 plan 모드는 지시문일 뿐이고 그 샌드박스도 작업 폴더에는 쓰게 둔다. */
+export const enforcesRead = (b: BackendId): boolean => b !== 'agy';
 /** 저장된 값이 없거나 이 버전이 모르면 읽기보다 넓게 허용하지 않는다. */
 export const effectiveAccess = (v: unknown): Access => isAccess(v) ? v : 'read';
 export type ClaudeFullPermissionMode = 'auto' | 'bypassPermissions';
@@ -22,7 +24,7 @@ export interface WorktreeSpec {
   key: string;
   /** Canonical Git common-directory identity from device inspection. */
   repo: string;
-  /** Expected repository-relative files or directory prefixes. */
+  /** Expected repository-relative files or directory prefixes. Empty: the scope is unknown. */
   paths: string[];
 }
 
@@ -53,6 +55,8 @@ export interface RunSpec {
   /** 등록된 폴더의 id. chat은 없으면 projectId의 빈 디렉터리에서 돈다. */
   folderId?: string;
   worktree?: WorktreeSpec;
+  /** 허브가 읽기로 보고 배정했다. 그사이 폴더의 권한이 올라가도 읽기로만 돈다. */
+  readOnly?: true;
   /** Device-inspected original checkout; checked again before launch. */
   workspace?: Workspace;
   /** chat에서만 쓴다. 폴더가 없을 때 CLI가 돌 디렉터리의 이름. */

@@ -4,7 +4,8 @@ function checkout(task, devices) {
   const w = task.worktree;
   if (w?.branch || w?.path) return { kind: 'worktree', label: w.status === 'integrated' ? '통합된 Worktree' : 'Worktree', branch: w.branch, path: w.path };
   // 요청·선행 작업 기록만으로 실제로 만들어진 Worktree라고 표시하지 않는다.
-  if (w?.requested && w.status !== 'serial') return { kind: 'pending', label: 'Worktree 요청 (실행 위치 미확인)' };
+  if (w?.requested && w.status === 'empty') return { kind: 'pending', label: '치운 Worktree (변경 없음)' };
+  if (w?.requested && w.status !== 'serial') return { kind: 'pending', label: 'Worktree 예정 (아직 만들지 않음)' };
 
   if (task.status !== 'queued' && task.checkout) return { kind: 'default', label: '기본 체크아웃', ...task.checkout };
   const actual = task.status !== 'queued' && task.claudeLaunch?.launchCwd;

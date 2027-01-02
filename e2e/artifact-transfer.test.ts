@@ -34,7 +34,8 @@ test('로컬·원격 작업자가 시안을 등록하고 다른 기기에서 가
   const first = await settled(hub, await task(hub, p.id, 'repo', 'remote', [
     { copy: [[source, '{verify}/제목 시안.png']], write: [['a.txt', 'after\n']], run: [['git', 'add', 'a.txt'], ['git', 'commit', '-qm', 'change']], block: [put('{verify}/제목 시안.png')] },
     { say: '{markdown}' },
-  ], { worktree: true, paths: ['a.txt'] }));
+  ], { paths: ['a.txt'] }));
+  await hub.api('PUT', `/projects/${p.id}/worktree`, { enabled: false }); // 뒤의 폴더는 Git 저장소가 아니다
   assert.equal(first.goal.outcome, 'integration', JSON.stringify(first.goal));
   const made = view(said('remote', 2));
   assert.match(made.id, /^[0-9a-f]{32}$/);

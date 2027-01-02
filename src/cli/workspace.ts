@@ -14,6 +14,8 @@ export const pathOverlap = (a: string, b: string) => {
   return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
 };
 export const pathSetsOverlap = (a: string[], b: string[]) => a.some((x) => b.some((y) => pathOverlap(x, y)));
+/** 수정 범위가 겹칠 수 있는지. 적지 않은 범위는 어디든 고칠 수 있다고 본다. */
+export const scopesOverlap = (a: string[], b: string[]) => !a.length || !b.length || pathSetsOverlap(a, b);
 export const validEditPath = (p: unknown): p is string => typeof p === 'string' && !!p && p.length <= 500 &&
   !/[\\:\u0000-\u001f\u007f]/.test(p) && p.split('/').every((v) => v && !/^\.(?:git|worktrees)$/i.test(v) && !/[. ]$/.test(v));
 

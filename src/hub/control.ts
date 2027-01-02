@@ -223,7 +223,7 @@ export class Control {
   taskMode(t: Pick<Task, 'id' | 'status' | 'device_id' | 'project_id'>, checkout?: unknown) {
     const { engine } = this.p, worktree = engine.worktrees.view(t.id);
     const goal = engine.goals.goal(t), { held } = engine.goals.state(t.id);
-    const scope = engine.worktrees.record(t.id), editPaths = !scope?.requested && scope?.paths.length ? scope.paths : undefined;
+    const scope = engine.worktrees.record(t.id), editPaths = !worktree?.requested && scope?.paths.length ? scope.paths : undefined;
     return { goal, ...(editPaths ? { editPaths } : {}), dependencies: engine.dependencies(t), queueWait: engine.taskWait(t), held,
       ...(worktree ? { worktree } : {}),
       ...(t.status !== 'queued' && checkout ? { checkout } : {}) };
@@ -577,7 +577,7 @@ export const OPS: Record<string, Op> = {
 
   'task list': { open: true, doc: '작업 목록 (최근 30개)', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.store.all<Task>('SELECT * FROM tasks WHERE project_id=? ORDER BY id DESC LIMIT 30', c.project(a.project).id) : c.p.store.all<Task>('SELECT * FROM tasks ORDER BY id DESC LIMIT 30')).map((t) => c.taskView(t)) },
   'task show': { open: true, doc: '작업 상태와 결과', args: { task: taskArg, wait, timeout: { doc: '기다릴 초', type: 'number' } }, run: (c, a) => c.taskResult(c.task(a.task).id, a.wait, a.timeout) },
-  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름. 생략하면 연결한 폴더 가운데 새 작업에 쓸 수 있는 우선순위가 가장 높은 것을 고른다' }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). Worktree 작업에 필요하다' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' } },
+  'task start': { doc: '프로젝트에 연결한 폴더에서 작업을 시작한다', args: { project, folder: { doc: '프로젝트 안에서 부르는 폴더 이름. 생략하면 연결한 폴더 가운데 새 작업에 쓸 수 있는 우선순위가 가장 높은 것을 고른다' }, instructions: { doc: '할 일. -이면 표준 입력', required: true }, title: { doc: '짧은 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, worktree: { doc: 'Worktree 사용을 켜지 않았으면 켤 때까지 기다린다. 켠 프로젝트에서는 빼거나 false로 적어도 읽기 권한 폴더의 작업 말고는 모두 별도 Git worktree에서 실행한다', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). 겹치지 않는 작업끼리 함께 실행한다. 빼면 범위를 몰라 같은 저장소의 다른 Worktree와 차례로 실행한다' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' } },
     run: (c, a, by) => {
       const p = c.project(a.project);
       return c.taskResult(c.p.engine.startTask(p.id, taskStartArgs(a), hopsOf(by), actor(by)), a.wait, a.timeout);
@@ -643,7 +643,7 @@ export const OPS: Record<string, Op> = {
     } },
   'issue link': { doc: '이미 있는 작업을 이슈에 잇는다. 이슈의 상태와 작업은 그대로다', args: { issue: issueArg, task: taskArg, project: issueOwner }, run: (c, a, by) => c.issueLine(c.linkIssue(issueProject(c, a.project, by), Number(a.issue), Number(a.task), true)) },
   'issue unlink': { doc: '이슈와 작업의 연결만 푼다. 작업은 멈추지 않는다', args: { issue: issueArg, task: taskArg, project: issueOwner }, run: (c, a, by) => c.issueLine(c.linkIssue(issueProject(c, a.project, by), Number(a.issue), Number(a.task), false)) },
-  'issue start': { doc: '이슈를 작업으로 맡기고 연결한다. 제목과 본문이 지시가 되며, 폴더·권한·선행 작업·Worktree는 task start와 같다. 끝맺지 않은 작업이 있으면 거절한다', args: { issue: issueArg, instructions: { doc: '본문에 더할 지시. -이면 표준 입력' }, folder: { doc: '프로젝트 안에서 부르는 폴더 이름. 생략하면 task start처럼 고른다' }, title: { doc: '작업 제목. 없으면 이슈 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, worktree: { doc: '별도 Git worktree에서 독립 작업을 요청한다', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). Worktree 작업에 필요하다' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' }, again: { doc: '이 이슈로 끝낸 작업이 있어도 새로 맡긴다', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, project: issueOwner },
+  'issue start': { doc: '이슈를 작업으로 맡기고 연결한다. 제목과 본문이 지시가 되며, 폴더·권한·선행 작업·Worktree는 task start와 같다. 끝맺지 않은 작업이 있으면 거절한다', args: { issue: issueArg, instructions: { doc: '본문에 더할 지시. -이면 표준 입력' }, folder: { doc: '프로젝트 안에서 부르는 폴더 이름. 생략하면 task start처럼 고른다' }, title: { doc: '작업 제목. 없으면 이슈 제목' }, backend: { doc: BACKENDS }, model: { doc: '모델' }, effort: { doc: '생각 깊이' }, worktree: { doc: 'Worktree 사용을 켜지 않았으면 켤 때까지 기다린다. 켠 프로젝트에서는 빼거나 false로 적어도 읽기 권한 폴더의 작업 말고는 모두 별도 Git worktree에서 실행한다', type: 'boolean' }, paths: { doc: '저장소 상대 수정 경로 (쉼표 또는 JSON 배열). 겹치지 않는 작업끼리 함께 실행한다. 빼면 범위를 몰라 같은 저장소의 다른 Worktree와 차례로 실행한다' }, depends_on: { doc: '먼저 끝나야 할 작업 번호 (쉼표 또는 JSON의 dependsOn 배열)' }, again: { doc: '이 이슈로 끝낸 작업이 있어도 새로 맡긴다', type: 'boolean' }, wait, timeout: { doc: '기다릴 초', type: 'number' }, project: issueOwner },
     run: (c, a, by) => c.startIssue(c.issues.get(issueProject(c, a.project, by), Number(a.issue)), a, by) },
 
   'artifact list': { open: true, doc: '프로젝트의 시안(그림, 영상, 소리)과 사람이 대화에 첨부한 파일(형식 무관)을 새것부터 본다. mime이 application/octet-stream이면 내용을 확인하지 않은 일반 파일이다. id와 주소, 대화에 붙일 마크다운이 나온다. 만든 기기가 꺼져 있어도 된다', args: { project: { doc: 'CLI에서는 프로젝트 이름이나 id. 세션에서는 빼면 자기 프로젝트다' }, limit: { doc: '개수 (기본 20, 최대 50)', type: 'number' } }, run: (c, a, by) => {
@@ -694,14 +694,17 @@ export const OPS: Record<string, Op> = {
 
   'usage': { open: true, doc: '토큰과 API 단가 기준 추정 비용', args: { project: { ...project, required: false }, days: { doc: '최근 며칠 (기본 7)', type: 'number' } }, run: (c, a) => { const { recent: _, ...u } = c.usage(a.project ? c.project(a.project).id : null, a.days); return u; } },
   'limits': { open: true, doc: '각 AI의 구독 한도', args: { force: { doc: '새로 읽는다', type: 'boolean' } }, run: (c, a) => c.limits(!!a.force) },
-  'worktree policy': { open: true, doc: 'Git worktree 정책과 각 설정의 적용 출처를 본다', args: worktreeScope, run: (c, a, by) => {
+  'worktree policy': { open: true, doc: 'Worktree 사용 설정과 적용 출처를 본다. 켜져 있으면 읽기 권한 폴더의 작업 말고는 모두 별도 Git worktree에서 실행한다', args: worktreeScope, run: (c, a, by) => {
     const pid = worktreeProject(c, a, by);
     return pid === undefined ? c.p.engine.worktrees.globalView() : c.p.engine.worktrees.projectView(pid);
   } },
-  'worktree set': { doc: 'Git worktree 정책에서 준 값만 바꾼다', args: { ...worktreeScope, enabled: { doc: 'on(켜기), off(끄기), inherit(프로젝트만, 전역 따르기)' }, max: { doc: '동시 실행 상한 (1~8), 또는 inherit(프로젝트만, 전역 따르기)' } }, run: (c, a, by) => {
+  'worktree set': { doc: 'Worktree 사용 설정에서 준 값만 바꾼다. 켜면 읽기 권한 폴더의 작업 말고는 모두 별도 Git worktree에서 실행한다. 총괄은 사용자의 말에 바로 이어진 턴에서만 끌 수 있다', args: { ...worktreeScope, enabled: { doc: 'on(켜기), off(끄기), inherit(프로젝트만, 전역 따르기)' }, max: { doc: '동시 실행 상한 (1~8), 또는 inherit(프로젝트만, 전역 따르기)' } }, run: (c, a, by) => {
     const pid = worktreeProject(c, a, by);
     if (by.kind === 'project' && pid !== undefined && pid !== by.project.id) throw new HttpError(403, '다른 프로젝트의 정책은 바꿀 수 없습니다');
-    return c.p.engine.setWorktreePolicy(pid, worktreePolicyPatch(a));
+    const patch = worktreePolicyPatch(a);
+    // 격리를 피하려고 총괄이 스스로 끄지 못하게 한다.
+    if (by.kind === 'project' && !by.chain.person && patch.enabled !== undefined && patch.enabled !== true) throw new HttpError(403, 'Worktree 사용을 끄는 것은 사용자의 말에 바로 이어진 턴에서만 할 수 있습니다. 사용자에게 먼저 확인하세요');
+    return c.p.engine.setWorktreePolicy(pid, patch);
   } },
   'limits policy': { open: true, doc: '구독 사용량이 모자랄 때 작업을 세워 두는 설정', run: (c) => c.p.engine.quota.view() },
   'limits fallback': { open: true, doc: '구독이 모자랄 때 대신 맡길 AI와 허용 범위. 바꾸는 것은 사용자가 웹에서 한다', args: { project: { ...project, required: false } }, run: (c, a) => (a.project ? c.p.engine.fallback.projectView(c.project(a.project).id) : c.p.engine.fallback.view()) },

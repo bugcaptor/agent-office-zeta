@@ -266,3 +266,45 @@ test('중단된 생성은 확인한 곳부터 잇고, 확실하지 않으면 아
   renameSync(join(l.repo, '.git'), join(l.home, 'moved.git')); writeFileSync(join(l.repo, '.git'), `gitdir: ${join(l.home, 'moved.git')}\n`);
   await assert.rejects(again().open('folder', l.repo, l.spec('left.txt')), /primary Git checkout/);
 });
+
+test('범위를 적지 않은 Worktree도 만들어 확인하고, 커밋도 변경도 없는 것만 치운다', { timeout }, async (t) => {
+  const l = lab(t), blind = l.spec(), empty = l.spec('left.txt'), base = l.head();
+  const a = await l.open(blind), b = await l.open(empty);
+  writeFileSync(join(l.at(blind), 'left.txt'), 'changed\n');
+  const release = l.trees.claim({ kind: 'worktree', repo: blind.repo, path: l.repo, key: empty.key });
+  await assert.rejects(l.trees.discard('folder', l.repo, empty), /active operation|busy/, '도는 작업의 것은 치우지 않는다');
+  release();
+  assert.equal((await a.finish()).status, 'dirty');
+  a.releaseScratch(); b.releaseScratch();
+  assert.equal((await b.finish()).status, 'empty');
+  await assert.rejects(l.trees.discard('folder', l.repo, blind), /not empty/);
+  assert.equal(readFileSync(join(l.at(blind), 'left.txt'), 'utf8'), 'changed\n');
+  l.git(l.at(blind), 'commit', '-qam', 'work');
+  await assert.rejects(l.trees.discard('folder', l.repo, blind), /not empty/, '커밋이 있는 작업');
+  await assert.rejects(l.trees.discard('other', l.repo, empty), '다른 폴더의 작업');
+  await l.trees.discard('folder', l.repo, empty);
+  await l.trees.discard('folder', l.repo, empty);
+  assert.deepEqual([existsSync(l.at(empty)), existsSync(l.at(blind)), l.head()], [false, true, base]);
+  assert.equal(l.git(l.repo, 'for-each-ref', 'refs/heads').split('\n').length, 2, '원래 브랜치와 남긴 작업의 브랜치');
+  await assert.rejects(l.open(empty), '치운 Worktree는 다시 열지 않는다');
+});
+
+test('허브가 읽기로 배정한 실행은 그사이 폴더가 쓰기로 바뀌어도 읽기로만 돈다', { timeout }, async (t) => {
+  const l = lab(t), device = new Device(), events: RunEvent[] = [];
+  t.after(() => device.stopAll());
+  device.onEvent = (_run, _seq, event) => { events.push(event); };
+  assert.equal(device.info().isolation, 1);
+  const script = join(l.home, 'args.cjs');
+  writeFileSync(script, readFileSync(join(import.meta.dirname, 'fixture-claude.cjs'), 'utf8').replace("mark(job, { cwd, runId", "mark(job, { args, cwd, runId"));
+  l.shim('claude', script);
+  for (const access of ['work', 'full'] as const) {
+    const path = join(l.home, access), from = events.length;
+    mkdirSync(path);
+    const folder = device.addFolder({ path, access });
+    device.start({ runId: `run_${randomUUID()}`, backend: 'claude', mode: 'work', folderId: folder.id, readOnly: true, prompt: `Fixture job: ${access}\nEnd your final message with a fenced aoz block` } as Parameters<Device['start']>[0]);
+    await eventually(() => events.slice(from).some((e) => e.t === 'end'), '실행 끝');
+    const { args } = JSON.parse(readFileSync(join(l.gates, `${access}.started`), 'utf8')) as { args: string[] };
+    assert.equal(args[args.indexOf('--permission-mode') + 1], 'dontAsk', access);
+    assert.ok(!/Write|Edit|Bash/.test(args.join(' ')), args.join(' '));
+  }
+});

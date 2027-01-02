@@ -26,12 +26,14 @@ test('페어링한 기기의 미커밋 원본에서 원본 작업과 Worktree를
   const state = () => [f.git(repo, '--no-optional-locks', 'status', '--porcelain=v2', '--untracked-files=all'), f.git(repo, '--no-optional-locks', 'diff'), f.git(repo, '--no-optional-locks', 'diff', '--cached'), f.git(repo, 'rev-parse', 'HEAD')];
   const dirty = state();
 
-  const { id } = await project(hub, away, repo, '원격 병렬');
+  const { id, folder } = await project(hub, away, repo, '원격 병렬');
+  // 원본 작업은 Worktree를 켜지 않은 프로젝트에서 한다.
+  const plain = (await hub.api('POST', '/projects', { name: '원본', backend: 'claude', folders: [{ device_id: away, folder_id: folder, label: 'repo' }] })).id;
   await hub.api('PUT', `/projects/${id}/worktree`, { enabled: true, max: 2 });
   const aoz = async (...args: string[]) => JSON.parse((await run(process.execPath, [join(root, 'bin/aoz.mjs'), ...args], { env: { ...f.env, AOZ_HOME: hub.data }, timeout: 15_000 })).stdout);
   const until = (task: number, check: (x: any) => unknown, label: string) => eventually(async () => { const x = (await hub.api('GET', `/tasks/${task}`)).task; if (!check(x)) throw new Error(JSON.stringify(x)); return x; }, label, 20_000);
-  const add = async (job: string, more: object = {}): Promise<number> => (await hub.api('POST', `/projects/${id}/tasks`, { folder: 'repo', title: job, instructions: `Fixture job: ${job}`, ...more })).id;
-  const tree = (name: string) => add(`edit-${name}`, { worktree: true, paths: [`${name}.txt`] });
+  const add = async (job: string, project = plain, more: object = {}): Promise<number> => (await hub.api('POST', `/projects/${project}/tasks`, { folder: 'repo', title: job, instructions: `Fixture job: ${job}`, ...more })).id;
+  const tree = (name: string) => add(`edit-${name}`, id, { paths: [`${name}.txt`] });
   const started = (job: string) => eventually(() => JSON.parse(readFileSync(join(f.gates, `${job}.started`), 'utf8')).cwd as string, `${job} 시작`);
 
   // Worktree가 먼저 돌 때 원본 작업을, 원본 작업이 돌 때 Worktree를 시작한다.

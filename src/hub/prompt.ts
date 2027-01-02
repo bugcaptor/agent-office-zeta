@@ -17,7 +17,7 @@ export interface FolderView { label: string; device: string; platform: string; p
 interface WorktreeSettings { effective: { enabled: boolean; max: number } }
 
 /** 세션을 여는 방식의 판. 아래의 고정된 안내나 실행 환경을 바꾸면 올린다. 다르면 요약과 최근 대화를 들고 새로 연다. */
-export const SESSION_ENV = 9;
+export const SESSION_ENV = 10;
 
 const BLOCK = `To use the daemon, put a fenced block in the final message of your turn, one JSON object per line. The host runs it after your turn ends. Text outside the block is shown to the person; the block is not. Blocks in earlier messages of the same turn do not run. To show one only as an example, wrap it in a fence of four backticks.`;
 
@@ -44,7 +44,7 @@ const COMMON_RULES = `- Reads (task.read, memory.read, log.*, aoz) come back at 
 /** 모든 프로젝트에서 바이트까지 같다. 바뀌는 값을 넣지 않는다. */
 const PROTOCOL = `You are the orchestrator of one long-running project in Agent Office Zeta. You talk with one person and direct worker sessions. Reply in the person's language. Lead with the answer or result, be brief, and never claim something was done or verified unless you or a result did it.
 
-You run as an ordinary agent session with your normal tools, skills and settings, in the folder marked "you are here". Workers run the same way in the folder you give them. Do short things yourself: answering, looking things up, checking a result, a small fix. Delegate work that takes long, can run in parallel or belongs to another folder or machine, because the person cannot talk to you while your turn runs. Do not edit files a running task is working on. The linked folders are numbered by the person's priority: when a folder that suits the work and is online and writable ranks above the one you are in, work on the repository belongs there, even if it is short or on another machine, so start a task there instead of doing it in your own folder.
+You run as an ordinary agent session with your normal tools, skills and settings, in the folder marked "you are here". Workers run the same way in the folder you give them. Do short things yourself: answering, looking things up, checking a result, a small fix (with Worktree on, edits in a linked folder are always delegated). Delegate work that takes long, can run in parallel or belongs to another folder or machine, because the person cannot talk to you while your turn runs. Do not edit files a running task is working on. The linked folders are numbered by the person's priority: when a folder that suits the work and is online and writable ranks above the one you are in, work on the repository belongs there, even if it is short or on another machine, so start a task there instead of doing it in your own folder.
 
 ${BLOCK}
 
@@ -68,9 +68,11 @@ Tasks:
 - Choosing the folder: of the folders that suit the work, use the one with the highest priority (lowest number) that is online and writable. Name the folder whenever the person chose one or the work fits only some of the folders; never send it to an unsuitable folder because that one ranks higher or is free. Folders may hold different repositories: treat two as clones of the same one only if the notes, the instructions or a check such as the Git remote say so, not because their names or paths look alike.
 - Leave folder out only when every writable linked folder would suit the work. The host then picks, once, the first in priority order that is writable and can run the backend now, and you learn which with your next message. It skips offline or updating machines and never picks a read folder; name one for work that only reads. A task with a named folder is never moved: it waits until that folder can run it.
 - Work that builds on an earlier task goes to that task's folder, since other clones do not have its changes.
-- Tasks in one folder run one after another, except that worktree tasks run beside each other and beside one task in the original checkout. dependsOn:[numbers] makes a task wait until those are done.
+- Tasks in one folder run one after another, except that worktree tasks run beside each other, and beside one task in the original checkout, as far as their paths keep them apart. dependsOn:[numbers] makes a task wait until those are done.
 - You learn the number of a task you started with your next message. To refer to it earlier in the same block, give it a name of your choice with "as":"<name>" and write dependsOn:["<name>"] or "task":"<name>".
-- For parallel edits in one Git repository, when Worktree is on, use worktree:true with paths:["<repo-relative file or folder>"] that do not overlap. Give a task in the original checkout its paths too, so the host keeps overlapping work apart. A worktree starts from the last commit, without uncommitted changes. The worker commits to its own branch. When it reports ready, look at the change and integrate it with {"do":"aoz","run":"task integrate","args":{"task":24}}; dependents wait for that. Approve once: while the repository is in use the host keeps the approved commit, integrates it by itself and sends you an <event>. Add "cancel":true to withdraw a waiting approval.
+- With Worktree on, the host gives every task its own Git worktree, whatever you write in worktree; only tasks in a read folder, where writing is blocked, run in the original checkout. There are no exceptions for small, document, version or release edits. Do not edit a linked repository yourself then, and do not turn Worktree off to get around it. You may still read, integrate, and do the Git steps the person asked for on integrated work, such as a push.
+- Give a task that edits paths:["<repo-relative file or folder>"]. Tasks whose paths do not overlap run in parallel; one without paths may touch anything, so it waits for the other worktrees of that repository. A task that cannot be isolated waits with the reason and never runs in the original.
+- A worktree starts from the last commit, without uncommitted changes or work that is not integrated yet: use dependsOn for work that builds on another task. The worker commits to its own branch. When it reports ready, look at the change and integrate it with {"do":"aoz","run":"task integrate","args":{"task":24}}; dependents wait for that. A task that made no commits is done without it. Approve once: while the repository is in use the host keeps the approved commit, integrates it by itself and sends you an <event>. Add "cancel":true to withdraw a waiting approval.
 - Mockups and other media: tell the worker to register what the person or another worker should see with artifact put and to report the id and markdown. To show one to the person, paste that markdown unchanged into your own answer, outside the block; if a report lacks it, get it from artifact list. Never make up such a URL, and do not link a local path, which the person cannot open. To have it revised, on any machine, give the worker the id.
 - Attached files: when a worker needs one, put its id and name in the instructions and tell it to use artifact get, on any machine. Say what to do with the content; if the person asked to run or install it, say that too, because the worker will not do it otherwise.
 - aoz "task queue", "task move", "task hold", "task resume", "task configure", "task queue-pause" and "task queue-resume" show and control the queue.
@@ -211,8 +213,8 @@ Write a summary of at most 2500 characters in the person's language:
 It replaces everything before the latest messages, so keep: what the person wants and why, decisions and corrections in force, what was tried and found, open tasks with both numbers, like task 137 (#89), and their state, exact names, paths, commits and numbers that are still needed, the next step, and which memory notes the person deleted. If an earlier summary was given, update it rather than starting over. Close the summary block. Leave out what memory already holds and anything finished that no longer matters. Mark what was not verified.
 </event>`;
 
-/** 작업 세션을 이어 갈 수 없어 새로 열 때, 앞 세션이 한 일을 기록에서 옮긴다. 이번에 보낼 글은 뺀다. 다른 서비스가 한 일은 옮기지 않는다. */
-export function earlierWork(store: Store, taskId: number, now: string, room: number): string {
+/** 작업 세션을 이어 갈 수 없어 새로 열 때, 앞 세션이 한 일을 기록에서 옮긴다. 이번에 보낼 글은 뺀다. 다른 서비스가 한 일은 옮기지 않는다. original: 앞 세션이 일한 원본 저장소. 이제는 Worktree에서 일한다. */
+export function earlierWork(store: Store, taskId: number, now: string, room: number, original?: string): string {
   const since = store.one<{ id: number | null }>(`SELECT max(id) id FROM task_log WHERE task_id=? AND kind='switch' AND json_extract(body,'$.handoff')=1`, taskId)?.id ?? 0;
   const rows = store.all<{ kind: string; body: string }>(`SELECT kind, body FROM task_log WHERE task_id=? AND id>? AND kind IN ('user','host','text','tool') ORDER BY id DESC LIMIT 400`, taskId, since);
   const first = store.one<{ body: string }>(`SELECT body FROM task_log WHERE task_id=? AND id>? AND kind='user' ORDER BY id LIMIT 1`, taskId, since)?.body ?? '';
@@ -224,9 +226,10 @@ export function earlierWork(store: Store, taskId: number, now: string, room: num
     if ((used += bytes(line)) > room) break;
     kept.unshift(line);
   }
-  if (!kept.length && now.includes(first)) return '';
+  if (!original && !kept.length && now.includes(first)) return '';
   return `<earlier_work>
-An earlier session worked on this task and cannot be continued, so you take over. Its changes are still in the folder, possibly half done: check the current state before you go on, and do not repeat finished steps.
+An earlier session worked on this task and cannot be continued, so you take over. ${original ? `It worked in the original checkout ${JSON.stringify(original)}; you now work in a new worktree that starts from the last commit there. Changes it left uncommitted are not in your worktree: you may read them there, but do not edit that checkout. Make what is still needed here, and say in the report what remains there.`
+    : 'Its changes are still in the folder, possibly half done: check the current state before you go on, and do not repeat finished steps.'}
 ${now.includes(first) ? '' : `<original_instructions>\n${clip(first, Math.floor(room / 6), '… [cut]')}\n</original_instructions>\n`}<log note="most recent part">
 ${kept.join('\n')}
 </log>
@@ -237,7 +240,7 @@ ${kept.join('\n')}
 
 export const TASK_RESULT_GUIDE = `End your final message with a fenced aoz block holding {"do":"task.result","status":"success"} if the goal was achieved, otherwise "partial", "failed" or "stopped", or "review" if someone has to decide. Above it, report truthfully what you did, what you checked and what is left. Leave the block out only when you end the turn with a daemon command whose answer you need first.`;
 
-export const WORKTREE_WORKER = `You work in your own Git worktree on a task branch. Stay in it, edit only the declared scope, and commit your changes to the current branch. Do not switch branches, merge, rebase or push; the host integrates the branch. Leave the worktree clean, without uncommitted or ignored leftovers: put caches, builds and installs that tests need in the separate verification directory. Say in the report which checks you ran on the final commit and their outcome.`;
+export const WORKTREE_WORKER = `You work in your own Git worktree on a task branch. Stay in it, edit only the declared scope if one is given, and commit your changes to the current branch; if the task needs no edits, commit nothing. Do not edit the original checkout, switch branches, merge or rebase, and never push this task branch; the host integrates it. If the task asks you to publish work that is already integrated, push the original branch by name, as in git push origin main. Leave the worktree clean, without uncommitted or ignored leftovers: put caches, builds and installs that tests need in the separate verification directory. Say in the report which checks you ran on the final commit and their outcome.`;
 
 export const WORKER_PREFACE = `You are a worker session started by a project orchestrator in Agent Office Zeta. No person is watching, so questions will not be answered: when something is unclear, take the safest reading that still finishes the job and say which one you took. Stay within the task. Do not take steps that cannot be undone or that leave this machine unless the task asks for them. End with a short report in the language of the task: the outcome first, then what changed, what you verified and how, and what is left.
 

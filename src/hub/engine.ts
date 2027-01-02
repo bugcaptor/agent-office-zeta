@@ -58,6 +58,8 @@ const MAX_DRAFT_BYTES = 20 * 1024 * 1024;
 /** 이 턴이 무엇에서 이어졌는지. person: 사람의 말에서 바로 이어진 턴이다. */
 export interface Chain { depth: number; hops: number; person: boolean }
 const START: Chain = { depth: 0, hops: 0, person: false };
+/** 격리할 작업의 수정 범위를 아는지. 모르면 그것을 받는 기기여야 한다. */
+type Isolate = false | 'paths' | 'anywhere';
 /** 데몬 명령을 부른 쪽. 무엇까지 할 수 있는지가 다르다. */
 export type Caller = { kind: 'cli' } | SessionCaller;
 /** runId: 도는 중에 셸에서 부른 실행. 답 끝의 블록은 실행이 끝난 뒤에 처리하므로 없다. */
@@ -157,7 +159,8 @@ export class Engine {
       this.retryIll();
       this.integrateApproved();
       // Retry lost/timed-out Git probes without requiring a new chat turn.
-      for (const p of this.store.all<{ project_id: string }>(`SELECT DISTINCT t.project_id FROM tasks t JOIN task_log l ON l.task_id=t.id AND l.kind='worktree' WHERE t.status='queued'`)) this.pump(p.project_id);
+      for (const p of this.store.all<{ project_id: string; asked: number }>(`SELECT t.project_id, max(EXISTS(SELECT 1 FROM task_log l WHERE l.task_id=t.id AND l.kind='worktree')) asked FROM tasks t WHERE t.status='queued' GROUP BY t.project_id`))
+        if (p.asked || this.worktrees.enabled(p.project_id)) this.pump(p.project_id);
     }, 20_000);
   }
   admitUpdate(): void {
@@ -825,16 +828,16 @@ export class Engine {
   }
 
   /** 폴더를 정하지 않은 새 작업이 갈 곳. 연결 순서가 우선순위다. 지금 이 백엔드로 고칠 수 있는 첫 폴더를 고르고, 한 번 정한 뒤에는 옮기지 않는다. */
-  private pickFolder(links: ProjectFolder[], backend: BackendId, worktree: boolean): ProjectFolder {
+  private pickFolder(links: ProjectFolder[], backend: BackendId, isolate: Isolate): ProjectFolder {
     const skipped: string[] = [];
     for (const f of links) {
-      const why = this.cannotRun(f, backend, worktree);
+      const why = this.cannotRun(f, backend, isolate);
       if (!why) return f;
       skipped.push(`- ${f.label}: ${why}`);
     }
     throw new HttpError(409, skipped.length ? `지금 새 작업을 자동으로 맡길 수 있는 연결 폴더가 없어 등록하지 않았습니다. 아래 문제를 풀거나 folder를 직접 지정하세요\n${skipped.join('\n')}` : '프로젝트에 연결된 폴더가 없습니다. 프로젝트 설정에서 폴더를 연결하세요');
   }
-  private cannotRun(f: ProjectFolder, backend: BackendId, worktree: boolean): string | undefined {
+  private cannotRun(f: ProjectFolder, backend: BackendId, isolate: Isolate): string | undefined {
     const d = this.devices.get(f.device_id), folder = d?.folders.find((x) => x.id === f.folder_id), cli = d?.backends.find((b) => b.id === backend);
     if (!d) return '없는 기기입니다';
     if (!d.online) return `${d.name}이(가) 오프라인입니다`;
@@ -846,7 +849,8 @@ export class Engine {
     const ill = unwell(d, backend);
     if (ill) return `${d.name}의 ${cli.label}: ${ill}`;
     if (backend === 'claude' && folder.access === 'full' && !d.self && d.claudeFolderPermissions !== true) return `Claude full 폴더에서 실행하려면 ${d.name}의 AOZ를 업데이트해야 합니다`;
-    if (worktree && d.worktrees !== true) return `${d.name}이(가) Worktree를 지원하지 않습니다`;
+    if (isolate && d.worktrees !== true) return `${d.name}이(가) Worktree를 지원하지 않습니다. 그 기기의 AOZ를 업데이트하세요`;
+    if (isolate === 'anywhere' && d.isolation !== 1) return `${d.name}의 AOZ를 업데이트하거나, 수정 경로(paths)를 적어야 Worktree를 만들 수 있습니다`;
   }
 
   /** folder를 빼면 우선순위에 따라 고른다. 준 값이 틀렸으면 다른 폴더로 바꾸지 않고 거절한다. */
@@ -860,7 +864,8 @@ export class Engine {
     const backend: BackendId = a.backend ? backendId(a.backend) : p.work_backend, base = this.fallback.brain(p, backend), named = a.model ?? null;
     const model = named ?? base.model, effort = a.effort ?? (named === null ? base.effort : backend === p.work_backend ? p.work_effort : null);
     if (a.readOnly) throw new HttpError(400, 'readOnly는 없어졌습니다. 읽기만 하게 하려면 access가 read인 폴더에 맡기세요');
-    const worktree = this.worktrees.prepare(pid, a), folder = given ?? this.pickFolder(links, backend, !!worktree?.requested);
+    const worktree = this.worktrees.prepare(pid, a), isolate: Isolate = (worktree?.requested || this.worktrees.enabled(pid)) && (worktree?.paths.length ? 'paths' : 'anywhere');
+    const folder = given ?? this.pickFolder(links, backend, isolate);
     const tid = this.store.tx(() => {
       const tid = this.store.insert('tasks', {
         project_id: pid, device_id: folder.device_id, folder_id: folder.folder_id, label: folder.label, title: clip(String(a.title || a.instructions).split('\n')[0], 120),
@@ -975,6 +980,7 @@ export class Engine {
     });
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
     if (before !== 'done') this.notifyTask(t.id);
+    this.discardEmpty(t.id);
     this.pumpAll();
   }
 
@@ -1038,6 +1044,7 @@ export class Engine {
   setWorktreePolicy(pid: string | undefined, patch: unknown) {
     const v = this.worktrees.set(pid, patch);
     this.emit({ type: 'worktree-policy', projectId: pid });
+    this.emit({ type: 'task-queue' }); // 대기 작업의 실행 위치가 바뀐다
     this.pumpAll();
     return v;
   }
@@ -1051,6 +1058,11 @@ export class Engine {
     if (state === 'now') return this.integrateNow(t, head, actor);
     this.emit({ type: 'task', projectId: t.project_id, id: t.id });
     return this.worktrees.view(t.id);
+  }
+  /** 커밋할 것 없이 끝난 작업의 빈 Worktree를 치운다. 이어질 수 있는 작업의 것은 둔다. */
+  private discardEmpty(tid: number): void {
+    const t = this.store.task(tid);
+    if (t?.status === 'done') this.settle(this.worktrees.discard(t).then(() => this.emit({ type: 'task', projectId: t.project_id, id: tid })));
   }
   /** 기다리는 통합 승인만 거둔다. 작업과 커밋은 그대로다. */
   withdrawIntegration(t: Task, actor: Actor): void {
@@ -1110,8 +1122,8 @@ export class Engine {
     return (this.worktrees.record(t.id)?.dependsOn ?? []).map((id) => {
       const prior = this.store.task(id), w = this.worktrees.record(id);
       const goal = prior && this.goals.goal(prior);
-      // 별도 브랜치에서 한 일은 합쳐야 끝난다. 총괄이 합치지 않고 끝맺었으면 그 판단을 따른다.
-      const ok = prior?.project_id === t.project_id && prior.status === 'done' && (!w?.spec || w.status === 'integrated' || !!goal?.decision);
+      // 별도 브랜치에서 한 일은 합쳐야 끝난다. 커밋이 없어 합칠 것이 없거나 총괄이 합치지 않고 끝맺었으면 그대로 끝난 것이다.
+      const ok = prior?.project_id === t.project_id && prior.status === 'done' && (!w?.spec || w.status === 'integrated' || w.status === 'empty' || !!goal?.decision);
       return { id, ok, status: prior ? goal?.outcome ?? prior.status : 'missing' };
     });
   }
@@ -1194,7 +1206,8 @@ export class Engine {
         continue;
       }
       const lane = JSON.stringify([queued.device_id, queued.folder_id]), request = this.worktrees.record(tid);
-      const isolation = request?.requested || request?.spec ? this.worktrees.plan(queued, device) : undefined;
+      // Worktree 사용을 켰으면 요청이 없어도 여기서 정한다. 작업을 만들거나 이어 가거나 옮긴 길과 관계없다.
+      const isolation = request?.requested || request?.spec || this.worktrees.enabled(pid) ? this.worktrees.plan(queued, device) : undefined;
       // Keep explicit isolation policy/probe gates ahead of quota and transfer decisions.
       if (isolation?.waiting) {
         if (isolation.checking) checking.add(lane); else if (isolation.stuck) stuck.set(tid, isolation.waiting);
@@ -1210,7 +1223,7 @@ export class Engine {
       const to = state === 'wait' ? this.fallback.consider(t) : null;
       if (state === 'wait' && !to) continue;
       // Only after authorization select a plan for the actual backend, without yet changing the task's execution settings.
-      const plan = isolation ?? this.worktrees.plan(to ? { ...t, backend: to.backend } : t, device);
+      const plan = to ? this.worktrees.plan({ ...t, backend: to.backend }, device) : isolation ?? this.worktrees.plan(t, device);
       if (plan.checking) checking.add(lane);
       const preceding = earlier.get(lane) ?? [];
       const blocked = checking.has(lane) ? '앞선 작업의 작업 범위 확인 중' :
@@ -1238,16 +1251,19 @@ export class Engine {
         const inboxThrough = inbox.at(-1)?.id ?? last?.meta.inboxThrough;
         const events = (missed ? `(${missed} older messages are not shown)\n\n` : '') + inbox.map(({ text }) => `<event>\n${clip(text, 4_000, '… [cut]')}\n</event>`).join('\n\n');
         const chain = this.taskChain(t.id) ?? START;
-        const before = last && !now.native_id ? earlierWork(this.store, t.id, now.next_prompt, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES) : '';
+        // 원본에서 하던 작업을 Worktree로 옮긴다. 세션은 원래 폴더를 가리키므로 새로 연다.
+        const moved = !!plan.spec && !!last && !last.meta.worktree;
+        if (moved) { now.native_id = null; this.store.update('tasks', { id: t.id }, { native_id: null }); }
+        const before = last && !now.native_id ? earlierWork(this.store, t.id, now.next_prompt, last.meta.earlier && broken(last.error) === 'overflow' ? SMALL_BYTES : WINDOW_BYTES, moved ? plan.folderPath : undefined) : '';
         const edit = config && JSON.parse(config.body);
         const preserveSession = !!now.native_id && edit?.resumed === true && edit.to.backend === now.backend && edit.to.model === now.model;
         this.store.update('tasks', { id: t.id, status: 'queued' }, { status: 'running', next_prompt: null, updated_at: Date.now() });
         this.goals.save(t.id, { ...taskState, hostRun: undefined, continues: undefined, told: undefined });
         this.worktrees.begin(now, plan);
         this.recordRun(runId, { project_id: pid, task_id: t.id, kind: 'task', backend: now.backend, model: now.model, device_id: now.device_id, native_id: now.native_id,
-          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: { ...chain, hops: Math.max(chain.hops, ...inbox.map((m) => m.hops)) }, inboxThrough, given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, repo: plan.repo, folderPath: plan.folderPath, workspace: plan.workspace } });
+          meta: { deviceName: typeof device?.name === 'string' ? device.name.trim() : undefined, chain: { ...chain, hops: Math.max(chain.hops, ...inbox.map((m) => m.hops)) }, inboxThrough, given: now.next_prompt, fresh: !now.native_id, earlier: bytes(before), quota: this.quota.snapshot(now), effort: now.effort, configRevision: config?.id, preserveSession, worktree: plan.spec, readOnly: plan.readOnly, repo: plan.repo, folderPath: plan.folderPath, workspace: plan.workspace } });
         this.setTaskChain(t.id);
-        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, delivery: { pid, owner: String(t.id) }, session: now.native_id ?? undefined, worktree: plan.spec, ...(plan.workspace && !plan.spec ? { workspace: plan.workspace } : {}), system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
+        return { backend: now.backend, model: now.model ?? undefined, effort: now.effort ?? undefined, mode: 'work', folderId: now.folder_id, delivery: { pid, owner: String(t.id) }, session: now.native_id ?? undefined, worktree: plan.spec, readOnly: plan.readOnly, ...(plan.workspace && !plan.spec ? { workspace: plan.workspace } : {}), system: plan.spec ? `${WORKER_PREFACE}\n\n${WORKTREE_WORKER}` : WORKER_PREFACE,
           prompt: `${TASK_RESULT_GUIDE}\n\n${paths?.length ? `Expected edit scope (repo-relative): ${JSON.stringify(paths)}\n\n` : ''}${now.native_id && plan.spec ? `${WORKTREE_WORKER}\n\n` : ''}${now.native_id ? now.next_prompt : `Task: ${now.title}\n\n${before}${now.next_prompt}`}${events ? `\n\nMessages from other sessions:\n${events}` : ''}` };
       });
       if (!spec) continue;
@@ -1302,8 +1318,12 @@ export class Engine {
     else if (claim) goal = { ...goal, outcome: claim, reason: { success: undefined, partial: '작업자가 부분 완료를 보고했습니다', failed: '작업자가 실패를 보고했습니다', review: '작업자가 확인을 요청했습니다' }[claim as Exclude<typeof claim, 'stopped'>] };
     else goal.reason = host ? '데몬 명령의 결과를 기다립니다' : '작업자가 결과를 분명히 보고하지 않았습니다';
 
+    const opened = run.meta.worktree && this.worktrees.record(t.id)?.result;
+    if (goal.outcome === 'failed' && opened && opened.status === 'error' && !opened.path)
+      goal.reason = `Worktree를 만들지 못해 실행하지 않았습니다. 원본에서 대신 실행하지 않습니다: ${e.error ?? opened.reason}. 원인을 해결한 뒤 이어서 지시하면 다시 만듭니다`;
     const isolated = run.meta.worktree ? this.worktrees.finish(t.id, run, runOk, stopped, runOk ? undefined : goal.reason) : null;
-    if (isolated && goal.outcome === 'success') goal = isolated === 'ready' ? { ...goal, outcome: 'integration', reason: '원래 브랜치에 통합 대기' } : { ...goal, outcome: 'review', reason: this.worktrees.view(t.id)?.reason ?? 'Worktree에서 커밋을 확인하지 못했습니다' };
+    // 고칠 것이 없던 작업은 커밋이 없어도 끝난 것이다. 통합할 것도 없다.
+    if (isolated && isolated !== 'empty' && goal.outcome === 'success') goal = isolated === 'ready' ? { ...goal, outcome: 'integration', reason: '원래 브랜치에 통합 대기' } : { ...goal, outcome: 'review', reason: this.worktrees.view(t.id)?.reason ?? 'Worktree에서 커밋을 확인하지 못했습니다' };
 
     // 실행 중에 받은 지시가 있으면 이어서 하고, 그 결과까지 한 번에 알린다.
     const again = !!t.next_prompt && runOk && !stopped && !host;
@@ -1319,6 +1339,7 @@ export class Engine {
     const note = [goal.reason,
       asked && asked.backend !== run.backend && `(host: ran on ${[run.backend, run.model].filter(Boolean).join(' ')} instead of ${[asked.backend, asked.model].filter(Boolean).join(' ')}, as allowed by the subscription fallback policy)`,
       w?.canIntegrate && `(host: committed on ${w.branch} at ${w.head}, changing ${w.changedPaths?.join(', ')}. Not integrated yet; use aoz "task integrate")`,
+      isolated === 'empty' && goal.outcome === 'success' && '(host: it made no commits, so there is nothing to integrate)',
       w?.retainedScratch && `(host: verification files were left at ${JSON.stringify(w.retainedScratch)})`,
       denied.length && `(host: these tool calls were denied: ${denied.join(', ')})`,
       reply.errors.length && `(host: part of the final block was not understood: ${clip(reply.errors.join('; '), 500)})`,
@@ -1326,10 +1347,12 @@ export class Engine {
     const report = (more?: string) => this.reportTask(run, e, goal.outcome, result, chain, [...note, more].filter(Boolean).join('\n'), halted, more !== undefined);
     if (host) return () => this.settle(this.actTask(t.id, run.id, actions, chain).then((more) => { if (more !== null) { this.notifyTask(t.id); report(more); } }).catch((err) => log('작업 명령 처리 실패:', err)));
     // 결과와 함께 부탁한 명령은 결과를 바꾸지 않는다. 마친 뒤 함께 알린다.
-    if (claim && !stopped && actions.length) return () => { this.notifyTask(t.id); this.settle(this.runCommands(t.id, actions, chain).then(({ results: got, sent }) =>
-      report([...got, ...(sent.length ? [`(host: message sent to ${sent.join(', ')})`] : [])].join('\n'))).catch((err) => log('작업 명령 처리 실패:', err))); };
+    if (claim && !stopped && actions.length) return () => { this.notifyTask(t.id); this.settle(this.runCommands(t.id, actions, chain).then(({ results: got, sent }) => {
+      report([...got, ...(sent.length ? [`(host: message sent to ${sent.join(', ')})`] : [])].join('\n'));
+      this.discardEmpty(t.id);
+    }).catch((err) => log('작업 명령 처리 실패:', err))); };
     report();
-    return () => this.notifyTask(t.id);
+    return () => { this.notifyTask(t.id); this.discardEmpty(t.id); };
   }
 
   /** A hub interruption can leave command effects unknown. Never replay those commands. */
