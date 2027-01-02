@@ -1,7 +1,7 @@
 import { ACCESS, api, attempt, Bar, Confirm, copy, device, Dialog, duration, Field, html, Icon, Limits, Link, toast, useBusy, useData, useEffect, useLayoutEffect, useNow, useRef, useState, when } from '/lib.js';
 import { line, unmeasured, useLoads } from '/bars.js';
 import { CLAUDE_UPDATE, ClaudePermissionSelect, FolderDialog } from '/folders.js';
-import { HealthRow, Trouble } from '/health.js';
+import { Cli, HealthRow, UpdateAll, updates, Version } from '/health.js';
 import { Lan } from '/lan.js';
 import { BAD, stats, WARN, worst } from '/machine-stats.js';
 import { ScreenButton } from '/screen.js';
@@ -16,6 +16,7 @@ export function Devices({ state }) {
   return html`<main class="page"><header class="top"><${ListButton} /><h1>기기</h1>
       <div class="buttons"><button onClick=${force}><${Icon} name="refresh" />사용량 새로 읽기</button><button class="primary" onClick=${() => setPairing(true)}><${Icon} name="plus" />기기 추가</button></div></header>
     <div class="scroll"><div class="wide stack devices">
+      <${UpdateAll} state=${state} />
       ${state.devices.map((d) => html`<${DeviceCard} key=${d.id} d=${d} limits=${limits.data?.filter((l) => l.device === d.id)} load=${loads[d.id]} hub=${state.version} />`)}
     </div></div>
     ${pairing && html`<${Dialog} title="기기 추가" onClose=${() => setPairing(false)}>${state.urls.length > 1 ? html`<${PairSteps} state=${state} onAdded=${() => setPairing(false)} />` : html`<p>다른 컴퓨터가 접속할 수 있게 먼저 tailnet이나 LAN에 여세요.</p><${Tailnet} state=${state} /><h3>Tailscale이 없다면</h3><${Lan} state=${state} />`}<//>`}</main>`;
@@ -39,7 +40,7 @@ const Mark = ({ icon, label, n }) => html`<span class=${`device-mark mark-${icon
 function DeviceCard({ d, limits, load, hub }) {
   const [open, set] = useState({}), card = useRef(null), was = useRef(d.online);
   const list = d.online ? stats(load, d.platform) : null, level = worst(list), old = d.online && d.version !== hub;
-  const ill = d.backends.filter((b) => d.health?.clis[b.id]?.problem).length;
+  const ill = d.backends.filter((b) => d.health?.clis[b.id]?.problem).length, fresh = updates(d).length;
   // 기기가 꺼지면 쓸 수 없게 된 것이 초점을 놓는다. 그 칸을 펼친 단추로 옮겨 보던 자리를 지킨다.
   const held = card.current?.contains(document.activeElement) ? document.activeElement : null, place = held?.closest('.device-panel')?.dataset.panel;
   useLayoutEffect(() => {
@@ -48,9 +49,9 @@ function DeviceCard({ d, limits, load, hub }) {
     if (!place || (held.isConnected && !(off && held.disabled)) || ![held, document.body].includes(document.activeElement)) return;
     card.current.querySelector(`[data-opens="${place}"]`)?.focus({ preventScroll: true });
   });
-  /** note: 접혀 있어도 알아야 할 일. 기호와 함께 이름과 툴팁으로도 알린다. */
-  const toggle = (id, icon, label, { n, note } = {}) => html`<button key=${id} type="button" data-opens=${id} aria-expanded=${!!open[id]} aria-controls=${open[id] ? `device-${d.id}-${id}` : undefined}
-    aria-label=${[`${d.name} ${label}`, n > 0 && `${n}개`, note].filter(Boolean).join(', ')} title=${note} onClick=${() => set((o) => ({ ...o, [id]: !o[id] }))}>
+  /** say: 개수를 읽어 줄 말. note: 접혀 있어도 알아야 할 일. 기호와 함께 이름과 툴팁으로도 알린다. */
+  const toggle = (id, icon, label, { n, say = `${n}개`, note } = {}) => html`<button key=${id} type="button" data-opens=${id} aria-expanded=${!!open[id]} aria-controls=${open[id] ? `device-${d.id}-${id}` : undefined}
+    aria-label=${[`${d.name} ${label}`, n > 0 && say, note].filter(Boolean).join(', ')} title=${note || (n > 0 && say !== `${n}개` ? say : undefined)} onClick=${() => set((o) => ({ ...o, [id]: !o[id] }))}>
     <${Icon} name=${icon} />${label}${n > 0 && html`<small>${n}</small>`}${note && html`<b class="device-alert">!</b>`}<${Icon} name="caret" /></button>`;
   const panel = (id, label, body) => open[id] && html`<div key=${`panel-${id}`} class="device-panel" id=${`device-${d.id}-${id}`} data-panel=${id} role="group" aria-label=${`${d.name} ${label}`}><h3>${label}</h3>${body()}</div>`;
   return html`<section ref=${card} class=${'device' + (d.online ? '' : ' off')} aria-label=${d.name}>
@@ -59,7 +60,7 @@ function DeviceCard({ d, limits, load, hub }) {
       ${toggle('folders', 'folder', '폴더 설정', { n: d.folders.length })}
       ${toggle('load', 'chart', '시스템 리소스', { note: level >= WARN && list.filter((s) => s.level === level).map((s) => line(s, load)).join(', ') })}
       <${ScreenButton} d=${d} />
-      ${toggle('ai', 'chip', 'AI 도구', { note: ill > 0 && `확인 필요 ${ill}개` })}
+      ${toggle('ai', 'chip', 'AI 도구', { n: ill ? 0 : fresh, say: `업데이트 가능 ${fresh}개`, note: ill > 0 && [`확인 필요 ${ill}개`, fresh > 0 && `업데이트 가능 ${fresh}개`].filter(Boolean).join(', ') })}
       ${toggle('manage', 'settings', '기기 관리', { note: old && `허브(${hub})와 버전이 다름` })}</div>
     ${panel('folders', '폴더 설정', () => html`<${Folders} d=${d} />`)}
     ${panel('load', '시스템 리소스', () => html`<${Resources} d=${d} load=${load} list=${list} />`)}
@@ -81,9 +82,9 @@ const Resources = ({ d, load, list }) => (list ? html`<ul class="resources">${li
 
 function Tools({ d, limits }) {
   const [keyFor, setKeyFor] = useState(null);
-  return html`<div class="backends">${d.backends.map((b) => { const l = limits?.find((x) => x.backend === b.id); return html`<div key=${b.id} class=${b.ready ? '' : 'off'}><div class="row"><b>${b.label}</b><small>${b.ready ? b.detail : b.kind === 'api' ? '키 없음' : '설치 안 됨'}</small></div>
+  return html`<div class="backends">${d.backends.map((b) => { const l = limits?.find((x) => x.backend === b.id); return html`<div key=${b.id} class=${b.ready ? '' : 'off'}><div class="row"><b>${b.label}</b><${Version} d=${d} b=${b} /></div>
         ${l && html`${l.windows.length > 0 && html`<${Limits} list=${l.windows} />`}${l.note && html`<small>${l.note}</small>`}${l.error && html`<small class="bad-text">${l.error}</small>`}`}
-        <${Trouble} d=${d} id=${b.id} />
+        <${Cli} d=${d} id=${b.id} />
         ${b.ready && d.online && !l && html`<small class="dim">사용량을 읽는 중</small>`}
         ${b.kind === 'api' && d.online && html`<button class="quiet small" onClick=${() => setKeyFor(b)}>${b.ready ? '키 바꾸기' : '키 넣기'}</button>`}</div>`; })}</div>
     <${HealthRow} d=${d} />
